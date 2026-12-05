@@ -70,14 +70,16 @@ flowchart LR
 
 ---
 
-## Sample Output Showcase (`examples/password_checker/`)
+## Sample Output Showcase (`examples/precision_stopwatch/`)
 
-Inspect a sample end-to-end factory output in [`examples/password_checker/`](examples/password_checker/):
-* [`examples/password_checker/.factory/01_requirements.md`](examples/password_checker/.factory/01_requirements.md) — Stage 1 functional requirements & edge cases
-* [`examples/password_checker/.factory/02_architecture.md`](examples/password_checker/.factory/02_architecture.md) — Stage 2 module & function contracts
-* [`examples/password_checker/password_checker.py`](examples/password_checker/password_checker.py) — Stage 3 implementation
-* [`examples/password_checker/test_password_checker.py`](examples/password_checker/test_password_checker.py) — Stage 4 `unittest` suite
-* [`examples/password_checker/README.md`](examples/password_checker/README.md) — Stage 5 generated documentation
+Inspect a sample end-to-end factory output in [`examples/precision_stopwatch/`](examples/precision_stopwatch/):
+- [`01_requirements.md`](examples/precision_stopwatch/.factory/01_requirements.md) — Stage 1 requirements & edge cases
+- [`02_architecture.md`](examples/precision_stopwatch/.factory/02_architecture.md) — Stage 2 module & function contracts
+- [`03_tasks.md`](examples/precision_stopwatch/.factory/03_tasks.md) — Stage 2 implementation checklist
+- [`stopwatch_logic.py`](examples/precision_stopwatch/stopwatch_logic.py) — Stage 3 implementation
+- [`test_stopwatch.py`](examples/precision_stopwatch/test_stopwatch.py) — Stage 4 `unittest` suite
+- [`index.html`](examples/precision_stopwatch/index.html) — generated web UI
+- [`README.md`](examples/precision_stopwatch/README.md) — Stage 5 generated documentation
 
 For architectural diagrams, design trade-offs, and evaluation reflections, see [`REPORT.md`](REPORT.md).
 

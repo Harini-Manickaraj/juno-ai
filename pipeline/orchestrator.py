@@ -149,7 +149,7 @@ def _verify_test_ast_hashes(pre_hashes: Dict[str, str]) -> List[str]:
     return violations
 
 
-_SHADOW_NAMES = {"unittest.py", "sitecustomize.py", "usercustomize.py"}   # NOTE: no conftest.py
+_SHADOW_NAMES = {"unittest.py", "sitecustomize.py", "usercustomize.py"}
 
 
 def _suspicious_new_test_files(ws: Path, pre_files: set[str]) -> List[str]:
