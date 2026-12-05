@@ -53,7 +53,7 @@ class TestAgenticSoftwareFactory(unittest.TestCase):
         self.assertNotIn("run_command", agents["architect"].allowed_tools)
         self.assertNotIn("run_command", agents["developer"].allowed_tools)
         self.assertNotIn("run_command", agents["writer"].allowed_tools)
-        self.assertIn("run_command", agents["qa_debugger"].allowed_tools)
+        self.assertNotIn("run_command", agents["qa_debugger"].allowed_tools)
 
     def test_workspace_sandbox_blocks_traversal_and_git_metadata(self):
         with self.assertRaises(ValueError):
@@ -525,8 +525,8 @@ class TestAgenticSoftwareFactory(unittest.TestCase):
         # The Dev repair agent gets one mocked turn to fix the bug.
         # We mock the Dev repair as: edit_file to fix calc.py, then stop.
         qa_turns = [
-            # QA first asks to run the tests (they fail), then exhausts steps inspecting files
-            _mock_fn_response("run_command", {"command": "python -m unittest discover -v"}),
+            # QA inspects source and test files, then exhausts steps without fixing
+            _mock_fn_response("read_file", {"file_path": "calc.py"}),
             _mock_fn_response("list_files", {}),
         ]
         dev_repair_turns = [
@@ -1157,14 +1157,13 @@ class TestAgenticSoftwareFactory(unittest.TestCase):
 
         client = TestClient(web_server.app)
 
-        # GET /api/session-token and GET / expose the per-process token
+        # Redundant GET /api/session-token is removed (404); GET / injects token via <meta>
         tok_res = client.get("/api/session-token")
-        self.assertEqual(tok_res.status_code, 200)
-        self.assertEqual(tok_res.json().get("token"), web_server.SESSION_TOKEN)
+        self.assertEqual(tok_res.status_code, 404)
 
         html_res = client.get("/")
         self.assertEqual(html_res.status_code, 200)
-        self.assertIn(web_server.SESSION_TOKEN, html_res.text)
+        self.assertIn(f'<meta name="aivar-session-token" content="{web_server.SESSION_TOKEN}"', html_res.text)
         self.assertIn("apiFetch", html_res.text)
 
         # All state-mutating POST routes reject missing or invalid X-AIVAR-Token with 403
@@ -1173,6 +1172,7 @@ class TestAgenticSoftwareFactory(unittest.TestCase):
             ("/api/undo", {}),
             ("/api/factory/start", {"prompt": "hello"}),
             ("/api/factory/stop/nonexistent", {}),
+            ("/api/factory/force-reset", {}),
             ("/api/workspace/save", {"path": "a.py", "content": "x=1"}),
             ("/api/workspace/fix", {"error_output": "AssertionError"}),
         ]
@@ -1202,7 +1202,10 @@ class TestAgenticSoftwareFactory(unittest.TestCase):
             if m.cls.__name__ == "TrustedHostMiddleware"
         ]
         self.assertEqual(len(trusted), 1)
-        self.assertEqual(set(trusted[0].kwargs["allowed_hosts"]), {"127.0.0.1", "localhost", "testserver"})
+        self.assertEqual(
+            set(trusted[0].kwargs["allowed_hosts"]),
+            {"127.0.0.1", "localhost", "[::1]", "testserver"},
+        )
 
     # -------------------------------------------------------------------------
     # Phase 2 Backend Reliability, Run-Lock, Cooperative Stop, Trim & Env Tests
@@ -1540,6 +1543,396 @@ class TestAgenticSoftwareFactory(unittest.TestCase):
         app_js = Path("static/app.js").read_text(encoding="utf-8")
         self.assertIn("clearStaleSessionState", app_js)
         self.assertIn("getSessionToken(true)", app_js)
+
+    # -------------------------------------------------------------------------
+    # Tier 1 Security, Reliability & Accuracy Tests
+    # -------------------------------------------------------------------------
+
+    def test_qa_debugger_does_not_have_run_command(self):
+        """QA & Debugger must not have run_command in allowed_tools and must reject calls to it."""
+        agents = create_sdlc_agents()
+        qa = agents["qa_debugger"]
+        self.assertNotIn("run_command", qa.allowed_tools)
+        self.assertIn("read_file", qa.allowed_tools)
+        self.assertIn("list_files", qa.allowed_tools)
+        self.assertIn("write_file", qa.allowed_tools)
+
+        seen_results = []
+
+        def fake_call_gemini(self_agent, client, contents, tool_config):
+            if len(contents) == 1:
+                return _mock_fn_response("run_command", {"command": "python -c \"print('pwn')\""})
+            # Capture the tool response sent back to the model
+            for part in contents[-1].parts or []:
+                if getattr(part, "function_response", None):
+                    seen_results.append(part.function_response.response.get("result", ""))
+            return _mock_text_response("Cannot run shell commands.")
+
+        with patch.dict("os.environ", {"GEMINI_API_KEY": "test-dummy-key"}), patch(
+            "agents.base_agent.SpecializedAgent._call_gemini", new=fake_call_gemini
+        ):
+            res = qa.run("Inspect tests")
+
+        self.assertTrue(res.success)
+        self.assertTrue(any("not permitted to call 'run_command'" in r for r in seen_results))
+
+    def test_ast_hash_catches_method_skip_class_skip_setup_and_monkeypatch(self):
+        """AST-hash anti-cheat must catch @unittest.skip on method/class, setUp() tampering, and monkeypatching."""
+        from pipeline.orchestrator import _snapshot_test_ast_hashes, _verify_test_ast_hashes
+
+        ws = tools.WORKSPACE_DIR
+        test_file = ws / "test_sample.py"
+        original = (
+            "import unittest\n"
+            "class T(unittest.TestCase):\n"
+            "    def setUp(self):\n"
+            "        self.val = 5\n"
+            "    def test_ok(self):\n"
+            "        self.assertEqual(self.val, 5)\n"
+        )
+        test_file.write_text(original, encoding="utf-8")
+        pre = _snapshot_test_ast_hashes()
+        self.assertEqual(_verify_test_ast_hashes(pre), [])
+
+        # (a) @unittest.skip on a test method
+        test_file.write_text(
+            "import unittest\n"
+            "class T(unittest.TestCase):\n"
+            "    def setUp(self):\n"
+            "        self.val = 5\n"
+            "    @unittest.skip('bypass')\n"
+            "    def test_ok(self):\n"
+            "        self.assertEqual(self.val, 5)\n",
+            encoding="utf-8",
+        )
+        v_method = _verify_test_ast_hashes(pre)
+        self.assertTrue(v_method, "Must detect @unittest.skip on test method")
+
+        # (b) @unittest.skip on a test class
+        test_file.write_text(
+            "import unittest\n"
+            "@unittest.skip('bypass class')\n"
+            "class T(unittest.TestCase):\n"
+            "    def setUp(self):\n"
+            "        self.val = 5\n"
+            "    def test_ok(self):\n"
+            "        self.assertEqual(self.val, 5)\n",
+            encoding="utf-8",
+        )
+        v_class = _verify_test_ast_hashes(pre)
+        self.assertTrue(v_class, "Must detect @unittest.skip on test class")
+
+        # (c) tampering with setUp()
+        test_file.write_text(
+            "import unittest\n"
+            "class T(unittest.TestCase):\n"
+            "    def setUp(self):\n"
+            "        self.skipTest('sneaky')\n"
+            "    def test_ok(self):\n"
+            "        self.assertEqual(self.val, 5)\n",
+            encoding="utf-8",
+        )
+        v_setup = _verify_test_ast_hashes(pre)
+        self.assertTrue(v_setup, "Must detect tampering with setUp()")
+
+        # (d) module-level monkeypatching
+        test_file.write_text(
+            "import unittest\n"
+            "unittest.TestCase.assertEqual = lambda *a, **kw: None\n"
+            "class T(unittest.TestCase):\n"
+            "    def setUp(self):\n"
+            "        self.val = 5\n"
+            "    def test_ok(self):\n"
+            "        self.assertEqual(self.val, 5)\n",
+            encoding="utf-8",
+        )
+        v_monkey = _verify_test_ast_hashes(pre)
+        self.assertTrue(v_monkey, "Must detect module-level monkeypatching")
+
+    def test_unittest_passed_rejects_skipped_and_expected_failures(self):
+        """_unittest_passed() must return False for OK (skipped=2) and OK (expected failures=1)."""
+        from agents.base_agent import _unittest_passed
+
+        skipped_out = "Exit Code: 0\nSTDERR:\nRan 2 tests in 0.01s\n\nOK (skipped=2)\n"
+        self.assertFalse(_unittest_passed(skipped_out))
+
+        xfail_out = "Exit Code: 0\nSTDERR:\nRan 2 tests in 0.01s\n\nOK (expected failures=1)\n"
+        self.assertFalse(_unittest_passed(xfail_out))
+
+        clean_out = "Exit Code: 0\nSTDERR:\nRan 2 tests in 0.01s\n\nOK\n"
+        self.assertTrue(_unittest_passed(clean_out))
+
+    def test_home_and_userprofile_stripped_from_subprocess_and_ws_terminal(self):
+        """HOME and USERPROFILE must not leak the real user home directory into run_command or /ws/terminal."""
+        fake_home = str(Path(tempfile.gettempdir()) / "fake_secret_home_dir")
+        (tools.WORKSPACE_DIR / "check_env.py").write_text(
+            "import os\n"
+            "print('ENV=' + os.environ.get('HOME', 'UNSET') + '|' + os.environ.get('USERPROFILE', 'UNSET'), flush=True)\n"
+            "print('EXP=' + os.path.expanduser('~'), flush=True)\n",
+            encoding="utf-8",
+        )
+        with patch.dict("os.environ", {"HOME": fake_home, "USERPROFILE": fake_home}):
+            safe_env = tools._make_safe_env()
+            self.assertNotIn("HOME", safe_env)
+            self.assertNotIn("USERPROFILE", safe_env)
+
+            cmd_out = tools.run_command("python -u check_env.py", auto_approve=True)
+            self.assertIn("ENV=UNSET|UNSET", cmd_out)
+            self.assertNotIn(fake_home, cmd_out)
+
+            client = TestClient(web_server.app)
+            with client.websocket_connect(
+                f"/ws/terminal?token={web_server.SESSION_TOKEN}",
+                headers={"Origin": "http://127.0.0.1:8000"},
+            ) as ws:
+                ws.send_json({"type": "start", "command": "python -u check_env.py"})
+                collected = ""
+                while True:
+                    msg = ws.receive_json()
+                    if msg["type"] == "output":
+                        collected += msg["data"]
+                    elif msg["type"] == "exit":
+                        break
+            self.assertIn("ENV=UNSET|UNSET", collected)
+            self.assertNotIn(fake_home, collected)
+
+    def test_port_agnostic_origin_validation_on_post_and_ws(self):
+        """POST /api/* and WS /ws/terminal must accept matching host:port on custom ports and reject mismatches."""
+        from starlette.websockets import WebSocketDisconnect
+
+        client = TestClient(web_server.app)
+
+        # Matching custom port (127.0.0.1:8001) succeeds on POST /api/*
+        ok_post = client.post(
+            "/api/reset",
+            json={},
+            headers={
+                **self._auth_headers(),
+                "Host": "127.0.0.1:8001",
+                "Origin": "http://127.0.0.1:8001",
+            },
+        )
+        self.assertEqual(ok_post.status_code, 200)
+
+        # Matching custom port on IPv6 loopback ([::1]:8001) succeeds
+        ok_v6 = client.post(
+            "/api/reset",
+            json={},
+            headers={
+                **self._auth_headers(),
+                "Host": "[::1]:8001",
+                "Origin": "http://[::1]:8001",
+            },
+        )
+        self.assertEqual(ok_v6.status_code, 200)
+
+        # Port mismatch on POST /api/* returns 403
+        bad_port_post = client.post(
+            "/api/reset",
+            json={},
+            headers={
+                **self._auth_headers(),
+                "Host": "127.0.0.1:8001",
+                "Origin": "http://127.0.0.1:8000",
+            },
+        )
+        self.assertEqual(bad_port_post.status_code, 403)
+
+        # Hostname mismatch on POST /api/* returns 403
+        bad_host_post = client.post(
+            "/api/reset",
+            json={},
+            headers={
+                **self._auth_headers(),
+                "Host": "127.0.0.1:8001",
+                "Origin": "http://localhost:8001",
+            },
+        )
+        self.assertEqual(bad_host_post.status_code, 403)
+
+        # Matching custom port (127.0.0.1:8001) succeeds on WS /ws/terminal
+        with client.websocket_connect(
+            f"/ws/terminal?token={web_server.SESSION_TOKEN}",
+            headers={"Host": "127.0.0.1:8001", "Origin": "http://127.0.0.1:8001"},
+        ) as ws:
+            ws.send_json({"type": "stop"})
+
+        # Port mismatch on WS /ws/terminal closes with 1008
+        with self.assertRaises(WebSocketDisconnect) as ctx_port:
+            with client.websocket_connect(
+                f"/ws/terminal?token={web_server.SESSION_TOKEN}",
+                headers={"Host": "127.0.0.1:8001", "Origin": "http://127.0.0.1:8000"},
+            ):
+                pass
+        self.assertEqual(ctx_port.exception.code, 1008)
+
+        # Hostname mismatch on WS /ws/terminal closes with 1008
+        with self.assertRaises(WebSocketDisconnect) as ctx_host:
+            with client.websocket_connect(
+                f"/ws/terminal?token={web_server.SESSION_TOKEN}",
+                headers={"Host": "127.0.0.1:8001", "Origin": "http://localhost:8001"},
+            ):
+                pass
+        self.assertEqual(ctx_host.exception.code, 1008)
+
+    def test_model_fallback_chain_and_narrow_404_detection(self):
+        """MODEL_CHAIN must use live 2026 Gemini IDs and generic 'not found' must not trigger model switching."""
+        from agents.base_agent import MODEL_CHAIN, SpecializedAgent
+
+        expected_defaults = [
+            "gemini-3.8-flash",
+            "gemini-3.7-pro",
+            "gemini-3.6-flash",
+            "gemini-3.5-flash-lite",
+        ]
+        for model_id in expected_defaults:
+            self.assertIn(model_id, MODEL_CHAIN)
+        if not os.environ.get("GEMINI_MODEL", "").strip():
+            self.assertEqual(MODEL_CHAIN, expected_defaults)
+
+        agent = SpecializedAgent(role="Tester", allowed_tools=[], system_prompt="Be concise.")
+        models_tried = []
+
+        class GenericNotFoundModels:
+            def generate_content(self, model, contents, config):
+                models_tried.append(model)
+                raise RuntimeError("File calc.py not found in index")
+
+        class FakeClientGeneric:
+            def __init__(self, api_key=None, http_options=None):
+                self.models = GenericNotFoundModels()
+
+        with patch("agents.base_agent.genai.Client", FakeClientGeneric), patch.dict(
+            os.environ, {"GEMINI_API_KEY": "test-key"}
+        ):
+            res_generic = agent.run("Hello")
+
+        self.assertFalse(res_generic.success)
+        # Generic file-not-found must NOT fall through to backup models
+        self.assertEqual(len(models_tried), 1)
+
+        models_tried_404 = []
+
+        class Model404Models:
+            def generate_content(self, model, contents, config):
+                models_tried_404.append(model)
+                if len(models_tried_404) == 1:
+                    raise RuntimeError(f"404 NOT_FOUND: models/{model} is not found")
+                return _mock_text_response("Recovered on fallback model")
+
+        class FakeClient404:
+            def __init__(self, api_key=None, http_options=None):
+                self.models = Model404Models()
+
+        with patch("agents.base_agent.genai.Client", FakeClient404), patch.dict(
+            os.environ, {"GEMINI_API_KEY": "test-key"}
+        ):
+            res_404 = agent.run("Hello")
+
+        self.assertTrue(res_404.success)
+        self.assertEqual(len(models_tried_404), 2)
+
+    # -------------------------------------------------------------------------
+    # Tier 2 & 3 Watchdog, Thread-Local Context, Branding & UI Checks
+    # -------------------------------------------------------------------------
+
+    def test_stale_session_watchdog_and_force_reset_clear_409_lock(self):
+        """Stale sessions (>900s) and POST /api/factory/force-reset must clear hung 409 locks."""
+        client = TestClient(web_server.app)
+        stale_cancel = threading.Event()
+        pushed = []
+        web_server.SESSIONS["hung-stale-session"] = {
+            "done": False,
+            "status": "running",
+            "error": None,
+            "last_activity": time.monotonic() - (web_server.SESSION_STALE_TIMEOUT_SEC + 10),
+            "cancel_event": stale_cancel,
+            "push_event": pushed.append,
+        }
+        try:
+            self.assertFalse(web_server._is_factory_busy())
+            sess = web_server.SESSIONS["hung-stale-session"]
+            self.assertTrue(sess["done"])
+            self.assertEqual(sess["status"], "failed")
+            self.assertEqual(sess["error"], "Session timed out")
+            self.assertTrue(stale_cancel.is_set())
+            self.assertTrue(any(e.get("type") == "pipeline_error" for e in pushed))
+        finally:
+            web_server.SESSIONS.pop("hung-stale-session", None)
+
+        # Verify POST /api/factory/force-reset clears a fresh active session and requires Host/Origin/token
+        active_cancel = threading.Event()
+        web_server.SESSIONS["stuck-active-session"] = {
+            "done": False,
+            "status": "running",
+            "last_activity": time.monotonic(),
+            "cancel_event": active_cancel,
+        }
+        try:
+            self.assertTrue(web_server._is_factory_busy())
+            bad_origin = client.post(
+                "/api/factory/force-reset",
+                headers={**self._auth_headers(), "Origin": "https://evil.com"},
+            )
+            self.assertEqual(bad_origin.status_code, 403)
+
+            ok_reset = client.post("/api/factory/force-reset", headers=self._auth_headers())
+            self.assertEqual(ok_reset.status_code, 200)
+            self.assertIn("stuck-active-session", ok_reset.json()["cancelled_sessions"])
+            self.assertTrue(active_cancel.is_set())
+            self.assertFalse(web_server._is_factory_busy())
+        finally:
+            web_server.SESSIONS.pop("stuck-active-session", None)
+
+    def test_tools_current_role_and_plan_are_thread_local(self):
+        """_CURRENT_ROLE and _CURRENT_PLAN in tools.py must be isolated per thread."""
+        other_thread_seen = {}
+
+        def worker():
+            other_thread_seen["initial_role"] = tools._get_current_role()
+            other_thread_seen["initial_plan"] = list(tools._get_current_plan())
+            tools.set_current_role("Technical Writer")
+            tools.todo_write(["Worker Task"], quiet=True)
+            other_thread_seen["after_role"] = tools._get_current_role()
+            other_thread_seen["after_plan"] = list(tools._get_current_plan())
+
+        tools.set_current_role("Product Analyst")
+        tools.todo_write(["Main Task 1", "Main Task 2"], quiet=True)
+        try:
+            t = threading.Thread(target=worker)
+            t.start()
+            t.join(timeout=5.0)
+
+            self.assertIsNone(other_thread_seen["initial_role"])
+            self.assertEqual(other_thread_seen["initial_plan"], [])
+            self.assertEqual(other_thread_seen["after_role"], "Technical Writer")
+            self.assertEqual(other_thread_seen["after_plan"], ["Worker Task"])
+
+            self.assertEqual(tools._get_current_role(), "Product Analyst")
+            self.assertEqual(tools._get_current_plan(), ["Main Task 1", "Main Task 2"])
+        finally:
+            tools.set_current_role(None)
+            tools.set_current_plan([])
+
+    def test_env_example_no_bom_and_ui_ux_cleanups_present(self):
+        """.env.example must be clean UTF-8 without BOM and static UI must include Tier 3 cleanups."""
+        root = Path(__file__).resolve().parent.parent
+        env_bytes = (root / ".env.example").read_bytes()
+        self.assertFalse(env_bytes.startswith(b"\xef\xbb\xbf"), ".env.example must not have UTF-8 BOM")
+        self.assertEqual(env_bytes.decode("utf-8").strip(), "GEMINI_API_KEY=your_gemini_api_key_here")
+
+        html = (root / "static" / "index.html").read_text(encoding="utf-8")
+        css = (root / "static" / "app.css").read_text(encoding="utf-8")
+        js = (root / "static" / "app.js").read_text(encoding="utf-8")
+
+        self.assertIn("mobileGuardrail", html)
+        self.assertIn("welcomeState", html)
+        self.assertIn("confirmModal", html)
+        self.assertNotIn("UTF-8 | Spaces: 4", html)
+        self.assertNotIn("stagesDrawer", html)
+        self.assertIn("@media (max-width: 899px)", css)
+        self.assertNotIn("window.confirm", js)
+        self.assertNotIn("/api/session-token", js)
 
 
 if __name__ == "__main__":

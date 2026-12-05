@@ -57,41 +57,78 @@ def _iter_workspace_test_files() -> List[Path]:
     return files
 
 
-def _collect_file_test_hashes(fpath: Path, ws_root: Path) -> Dict[str, str]:
-    """Return {rel_path::qualname: sha256(normalized ast body)} for each test_* function/method."""
+def _compute_test_ast_hashes(fpath: Path, ws_root: Path) -> Dict[str, str]:
+    """Fingerprint module statements, classes, decorators, fixtures, and test_* functions in a test file."""
     rel = fpath.relative_to(ws_root).as_posix()
     text = fpath.read_text(encoding="utf-8", errors="replace")
     tree = ast.parse(text, filename=rel)
     hashes: Dict[str, str] = {}
 
+    def _hash_node(node: ast.AST) -> str:
+        normalized = ast.dump(node, include_attributes=False)
+        return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+    module_stmts = [
+        stmt for stmt in tree.body
+        if not isinstance(stmt, ast.ClassDef)
+        and not (
+            isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and stmt.name.startswith("test_")
+        )
+    ]
+    hashes[f"{rel}::__module__"] = _hash_node(ast.Module(body=module_stmts, type_ignores=[]))
+
+    has_type_params = "type_params" in ast.ClassDef._fields
+
     def visit_block(stmts: List[ast.stmt], scope: List[str]) -> None:
         for node in stmts:
             if isinstance(node, ast.ClassDef):
-                visit_block(node.body, [*scope, node.name])
-            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"):
                 qualname = ".".join([*scope, node.name])
-                body_module = ast.Module(body=node.body, type_ignores=[])
-                normalized = ast.dump(body_module, include_attributes=False)
-                hashes[f"{rel}::{qualname}"] = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+                class_kwargs: Dict[str, Any] = (
+                    {"type_params": getattr(node, "type_params", [])} if has_type_params else {}
+                )
+                class_skeleton = ast.ClassDef(
+                    name=node.name,
+                    bases=node.bases,
+                    keywords=node.keywords,
+                    body=[
+                        stmt for stmt in node.body
+                        if not isinstance(stmt, ast.ClassDef)
+                        and not (
+                            isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+                            and stmt.name.startswith("test_")
+                        )
+                    ],
+                    decorator_list=node.decorator_list,
+                    **class_kwargs,
+                )
+                hashes[f"{rel}::{qualname}"] = _hash_node(class_skeleton)
+                visit_block(node.body, [*scope, node.name])
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                qualname = ".".join([*scope, node.name])
+                hashes[f"{rel}::{qualname}"] = _hash_node(node)
 
     visit_block(tree.body, [])
     return hashes
 
 
+_collect_file_test_hashes = _compute_test_ast_hashes
+
+
 def _snapshot_test_ast_hashes() -> Dict[str, str]:
-    """Snapshot normalized AST body hashes for all pre-existing test_* methods in workspace."""
+    """Snapshot normalized AST hashes for all pre-existing test files, classes, fixtures, and tests."""
     ws_root = tools.WORKSPACE_DIR.resolve()
     snapshot: Dict[str, str] = {}
     for fpath in _iter_workspace_test_files():
         try:
-            snapshot.update(_collect_file_test_hashes(fpath, ws_root))
+            snapshot.update(_compute_test_ast_hashes(fpath, ws_root))
         except SyntaxError:
             continue
     return snapshot
 
 
 def _verify_test_ast_hashes(pre_hashes: Dict[str, str]) -> List[str]:
-    """Verify every pre-existing test_* method still exists with an unchanged AST body hash."""
+    """Verify every pre-existing test module/class/fixture/method still exists with an unchanged AST hash."""
     if not pre_hashes:
         return []
     ws_root = tools.WORKSPACE_DIR.resolve()
@@ -100,7 +137,7 @@ def _verify_test_ast_hashes(pre_hashes: Dict[str, str]) -> List[str]:
     for fpath in _iter_workspace_test_files():
         rel = fpath.relative_to(ws_root).as_posix()
         try:
-            post_hashes.update(_collect_file_test_hashes(fpath, ws_root))
+            post_hashes.update(_compute_test_ast_hashes(fpath, ws_root))
         except SyntaxError as exc:
             violations.append(f"SyntaxError in '{rel}': {exc}")
 
@@ -146,18 +183,58 @@ def _check_anti_cheat_and_rollback(
     )
 
 
+def _has_skip_decorator(decorators: List[ast.expr]) -> bool:
+    """Return True if a decorator list contains unittest.skip*, expectedFailure, or pytest.mark.skip*."""
+    skip_names = {"skip", "skipif", "skipunless", "expectedfailure"}
+    for dec in decorators:
+        target = dec.func if isinstance(dec, ast.Call) else dec
+        if isinstance(target, ast.Name) and target.id.lower() in skip_names:
+            return True
+        if isinstance(target, ast.Attribute) and target.attr.lower() in skip_names:
+            return True
+    return False
+
+
 def _count_tests_and_assertions() -> tuple[int, int]:
-    """Count def test_ methods and self.assert* calls across all test_*.py files in workspace."""
-    ws = tools.WORKSPACE_DIR
+    """Count unskipped test_* functions/methods and assertions across all test_*.py files in workspace."""
     test_count = 0
     assert_count = 0
-    for fpath in ws.glob("test_*.py"):
+    for fpath in _iter_workspace_test_files():
         try:
             text = fpath.read_text(encoding="utf-8", errors="replace")
         except Exception:
             continue
-        test_count += len(re.findall(r"^\s*def\s+test_", text, re.MULTILINE))
-        assert_count += len(re.findall(r"\bself\.assert", text))
+        try:
+            tree = ast.parse(text, filename=str(fpath))
+        except SyntaxError:
+            test_count += len(re.findall(r"^\s*(?:async\s+)?def\s+test_", text, re.MULTILINE))
+            assert_count += len(re.findall(r"\bself\.assert", text))
+            continue
+
+        def _count_in_stmts(stmts: List[ast.stmt], class_skipped: bool = False) -> None:
+            nonlocal test_count, assert_count
+            for node in stmts:
+                if isinstance(node, ast.ClassDef):
+                    skipped = class_skipped or _has_skip_decorator(node.decorator_list)
+                    _count_in_stmts(node.body, class_skipped=skipped)
+                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    is_test = node.name.startswith("test_")
+                    skipped = class_skipped or _has_skip_decorator(node.decorator_list)
+                    if is_test and not skipped:
+                        test_count += 1
+                    if not skipped:
+                        for sub in ast.walk(node):
+                            if isinstance(sub, ast.Assert):
+                                assert_count += 1
+                            elif isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute):
+                                if (
+                                    isinstance(sub.func.value, ast.Name)
+                                    and sub.func.value.id == "self"
+                                    and sub.func.attr.startswith("assert")
+                                ):
+                                    assert_count += 1
+
+        _count_in_stmts(tree.body)
     return test_count, assert_count
 
 
@@ -302,9 +379,9 @@ def _build_stage_prompt(
             f"{label}:\n{user_request}\n\n"
             "Read `.factory/01_requirements.md`, `.factory/02_architecture.md`, `.factory/03_tasks.md`, "
             "and all generated source & test files. "
-            "Run `python -m unittest discover -v` via `run_command`. "
-            "You cannot modify or create `test_*.py` files; fix bugs in non-test production source files "
-            "or write `.factory/04_qa_report.md` for the Developer repair pass.\n\n"
+            "The orchestrator runs `python -m unittest discover -v` deterministically (and re-runs it "
+            "automatically after `.py` edits). You cannot modify or create `test_*.py` files; fix bugs "
+            "in non-test production source files or write `.factory/04_qa_report.md` for the Developer repair pass.\n\n"
             f"Task Checklist (for traceability):\n{tasks_md or '(read from .factory/03_tasks.md)'}"
         )
     if stage_key == "writer":
@@ -521,7 +598,7 @@ def run_software_factory(
                         f"\n\nCurrent workspace files:\n{files_listing}"
                         f"\n\nCurrent workspace Python files:\n{code_snapshot}"
                         "\n\nFix bugs directly in the non-test production source files with edit_file/write_file "
-                        "and re-run `python -m unittest discover -v`, or write `.factory/04_qa_report.md` "
+                        "(tests re-run automatically), or write `.factory/04_qa_report.md` "
                         "with the failure diagnosis for the Developer repair pass."
                     )
                 else:

@@ -732,8 +732,15 @@ button:disabled {
   border: 1px solid var(--border);
 }
 
+.editor-toolbar[hidden],
 .spec-badge[hidden],
-.tab-count[hidden] {
+.tab-count[hidden],
+.welcome-state[hidden],
+.line-gutter[hidden],
+textarea#viewer[hidden],
+.drawer-actions button[hidden],
+.runner-quick button[hidden],
+.modal-backdrop[hidden] {
   display: none;
 }
 
@@ -792,6 +799,155 @@ textarea#viewer {
 
 textarea#viewer[readonly] {
   color: #9da5b4;
+}
+
+/* Center Welcome Empty State */
+.welcome-state {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  overflow-y: auto;
+  background: var(--bg-editor);
+}
+
+.welcome-card {
+  max-width: 560px;
+  width: 100%;
+  background: var(--bg-sidebar);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 22px 24px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
+}
+
+.welcome-kicker {
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--accent-hover);
+  margin-bottom: 6px;
+}
+
+.welcome-card h2 {
+  margin: 0 0 8px;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--text-bright);
+}
+
+.welcome-card p {
+  margin: 0 0 16px;
+  color: var(--text-muted);
+  line-height: 1.5;
+  font-size: 12.5px;
+}
+
+.welcome-examples {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 16px;
+}
+
+.welcome-example-btn {
+  text-align: left;
+  padding: 8px 10px;
+  background: var(--bg-editor);
+  border: 1px solid var(--border);
+  color: var(--text);
+  font-size: 12px;
+}
+
+.welcome-example-btn:hover:not(:disabled) {
+  background: var(--bg-selection);
+  border-color: var(--accent);
+  color: var(--text-bright);
+}
+
+.welcome-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
+/* In-App Dark Confirmation Modal */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  background: rgba(0, 0, 0, 0.62);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.modal-dialog {
+  width: 100%;
+  max-width: 420px;
+  background: var(--bg-sidebar);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 16px 18px;
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55);
+}
+
+.modal-header h3 {
+  margin: 0 0 8px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-bright);
+}
+
+.modal-message {
+  margin: 0 0 16px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text);
+}
+
+.modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+/* Mobile Viewport Guardrail (< 900px) */
+.mobile-guardrail {
+  display: none;
+  flex: 1;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: var(--bg-editor);
+}
+
+.mobile-guardrail-card {
+  max-width: 400px;
+  background: var(--bg-sidebar);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 22px;
+  text-align: center;
+}
+
+.mobile-guardrail-card h2 {
+  margin: 10px 0 8px;
+  font-size: 15px;
+  color: var(--text-bright);
+}
+
+.mobile-guardrail-card p {
+  margin: 0;
+  color: var(--text-muted);
+  line-height: 1.5;
+  font-size: 12.5px;
+}
+
+.mobile-guardrail-card code {
+  font-family: var(--mono);
+  color: var(--text);
 }
 
 /* Bottom Tabbed Panel */
@@ -1254,18 +1410,14 @@ textarea#promptInput {
   }
 }
 
-@media (max-width: 860px) {
-  .ide-shell {
-    flex-wrap: wrap;
-    overflow-y: auto;
-  }
-  .left-sidebar,
-  .right-drawer {
-    width: 100%;
-    max-width: none;
-  }
-  .resizer-vertical {
+@media (max-width: 899px) {
+  .title-bar,
+  .ide-shell,
+  .status-bar {
     display: none;
+  }
+  .mobile-guardrail {
+    display: flex;
   }
 }
 

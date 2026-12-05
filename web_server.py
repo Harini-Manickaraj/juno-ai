@@ -14,7 +14,8 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
+from urllib.parse import urlparse
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -30,13 +31,13 @@ tools.load_app_env()
 import pipeline.orchestrator
 from pipeline.orchestrator import STAGE_ORDER, run_software_factory
 
-ALLOWED_ORIGINS = {"http://127.0.0.1:8000", "http://localhost:8000"}
-ALLOWED_HOST_NAMES = {"127.0.0.1", "localhost", "testserver"}
-ALLOWED_HOSTS = {"127.0.0.1:8000", "localhost:8000", "testserver", "127.0.0.1", "localhost"}
+ALLOWED_LOCAL_HOSTNAMES = {"127.0.0.1", "localhost", "::1"}
+ALLOWED_HOST_NAMES = {"127.0.0.1", "localhost", "[::1]", "testserver"}
 ALLOWED_SAVE_EXTENSIONS = {".py", ".html", ".css", ".js", ".md", ".json", ".csv", ".txt"}
 TERMINAL_TIMEOUT_SEC = 60
 COMMAND_APPROVAL_TIMEOUT_SEC = 300
 SPEC_APPROVAL_TIMEOUT_SEC = 3600
+SESSION_STALE_TIMEOUT_SEC = 900
 MAX_COMPLETED_SESSIONS = 20
 MAX_EVENT_HISTORY = 500
 MAX_PROMPT_CHARS = 8000
@@ -61,10 +62,84 @@ async def _lifespan(_app: FastAPI):
 
 app = FastAPI(title="Juno AI — Agentic SDLC Workbench", lifespan=_lifespan)
 
+def _parse_host_header(host_header: Optional[str]) -> Optional[tuple[str, Optional[int]]]:
+    """Parse an HTTP Host header into (normalized_hostname, port) or None if invalid."""
+    raw = (host_header or "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = urlparse(f"http://{raw}")
+    except ValueError:
+        return None
+    if (
+        not parsed.hostname
+        or parsed.path
+        or parsed.params
+        or parsed.query
+        or parsed.fragment
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    return parsed.hostname.lower(), port
+
+
+def _is_allowed_host(host_header: Optional[str]) -> bool:
+    """Return True if the Host header targets localhost/loopback or Starlette testserver."""
+    parsed = _parse_host_header(host_header)
+    if parsed is None:
+        return False
+    hostname, _ = parsed
+    return hostname in ALLOWED_LOCAL_HOSTNAMES or hostname == "testserver"
+
+
+def _is_allowed_origin(origin: Optional[str], host_header: Optional[str]) -> bool:
+    """Accept localhost/loopback HTTP origins only when hostname and port match the Host header."""
+    if origin is None:
+        return True
+    raw_origin = origin.strip()
+    if not raw_origin:
+        return False
+    try:
+        parsed_origin = urlparse(raw_origin)
+        origin_port = parsed_origin.port
+    except ValueError:
+        return False
+    if (
+        parsed_origin.scheme.lower() != "http"
+        or not parsed_origin.hostname
+        or parsed_origin.path not in ("", "/")
+        or parsed_origin.params
+        or parsed_origin.query
+        or parsed_origin.fragment
+        or parsed_origin.username is not None
+        or parsed_origin.password is not None
+    ):
+        return False
+
+    origin_host = parsed_origin.hostname.lower()
+    if origin_host not in ALLOWED_LOCAL_HOSTNAMES:
+        return False
+
+    parsed_host = _parse_host_header(host_header)
+    if parsed_host is None:
+        return False
+    req_hostname, req_port = parsed_host
+
+    if req_hostname == "testserver":
+        return origin_host in {"127.0.0.1", "localhost"} and (origin_port or 80) == 8000
+
+    return origin_host == req_hostname and (origin_port or 80) == (req_port or 80)
+
+
 # Restrict CORS to localhost origins only — no wildcard
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=sorted(ALLOWED_ORIGINS),
+    allow_origin_regex=r"^http://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$",
     allow_credentials=False,
     allow_methods=["GET", "POST"],
     allow_headers=["Content-Type", "X-AIVAR-Token"],
@@ -73,7 +148,7 @@ app.add_middleware(
 # Restrict Host header across HTTP and WebSocket connections
 app.add_middleware(
     TrustedHostMiddleware,
-    allowed_hosts=["127.0.0.1", "localhost", "testserver"],
+    allowed_hosts=["127.0.0.1", "localhost", "[::1]", "testserver"],
 )
 
 
@@ -92,12 +167,11 @@ async def security_headers_middleware(request: Request, call_next):
 async def origin_and_host_guard(request: Request, call_next):
     """Reject cross-origin CSRF attempts, invalid Host headers, and missing session tokens on /api/*."""
     if request.url.path.startswith("/api/"):
-        host = (request.headers.get("host") or "").strip().lower()
-        host_name = host.split(":")[0]
-        if host not in ALLOWED_HOSTS and host_name not in ALLOWED_HOST_NAMES:
+        host = request.headers.get("host")
+        if not _is_allowed_host(host):
             return JSONResponse({"detail": "Forbidden: Invalid Host header."}, status_code=403)
         origin = request.headers.get("origin")
-        if origin is not None and origin.strip().lower() not in ALLOWED_ORIGINS:
+        if not _is_allowed_origin(origin, host):
             return JSONResponse({"detail": "Forbidden: Cross-origin request blocked."}, status_code=403)
         if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
             provided = (request.headers.get("x-aivar-token") or "").strip()
@@ -156,12 +230,58 @@ _SESSIONS_LOCK = threading.Lock()
 _FIX_LOCK = threading.Lock()
 
 
+def _expire_stale_sessions_locked(
+    now: Optional[float] = None,
+) -> List[tuple[Optional[Callable[[Dict[str, Any]], None]], str]]:
+    """Mark active sessions idle beyond SESSION_STALE_TIMEOUT_SEC as failed/timed out.
+
+    Must be called while holding `_SESSIONS_LOCK`.
+    """
+    current = time.monotonic() if now is None else now
+    expired: List[tuple[Optional[Callable[[Dict[str, Any]], None]], str]] = []
+    for sid, state in SESSIONS.items():
+        if state.get("done", False):
+            continue
+        last_act = state.get("last_activity")
+        if last_act is None:
+            continue
+        if (current - last_act) > SESSION_STALE_TIMEOUT_SEC:
+            state["done"] = True
+            state["status"] = "failed"
+            state["error"] = "Session timed out"
+            state["pending_gate"] = None
+            state["cmd_approved"] = False
+            state["spec_approved"] = False
+            cancel_ev: Optional[threading.Event] = state.get("cancel_event")
+            if cancel_ev is not None:
+                cancel_ev.set()
+            if "cmd_approval_event" in state:
+                state["cmd_approval_event"].set()
+            if "spec_approval_event" in state:
+                state["spec_approval_event"].set()
+            expired.append((state.get("push_event"), sid))
+    return expired
+
+
+def _notify_expired_sessions(
+    expired: List[tuple[Optional[Callable[[Dict[str, Any]], None]], str]],
+    error_message: str = "Session timed out",
+    failed_stage: str = "Watchdog",
+) -> None:
+    for push_fn, _sid in expired:
+        if push_fn:
+            push_fn({"type": "pipeline_error", "failed_stage": failed_stage, "error": error_message})
+            push_fn({"type": "stream_close"})
+
+
 def _is_factory_busy() -> bool:
-    """Return True if any factory pipeline session or workspace quick-fix is currently active."""
+    """Return True if any non-stale factory pipeline session or workspace quick-fix is active."""
     with _SESSIONS_LOCK:
-        if any(not s.get("done", False) for s in SESSIONS.values()):
-            return True
-    return _FIX_LOCK.locked()
+        expired = _expire_stale_sessions_locked()
+        busy = any(not s.get("done", False) for s in SESSIONS.values())
+    if expired:
+        _notify_expired_sessions(expired)
+    return busy or _FIX_LOCK.locked()
 
 
 def _require_factory_idle() -> None:
@@ -249,12 +369,6 @@ def index() -> HTMLResponse:
     else:
         page_html = token_meta + page_html
     return HTMLResponse(page_html, headers={"Cache-Control": "no-store"})
-
-
-@app.get("/api/session-token")
-def get_session_token() -> Dict[str, str]:
-    """Return the per-process session token for same-origin UI API/EventSource/WS calls."""
-    return {"token": SESSION_TOKEN}
 
 
 @app.get("/api/health")
@@ -396,8 +510,9 @@ async def fix_workspace(req: WorkspaceFixRequest) -> Dict[str, Any]:
 @app.websocket("/ws/terminal")
 async def terminal_websocket(websocket: WebSocket) -> None:
     """Interactive WebSocket terminal scoped to WORKSPACE_DIR with scrubbed env and 60s timeout."""
+    host = websocket.headers.get("host")
     origin = websocket.headers.get("origin")
-    if origin is not None and origin.strip().lower() not in ALLOWED_ORIGINS:
+    if not _is_allowed_host(host) or not _is_allowed_origin(origin, host):
         await websocket.close(code=1008)
         return
     token = (websocket.query_params.get("token") or "").strip()
@@ -624,6 +739,9 @@ async def start_factory(req: FactoryRunRequest) -> Dict[str, Any]:
         "loop": loop,
         "prompt": prompt_text,
         "iterate": req.iterate,
+        "status": "running",
+        "error": None,
+        "last_activity": time.monotonic(),
         "pending_gate": None,  # None | "command" | "spec"
         "cmd_approval_event": cmd_approval_event,
         "spec_approval_event": spec_approval_event,
@@ -639,6 +757,7 @@ async def start_factory(req: FactoryRunRequest) -> Dict[str, Any]:
     }
 
     def push_event(payload: Dict[str, Any]) -> None:
+        session_state["last_activity"] = time.monotonic()
         if payload.get("type") == "spec_approval_required":
             spec_approval_event.clear()
             session_state["spec_approved"] = False
@@ -661,12 +780,17 @@ async def start_factory(req: FactoryRunRequest) -> Dict[str, Any]:
     session_state["push_event"] = push_event
 
     with _SESSIONS_LOCK:
-        if any(not s.get("done", False) for s in SESSIONS.values()) or _FIX_LOCK.locked():
-            raise HTTPException(
-                status_code=409,
-                detail="A factory pipeline or quick-fix session is currently active.",
-            )
-        SESSIONS[session_id] = session_state
+        expired = _expire_stale_sessions_locked()
+        busy = any(not s.get("done", False) for s in SESSIONS.values()) or _FIX_LOCK.locked()
+        if not busy:
+            SESSIONS[session_id] = session_state
+    if expired:
+        _notify_expired_sessions(expired)
+    if busy:
+        raise HTTPException(
+            status_code=409,
+            detail="A factory pipeline or quick-fix session is currently active.",
+        )
 
     if not req.iterate:
         try:
@@ -759,10 +883,12 @@ async def start_factory(req: FactoryRunRequest) -> Dict[str, Any]:
 @app.get("/api/factory/active")
 def get_active_factory() -> Dict[str, Any]:
     """Return the currently active factory pipeline session, if any."""
+    active_payload: Optional[Dict[str, Any]] = None
     with _SESSIONS_LOCK:
+        expired = _expire_stale_sessions_locked()
         for sid, state in SESSIONS.items():
             if not state.get("done", False):
-                return {
+                active_payload = {
                     "active": True,
                     "session_id": sid,
                     "prompt": state.get("prompt", ""),
@@ -770,7 +896,43 @@ def get_active_factory() -> Dict[str, Any]:
                     "pending_gate": state.get("pending_gate"),
                     "last_event_index": state.get("next_index", 0) - 1,
                 }
-    return {"active": False, "session_id": None}
+                break
+    if expired:
+        _notify_expired_sessions(expired)
+    return active_payload or {"active": False, "session_id": None}
+
+
+@app.post("/api/factory/force-reset")
+def force_reset_factory() -> Dict[str, Any]:
+    """Forcibly terminate any active or hung factory pipeline sessions to clear HTTP 409 locks."""
+    cancelled: List[tuple[Optional[Callable[[Dict[str, Any]], None]], str]] = []
+    with _SESSIONS_LOCK:
+        for sid, state in SESSIONS.items():
+            if not state.get("done", False):
+                state["done"] = True
+                state["status"] = "failed"
+                state["error"] = "Force-reset by user"
+                state["pending_gate"] = None
+                state["cmd_approved"] = False
+                state["spec_approved"] = False
+                cancel_ev: Optional[threading.Event] = state.get("cancel_event")
+                if cancel_ev is not None:
+                    cancel_ev.set()
+                if "cmd_approval_event" in state:
+                    state["cmd_approval_event"].set()
+                if "spec_approval_event" in state:
+                    state["spec_approval_event"].set()
+                cancelled.append((state.get("push_event"), sid))
+    if cancelled:
+        _notify_expired_sessions(
+            cancelled,
+            error_message="Session force-reset by user",
+            failed_stage="Force Reset",
+        )
+    return {
+        "ok": True,
+        "cancelled_sessions": [sid for _, sid in cancelled],
+    }
 
 
 @app.post("/api/factory/stop/{session_id}")
@@ -809,12 +971,14 @@ def approve_command(session_id: str, decision: ApprovalDecision) -> Dict[str, An
 
     gate = session.get("pending_gate")
     if gate == "spec":
+        session["last_activity"] = time.monotonic()
         session["spec_approved"] = decision.approved
         session["pending_gate"] = None
         session["spec_approval_event"].set()
         return {"ok": True, "approved": decision.approved, "gate": "spec"}
 
     if gate == "command":
+        session["last_activity"] = time.monotonic()
         session["cmd_approved"] = decision.approved
         session["pending_gate"] = None
         session["cmd_approval_event"].set()

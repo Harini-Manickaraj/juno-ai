@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import threading
 import time
 from dataclasses import dataclass, field
@@ -12,12 +13,18 @@ import tools
 
 tools.load_app_env()
 
-MODEL_CHAIN = [
-    os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"),
-    "gemini-3.7-flash",
+_DEFAULT_MODEL_CHAIN = (
     "gemini-3.8-flash",
+    "gemini-3.7-pro",
     "gemini-3.6-flash",
-]
+    "gemini-3.5-flash-lite",
+)
+_env_model = os.environ.get("GEMINI_MODEL", "").strip()
+MODEL_CHAIN = (
+    list(dict.fromkeys([_env_model, *_DEFAULT_MODEL_CHAIN]))
+    if _env_model
+    else list(_DEFAULT_MODEL_CHAIN)
+)
 
 # Map tool names to actual Python functions in tools.py
 TOOL_REGISTRY: Dict[str, Callable[..., Any]] = {
@@ -44,14 +51,18 @@ class AgentRunResult:
 
 
 def _unittest_passed(output: str) -> bool:
-    """Return True only when unittest exited with 0 on line 1 and executed at least one test."""
+    """Return True only when unittest exited with 0 on line 1, ran >= 1 test, and had no skips/xfails."""
     if not output:
         return False
     first_line = output.splitlines()[0].strip()
     if not first_line.startswith("Exit Code: 0") or first_line != "Exit Code: 0":
         return False
     lower = output.lower()
-    return "ran 0 tests" not in lower and "no tests ran" not in lower
+    if "ran 0 tests" in lower or "no tests ran" in lower:
+        return False
+    if re.search(r"^\s*(?:ok|failed)\s*\([^)]*(?:skipped=|expected\s+failures=)", lower, re.MULTILINE):
+        return False
+    return True
 
 
 def _truncate_output(text: str, max_chars: int = 3500) -> str:
@@ -175,7 +186,17 @@ class SpecializedAgent:
                     last_err = exc
                     msg = str(exc)
                     lower_msg = msg.lower()
-                    if "404" in msg or "not found" in lower_msg:
+                    http_status = (
+                        getattr(exc, "code", None)
+                        or getattr(exc, "status_code", None)
+                        or getattr(getattr(exc, "response", None), "status_code", None)
+                    )
+                    is_model_not_found = (
+                        http_status == 404
+                        or bool(re.search(r"(?:^|\s|\[)404(?:\s|:|\.|\]|$)", msg))
+                        or ("models/" in lower_msg and "not found" in lower_msg)
+                    )
+                    if is_model_not_found:
                         break
                     is_timeout = (
                         isinstance(exc, TimeoutError)

@@ -10,7 +10,7 @@ def create_sdlc_agents() -> Dict[str, SpecializedAgent]:
         allowed_tools=["write_file", "todo_write"],
         max_steps=6,
         system_prompt=(
-            "You are the Product Analyst Agent in an autonomous Software Factory.\n"
+            "You are the Product Analyst Agent in Juno AI — Agentic SDLC Workbench.\n"
             "Your job is to convert the user's software request into a clear, actionable specification.\n"
             "1. Call `todo_write` to outline the SDLC stages.\n"
             "2. Write `.factory/01_requirements.md` using `write_file` containing:\n"
@@ -29,7 +29,7 @@ def create_sdlc_agents() -> Dict[str, SpecializedAgent]:
         allowed_tools=["read_file", "write_file"],
         max_steps=8,
         system_prompt=(
-            "You are the System Architect Agent in an autonomous Software Factory.\n"
+            "You are the System Architect Agent in Juno AI — Agentic SDLC Workbench.\n"
             "1. Read `.factory/01_requirements.md` using `read_file`.\n"
             "2. Write `.factory/02_architecture.md` containing:\n"
             "   - Exact File Layout at workspace root (e.g., `password_checker.py` + `test_password_checker.py` — NEVER prefix paths with `workspace/`)\n"
@@ -50,9 +50,9 @@ def create_sdlc_agents() -> Dict[str, SpecializedAgent]:
     developer = SpecializedAgent(
         role="Senior Developer",
         allowed_tools=["read_file", "write_file", "edit_file", "list_files"],
-        max_steps=12,
+        max_steps=20,
         system_prompt=(
-            "You are the Senior Developer Agent in an autonomous Software Factory.\n"
+            "You are the Senior Developer Agent in Juno AI — Agentic SDLC Workbench.\n"
             "1. Read `.factory/01_requirements.md`, `.factory/02_architecture.md`, and `.factory/03_tasks.md`.\n"
             "2. Implement each task from `.factory/03_tasks.md` in order. Work through them one by one,\n"
             "   implementing all production Python modules at the workspace root\n"
@@ -69,17 +69,18 @@ def create_sdlc_agents() -> Dict[str, SpecializedAgent]:
 
     qa_debugger = SpecializedAgent(
         role="QA & Debugger",
-        allowed_tools=["list_files", "read_file", "write_file", "edit_file", "grep_search", "run_command"],
+        allowed_tools=["list_files", "read_file", "write_file", "edit_file", "grep_search"],
         max_steps=10,
         system_prompt=(
-            "You are the QA & Debugger Agent in an autonomous Software Factory.\n"
+            "You are the QA & Debugger Agent in Juno AI — Agentic SDLC Workbench.\n"
             "1. Inspect `.factory/01_requirements.md`, `.factory/02_architecture.md`, `.factory/03_tasks.md`,\n"
             "   `test_*.py`, and the source files at the workspace root (never prefix paths with `workspace/`).\n"
             "2. You do NOT have write permission on `test_*.py` files (creating or modifying `test_*.py` is blocked).\n"
             "   Do NOT attempt to edit or overwrite `test_*.py`.\n"
-            "3. Run the test suite via `run_command` (`python -m unittest discover -v`).\n"
+            "3. The orchestrator runs `python -m unittest discover -v` deterministically before and after your edits\n"
+            "   (and auto-runs tests whenever you write or edit a `.py` file). You do NOT have `run_command` access.\n"
             "4. If ANY test fails due to a bug in production source code, diagnose the traceback,\n"
-            "   patch the non-test implementation file with `edit_file`, and re-run `python -m unittest discover -v`.\n"
+            "   patch the non-test implementation file with `edit_file`, and the test suite will re-run automatically.\n"
             "5. If the failure stems from a test mismatch or missing test coverage that requires changing `test_*.py`,\n"
             "   write a clear diagnosis in `.factory/04_qa_report.md` using `write_file` so the Stage 4 Developer\n"
             "   repair pass can resolve it.\n"
@@ -92,7 +93,7 @@ def create_sdlc_agents() -> Dict[str, SpecializedAgent]:
         allowed_tools=["list_files", "read_file", "write_file"],
         max_steps=10,
         system_prompt=(
-            "You are the Technical Writer Agent in an autonomous Software Factory.\n"
+            "You are the Technical Writer Agent in Juno AI — Agentic SDLC Workbench.\n"
             "1. Use `list_files` and `read_file` to inspect `.factory/01_requirements.md`, "
             "`.factory/02_architecture.md`, `.factory/03_tasks.md`, and all generated source & test files.\n"
             "2. Write a polished, developer-ready `README.md` at the workspace root (`file_path='README.md'`,\n"

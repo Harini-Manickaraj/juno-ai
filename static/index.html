@@ -11,6 +11,14 @@
   <script src="/static/app.js" defer></script>
 </head>
 <body>
+  <div id="mobileGuardrail" class="mobile-guardrail" role="alert">
+    <div class="mobile-guardrail-card">
+      <span class="brand-mark" aria-hidden="true">&#9670;</span>
+      <h2>Desktop Viewport Required</h2>
+      <p>Juno AI — Agentic SDLC Workbench requires a desktop viewport (<code>&gt;= 900px</code>) for its 3-pane IDE layout. Please resize your window or switch to a desktop screen.</p>
+    </div>
+  </div>
+
   <header class="title-bar">
     <div class="title-brand">
       <span class="brand-mark" aria-hidden="true">&#9670;</span>
@@ -77,20 +85,6 @@
           <div class="tree-empty">No workspace files yet.</div>
         </div>
       </div>
-
-      <div id="stagesDrawer" class="stages-drawer">
-        <button type="button" id="stagesDrawerToggle" class="drawer-toggle" aria-expanded="true" aria-controls="stagesDrawerList">
-          <span class="drawer-chevron" aria-hidden="true">&#9662;</span>
-          <span>Pipeline Stages</span>
-        </button>
-        <div id="stagesDrawerList" class="stages-drawer-list">
-          <div id="drawer-analyst" class="drawer-stage-row"><span class="drawer-stage-name">1. Product Analyst</span><span class="drawer-stage-meta">Pending</span></div>
-          <div id="drawer-architect" class="drawer-stage-row"><span class="drawer-stage-name">2. System Architect</span><span class="drawer-stage-meta">Pending</span></div>
-          <div id="drawer-developer" class="drawer-stage-row"><span class="drawer-stage-name">3. Senior Developer</span><span class="drawer-stage-meta">Pending</span></div>
-          <div id="drawer-qa_debugger" class="drawer-stage-row"><span class="drawer-stage-name">4. QA &amp; Debugger</span><span class="drawer-stage-meta">Pending</span></div>
-          <div id="drawer-writer" class="drawer-stage-row"><span class="drawer-stage-name">5. Technical Writer</span><span class="drawer-stage-meta">Pending</span></div>
-        </div>
-      </div>
     </aside>
 
     <div id="sidebarResizer" class="resizer-vertical" role="separator" aria-orientation="vertical" aria-label="Resize Explorer Sidebar" tabindex="0"></div>
@@ -98,7 +92,7 @@
     <section class="center-pane" aria-label="Editor and Output Workspace">
       <div class="editor-pane">
         <div id="editorTabs" class="editor-tabs" role="tablist" aria-label="Open Files"></div>
-        <div class="editor-toolbar">
+        <div id="editorToolbar" class="editor-toolbar">
           <div id="editorBreadcrumb" class="editor-breadcrumb"><span class="crumb-muted">workspace</span></div>
           <div class="editor-actions">
             <span id="specReadOnlyBadge" class="spec-badge" hidden>Spec (Read-Only)</span>
@@ -108,8 +102,24 @@
           </div>
         </div>
         <div class="editor-surface">
-          <pre id="lineGutter" class="line-gutter" aria-hidden="true">1</pre>
-          <textarea id="viewer" spellcheck="false" readonly aria-label="Code Editor">No workspace artifacts yet. Select an example or enter a prompt to launch the 5-stage SDLC pipeline.</textarea>
+          <div id="welcomeState" class="welcome-state">
+            <div class="welcome-card">
+              <div class="welcome-kicker">JUNO AI &mdash; AGENTIC SDLC WORKBENCH</div>
+              <h2>5-Stage Autonomous Software Workbench</h2>
+              <p>Enter a project prompt in the AI Prompt drawer or pick a starter example below to run the Analyst &rarr; Architect &rarr; Developer &rarr; QA &rarr; Writer pipeline.</p>
+              <div class="welcome-examples">
+                <button type="button" class="welcome-example-btn" data-welcome-example="0">Password Strength Checker</button>
+                <button type="button" class="welcome-example-btn" data-welcome-example="1">JSON Task Manager</button>
+                <button type="button" class="welcome-example-btn" data-welcome-example="2">CSV Sales Analytics</button>
+                <button type="button" class="welcome-example-btn" data-welcome-example="3">Interactive Arithmetic Calculator</button>
+              </div>
+              <div class="welcome-actions">
+                <button type="button" id="welcomeRunBtn" class="btn-primary">Run 5-Stage SDLC</button>
+              </div>
+            </div>
+          </div>
+          <pre id="lineGutter" class="line-gutter" aria-hidden="true" hidden>1</pre>
+          <textarea id="viewer" spellcheck="false" readonly aria-label="Code Editor" hidden></textarea>
         </div>
       </div>
 
@@ -127,7 +137,7 @@
             <div class="runner-quick">
               <button type="button" id="runTestsBtn" class="btn-xs">Run Tests (unittest)</button>
               <button type="button" id="runAppBtn" class="btn-xs">Run App</button>
-              <button type="button" id="termStopBtn" class="btn-xs" disabled>Stop</button>
+              <button type="button" id="termStopBtn" class="btn-danger btn-xs" hidden disabled>Stop</button>
               <button type="button" id="termClearBtn" class="btn-xs">Clear</button>
             </div>
             <div class="runner-meta">
@@ -195,7 +205,7 @@
       <div class="drawer-actions">
         <button type="button" id="runBtn" class="btn-primary" disabled>Run 5-Stage SDLC</button>
         <button type="button" id="iterateBtn" disabled>Iterate / Modify Existing</button>
-        <button type="button" id="stopBtn" class="btn-danger" disabled>Stop</button>
+        <button type="button" id="stopBtn" class="btn-danger" hidden disabled>Stop</button>
       </div>
 
       <div class="drawer-hint">
@@ -212,8 +222,20 @@
     </div>
     <div class="status-right">
       <span id="statusBarTests" class="status-item">Tests: —</span>
-      <span class="status-item">UTF-8 | Spaces: 4</span>
     </div>
   </footer>
+
+  <div id="confirmModal" class="modal-backdrop" hidden>
+    <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="confirmModalTitle" aria-describedby="confirmModalMessage">
+      <div class="modal-header">
+        <h3 id="confirmModalTitle">Confirm Action</h3>
+      </div>
+      <p id="confirmModalMessage" class="modal-message"></p>
+      <div class="modal-actions">
+        <button type="button" id="confirmModalCancelBtn">Cancel</button>
+        <button type="button" id="confirmModalOkBtn" class="btn-primary">Confirm</button>
+      </div>
+    </div>
+  </div>
 </body>
 </html>

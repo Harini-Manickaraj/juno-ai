@@ -50,13 +50,26 @@
       sessionToken = readMetaToken();
     }
     if (sessionToken) return sessionToken;
-    const res = await fetch('/api/session-token');
+    const res = await fetch('/', { cache: 'no-store' });
     if (res.ok) {
-      const data = await res.json();
-      sessionToken = data.token || '';
-      const meta = document.querySelector('meta[name="aivar-session-token"]');
-      if (meta && sessionToken) {
-        meta.content = sessionToken;
+      const htmlText = await res.text();
+      let fresh = '';
+      try {
+        const doc = new DOMParser().parseFromString(htmlText, 'text/html');
+        const parsedMeta = doc.querySelector('meta[name="aivar-session-token"]');
+        if (parsedMeta && parsedMeta.content) {
+          fresh = parsedMeta.content;
+        }
+      } catch (_err) {
+        const m = htmlText.match(/<meta\s+name=["']aivar-session-token["']\s+content=["']([^"']+)["']/i);
+        if (m) fresh = m[1];
+      }
+      if (fresh) {
+        sessionToken = fresh;
+        const meta = document.querySelector('meta[name="aivar-session-token"]');
+        if (meta) {
+          meta.content = sessionToken;
+        }
       }
     }
     return sessionToken;
@@ -136,12 +149,6 @@
       const meta = pill.querySelector('.stage-meta');
       if (meta) meta.textContent = metaText;
     }
-    const drawerRow = $('drawer-' + stageKey);
-    if (drawerRow) {
-      drawerRow.className = 'drawer-stage-row' + (stateClass ? ' ' + stateClass : '');
-      const meta = drawerRow.querySelector('.drawer-stage-meta');
-      if (meta) meta.textContent = metaText;
-    }
     if (typeof stageIndex === 'number') {
       const stageBar = $('statusBarStage');
       if (stageBar) stageBar.textContent = `Stage ${stageIndex}/5`;
@@ -159,10 +166,13 @@
     const runBtn = $('runBtn');
     const iterateBtn = $('iterateBtn');
     const stopBtn = $('stopBtn');
+    const welcomeRunBtn = $('welcomeRunBtn');
     const hasPrompt = Boolean(promptEl && promptEl.value.trim());
     if (runBtn) runBtn.disabled = isPipelineRunning || !hasPrompt;
     if (iterateBtn) iterateBtn.disabled = isPipelineRunning || !hasPrompt;
+    if (welcomeRunBtn) welcomeRunBtn.disabled = isPipelineRunning;
     if (stopBtn) {
+      stopBtn.hidden = !isPipelineRunning;
       if (!isPipelineRunning) {
         stopBtn.disabled = true;
         stopBtn.textContent = 'Stop';
@@ -402,6 +412,66 @@
     });
   }
 
+  function updateWelcomeState() {
+    const welcome = $('welcomeState');
+    const gutter = $('lineGutter');
+    const viewer = $('viewer');
+    const toolbar = $('editorToolbar');
+    const showWelcome = !activeFile && workspaceFiles.length === 0;
+    if (welcome) welcome.hidden = !showWelcome;
+    if (gutter) gutter.hidden = showWelcome;
+    if (viewer) viewer.hidden = showWelcome;
+    if (toolbar) toolbar.hidden = showWelcome;
+  }
+
+  function showConfirmModal({ title = 'Confirm Action', message = '', confirmLabel = 'Confirm', danger = false }) {
+    return new Promise((resolve) => {
+      const backdrop = $('confirmModal');
+      const titleEl = $('confirmModalTitle');
+      const msgEl = $('confirmModalMessage');
+      const okBtn = $('confirmModalOkBtn');
+      const cancelBtn = $('confirmModalCancelBtn');
+      if (!backdrop || !titleEl || !msgEl || !okBtn || !cancelBtn) {
+        resolve(false);
+        return;
+      }
+
+      titleEl.textContent = title;
+      msgEl.textContent = message;
+      okBtn.textContent = confirmLabel;
+      okBtn.className = danger ? 'btn-danger' : 'btn-primary';
+      backdrop.hidden = false;
+      cancelBtn.focus();
+
+      function cleanup(result) {
+        backdrop.hidden = true;
+        okBtn.removeEventListener('click', onOk);
+        cancelBtn.removeEventListener('click', onCancel);
+        backdrop.removeEventListener('click', onBackdrop);
+        document.removeEventListener('keydown', onKey, true);
+        resolve(result);
+      }
+
+      function onOk() { cleanup(true); }
+      function onCancel() { cleanup(false); }
+      function onBackdrop(e) {
+        if (e.target === backdrop) cleanup(false);
+      }
+      function onKey(e) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          cleanup(false);
+        }
+      }
+
+      okBtn.addEventListener('click', onOk);
+      cancelBtn.addEventListener('click', onCancel);
+      backdrop.addEventListener('click', onBackdrop);
+      document.addEventListener('keydown', onKey, true);
+    });
+  }
+
   function updateEditorChrome() {
     const viewer = $('viewer');
     const specBadge = $('specReadOnlyBadge');
@@ -421,6 +491,7 @@
     if (saveBtn) {
       saveBtn.disabled = !editable || !isFileDirty(activeFile);
     }
+    updateWelcomeState();
     updateBreadcrumb();
     updateLineGutter();
   }
@@ -477,9 +548,15 @@
     });
   }
 
-  function closeTab(path) {
+  async function closeTab(path) {
     if (isFileDirty(path)) {
-      if (!window.confirm(`Discard unsaved changes in ${path}?`)) {
+      const confirmed = await showConfirmModal({
+        title: 'Discard Unsaved Changes',
+        message: `Discard unsaved changes in ${path}?`,
+        confirmLabel: 'Discard',
+        danger: true
+      });
+      if (!confirmed) {
         return;
       }
       delete draftBuffers[path];
@@ -491,13 +568,13 @@
     if (activeFile === path) {
       const next = openTabs[idx] || openTabs[idx - 1] || null;
       if (next) {
-        loadFile(next);
+        await loadFile(next);
       } else {
         activeFile = null;
         $('saveStatus').textContent = '';
         $('viewer').value = workspaceFiles.length
           ? 'Select a file from Explorer to view or edit.'
-          : 'No workspace artifacts yet. Select an example or enter a prompt to launch the 5-stage SDLC pipeline.';
+          : '';
         renderEditorTabs();
         renderFileTree();
         updateEditorChrome();
@@ -841,7 +918,12 @@
   }
 
   async function undoLast() {
-    if (!window.confirm('Roll back the workspace to the previous checkpoint?')) {
+    const confirmed = await showConfirmModal({
+      title: 'Undo Checkpoint',
+      message: 'Roll back the workspace to the previous checkpoint?',
+      confirmLabel: 'Roll Back'
+    });
+    if (!confirmed) {
       return;
     }
     const res = await apiFetch('/api/undo', { method: 'POST' });
@@ -860,7 +942,13 @@
   }
 
   async function resetWorkspace() {
-    if (!window.confirm('Reset the workspace and delete all generated files?')) {
+    const confirmed = await showConfirmModal({
+      title: 'Reset Workspace',
+      message: 'Reset the workspace and delete all generated files?',
+      confirmLabel: 'Reset Workspace',
+      danger: true
+    });
+    if (!confirmed) {
       return;
     }
     const res = await apiFetch('/api/reset', { method: 'POST' });
@@ -879,7 +967,7 @@
     renderFileTree();
     renderEditorTabs();
     $('saveStatus').textContent = '';
-    $('viewer').value = 'Workspace cleared.';
+    $('viewer').value = '';
     $('feed').innerHTML = '';
     activityCount = 0;
     updateActivityBadge();
@@ -900,7 +988,9 @@
 
   function setTerminalRunning(running) {
     termRunning = running;
-    $('termStopBtn').disabled = !running;
+    const termStopBtn = $('termStopBtn');
+    termStopBtn.hidden = !running;
+    termStopBtn.disabled = !running;
     $('cmdRunBtn').disabled = running;
     $('runTestsBtn').disabled = running;
     $('runAppBtn').disabled = running;
@@ -1508,8 +1598,6 @@
       setActivitySelection('explorer');
     });
     $('actPipeline').addEventListener('click', () => {
-      $('stagesDrawerList').hidden = false;
-      $('stagesDrawerToggle').setAttribute('aria-expanded', 'true');
       switchBottomTab('activity');
       setActivitySelection('pipeline');
     });
@@ -1521,12 +1609,6 @@
     $('actRunTests').addEventListener('click', () => {
       setActivitySelection('tests');
       runTestsInTerminal();
-    });
-
-    $('stagesDrawerToggle').addEventListener('click', () => {
-      const list = $('stagesDrawerList');
-      list.hidden = !list.hidden;
-      $('stagesDrawerToggle').setAttribute('aria-expanded', list.hidden ? 'false' : 'true');
     });
 
     $('newFileBtn').addEventListener('click', () => {
@@ -1652,6 +1734,32 @@
     $('runBtn').addEventListener('click', () => startFactory(false));
     $('iterateBtn').addEventListener('click', () => startFactory(true));
     $('stopBtn').addEventListener('click', stopFactory);
+
+    document.querySelectorAll('[data-welcome-example]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = parseInt(btn.dataset.welcomeExample, 10);
+        if (idx >= 0 && idx < EXAMPLES.length) {
+          promptInput.value = EXAMPLES[idx];
+        }
+        $('rightDrawer').classList.remove('collapsed');
+        $('togglePromptDrawerBtn').setAttribute('aria-expanded', 'true');
+        updatePromptControls();
+        promptInput.focus();
+      });
+    });
+
+    const welcomeRunBtn = $('welcomeRunBtn');
+    if (welcomeRunBtn) {
+      welcomeRunBtn.addEventListener('click', () => {
+        if (promptInput.value.trim()) {
+          startFactory(false);
+        } else {
+          $('rightDrawer').classList.remove('collapsed');
+          $('togglePromptDrawerBtn').setAttribute('aria-expanded', 'true');
+          promptInput.focus();
+        }
+      });
+    }
 
     document.addEventListener('click', (e) => {
       const dropdown = $('examplesDropdown');

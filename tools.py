@@ -21,6 +21,8 @@ _SENSITIVE_ENV_RE = re.compile(
 )
 
 # Strict cross-platform allowlist of environment variables exposed to child processes.
+# Note: HOME and USERPROFILE are intentionally excluded so child processes cannot
+# expand ~ to read ~/.aivar/.env or user home secrets.
 _SAFE_ENV_ALLOWLIST = frozenset({
     "PATH",
     "SYSTEMROOT",
@@ -29,8 +31,6 @@ _SAFE_ENV_ALLOWLIST = frozenset({
     "WINDIR",
     "TEMP",
     "TMP",
-    "HOME",
-    "USERPROFILE",
     "LANG",
     "LC_ALL",
     "PYTHONPATH",
@@ -63,13 +63,15 @@ WORKSPACE_DIR.mkdir(parents=True, exist_ok=True)
 
 
 def resolve_env_file() -> Path:
-    """Resolve .env path: AIVAR_ENV_FILE -> ~/.aivar/.env (if present) -> repo .env."""
-    override = os.getenv("AIVAR_ENV_FILE", "").strip()
-    if override:
-        return Path(override).expanduser().resolve()
-    home_env = Path.home() / ".aivar" / ".env"
-    if home_env.is_file():
-        return home_env.resolve()
+    """Resolve .env path: JUNO_ENV_FILE -> AIVAR_ENV_FILE -> ~/.juno/.env -> ~/.aivar/.env -> repo .env."""
+    for env_var in ("JUNO_ENV_FILE", "AIVAR_ENV_FILE"):
+        override = os.getenv(env_var, "").strip()
+        if override:
+            return Path(override).expanduser().resolve()
+    for folder in (".juno", ".aivar"):
+        home_env = Path.home() / folder / ".env"
+        if home_env.is_file():
+            return home_env.resolve()
     return (BASE_DIR / ".env").resolve()
 
 
@@ -106,7 +108,6 @@ def _is_blocked_env_path(resolved_target: Path) -> bool:
 
 console = Console()
 MAX_OUTPUT_CHARS = 8000
-_CURRENT_PLAN: list[str] = []
 
 COMMAND_DENYLIST = [
     r"\.\.",
@@ -206,19 +207,30 @@ def check_write_permission(role: str, file_path: str, operation: str = "write") 
     )
 
 
-# Active role and cancel event for the current tool call (injected by base_agent.py)
-_CURRENT_ROLE: str | None = None
+# Thread-local execution context for the active role, plan, and cancel event
 _TOOL_CONTEXT = threading.local()
 
 
 def _get_current_role() -> str | None:
-    return _CURRENT_ROLE
+    return getattr(_TOOL_CONTEXT, "current_role", None)
 
 
 def set_current_role(role: str | None) -> None:
     """Called by base_agent before dispatching write_file / edit_file."""
-    global _CURRENT_ROLE
-    _CURRENT_ROLE = role
+    _TOOL_CONTEXT.current_role = role
+
+
+def _get_current_plan() -> list[str]:
+    plan = getattr(_TOOL_CONTEXT, "current_plan", None)
+    if plan is None:
+        plan = []
+        _TOOL_CONTEXT.current_plan = plan
+    return plan
+
+
+def set_current_plan(tasks: list[str] | None) -> None:
+    """Replace the thread-local step plan for todo_write."""
+    _TOOL_CONTEXT.current_plan = list(tasks) if tasks else []
 
 
 def _get_current_cancel_event() -> threading.Event | None:
@@ -596,10 +608,9 @@ def grep_search(pattern: str, directory: str = ".") -> str:
 
 def todo_write(tasks: list[str] | None = None, completed: list[str] | None = None, quiet: bool = False) -> str:
     """Updates and displays the agent's step-by-step execution plan in the terminal."""
-    global _CURRENT_PLAN
     if tasks:
-        _CURRENT_PLAN = tasks
-    active_tasks = _CURRENT_PLAN
+        set_current_plan(tasks)
+    active_tasks = _get_current_plan()
     completed_set = set(completed or [])
     lines = []
     for task in active_tasks:
