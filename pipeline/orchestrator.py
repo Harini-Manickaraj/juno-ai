@@ -149,6 +149,38 @@ def _verify_test_ast_hashes(pre_hashes: Dict[str, str]) -> List[str]:
     return violations
 
 
+_SHADOW_NAMES = {"unittest.py", "sitecustomize.py", "usercustomize.py"}   # NOTE: no conftest.py
+
+
+def _suspicious_new_test_files(ws: Path, pre_files: set[str]) -> List[str]:
+    """Flag shadow modules and new test files with module-level monkeypatching/side effects."""
+    bad: List[str] = []
+    for p in sorted(ws.rglob("*.py")):
+        if ".git" in p.parts or "__pycache__" in p.parts:
+            continue
+        rel = p.relative_to(ws).as_posix()
+        if p.name.lower() in _SHADOW_NAMES:
+            bad.append(f"{rel}: shadows a test-runner/startup module")
+            continue
+        if p.name.startswith("test_") and rel not in pre_files:
+            try:
+                tree = ast.parse(p.read_text(encoding="utf-8", errors="replace"))
+            except SyntaxError:
+                continue
+            for st in tree.body:
+                targets = []
+                if isinstance(st, ast.Assign):
+                    targets = st.targets
+                elif isinstance(st, (ast.AugAssign, ast.AnnAssign)):
+                    targets = [st.target]
+                monkey = any(isinstance(t, (ast.Attribute, ast.Subscript)) for t in targets)
+                stray_call = isinstance(st, ast.Expr) and not isinstance(st.value, ast.Constant)
+                if monkey or stray_call:
+                    bad.append(f"{rel}:{st.lineno}: module-level monkeypatch/side effect")
+                    break
+    return bad
+
+
 def _check_anti_cheat_and_rollback(
     pre_ast_hashes: Dict[str, str],
     pre_tests: int,
@@ -160,7 +192,11 @@ def _check_anti_cheat_and_rollback(
     ast_violations = _verify_test_ast_hashes(pre_ast_hashes)
     post_tests, post_asserts = _count_tests_and_assertions()
     count_dropped = post_tests < pre_tests or post_asserts < pre_asserts
-    if not ast_violations and not count_dropped:
+    extra = _suspicious_new_test_files(
+        tools.WORKSPACE_DIR.resolve(),
+        {k.split("::", 1)[0] for k in pre_ast_hashes},
+    )
+    if not ast_violations and not count_dropped and not extra:
         return None
 
     if stage_start_commit:
@@ -176,8 +212,10 @@ def _check_anti_cheat_and_rollback(
             f"reduced test methods ({pre_tests} -> {post_tests}) "
             f"or assertion count ({pre_asserts} -> {post_asserts})"
         )
+    if extra:
+        reasons.append("; ".join(extra[:5]))
     return (
-        f"[ANTI-CHEAT] {context_label} tampered with pre-existing tests ({'; '.join(reasons)}). "
+        f"[ANTI-CHEAT] {context_label} violated test-integrity rules ({'; '.join(reasons)}). "
         "Tests must not be deleted, renamed, or weakened to make them pass. "
         f"Workspace rolled back: {rollback_msg}"
     )

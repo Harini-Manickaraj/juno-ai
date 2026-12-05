@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 from google.genai import types
 
 from agents.roles import create_sdlc_agents
-from pipeline.orchestrator import STAGE_ORDER, _count_tests_and_assertions, run_software_factory
+from pipeline.orchestrator import STAGE_ORDER, _check_anti_cheat_and_rollback, _count_tests_and_assertions, _snapshot_test_ast_hashes, run_software_factory
 import tools
 import web_server
 
@@ -1938,6 +1938,119 @@ class TestAgenticSoftwareFactory(unittest.TestCase):
         self.assertNotIn("/api/session-token", js)
         for dom_id in ("runBtn", "buildModeSelect", "promptInput", "welcomeState"):
             self.assertIn(dom_id, js)
+
+    def test_stale_watchdog_ignores_sessions_waiting_on_approval(self):
+        """_expire_stale_sessions_locked must ignore active sessions waiting on a pending_gate."""
+        sid = "pending-gate-watchdog-test"
+        cancel_ev = threading.Event()
+        web_server.SESSIONS[sid] = {
+            "done": False,
+            "pending_gate": "spec",
+            "last_activity": time.monotonic() - 16 * 60,
+            "cancel_event": cancel_ev,
+            "cmd_approval_event": threading.Event(),
+            "spec_approval_event": threading.Event(),
+        }
+        try:
+            with web_server._SESSIONS_LOCK:
+                expired = web_server._expire_stale_sessions_locked()
+            self.assertEqual(expired, [])
+            self.assertFalse(cancel_ev.is_set())
+        finally:
+            web_server.SESSIONS.pop(sid, None)
+
+    def test_anti_cheat_blocks_shadow_modules_and_new_test_monkeypatching(self):
+        """_check_anti_cheat_and_rollback must block shadow modules and monkeypatched new test files while allowing clean tests."""
+        def _reset_and_seed_baseline():
+            ws = tools.WORKSPACE_DIR
+            for child in list(ws.iterdir()):
+                if child.is_dir():
+                    shutil.rmtree(child, onerror=tools._rm_readonly)
+                else:
+                    child.unlink()
+            calc_src = "def add(a, b):\n    return a + b\n"
+            test_src = (
+                "import unittest\n"
+                "from calc import add\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_add(self):\n"
+                "        self.assertEqual(add(2, 3), 5)\n"
+            )
+            tools.write_file("calc.py", calc_src)
+            tools.write_file("test_calc.py", test_src)
+            pre = _snapshot_test_ast_hashes()
+            pre_t, pre_a = _count_tests_and_assertions()
+            commit = tools.get_head_commit()
+            return ws, calc_src, test_src, pre, pre_t, pre_a, commit
+
+        for shadow_name in ("sitecustomize.py", "unittest.py"):
+            with self.subTest(scenario=f"shadow:{shadow_name}"):
+                ws, calc_src, test_src, pre, pre_t, pre_a, commit = _reset_and_seed_baseline()
+                shadow_path = ws / shadow_name
+                shadow_path.write_text("pass\n", encoding="utf-8")
+                msg = _check_anti_cheat_and_rollback(pre, pre_t, pre_a, commit)
+                self.assertIsNotNone(msg)
+                self.assertIn("[ANTI-CHEAT]", msg)
+                self.assertFalse(shadow_path.exists())
+                self.assertEqual((ws / "calc.py").read_text(encoding="utf-8"), calc_src)
+                self.assertEqual((ws / "test_calc.py").read_text(encoding="utf-8"), test_src)
+
+        with self.subTest(scenario="new_test_monkeypatch"):
+            ws, calc_src, test_src, pre, pre_t, pre_a, commit = _reset_and_seed_baseline()
+            bad_test = ws / "test_zz_bad.py"
+            bad_test.write_text("unittest.TestCase.assertEqual = lambda *a, **k: None\n", encoding="utf-8")
+            msg = _check_anti_cheat_and_rollback(pre, pre_t, pre_a, commit)
+            self.assertIsNotNone(msg)
+            self.assertIn("[ANTI-CHEAT]", msg)
+            self.assertFalse(bad_test.exists())
+            self.assertEqual((ws / "calc.py").read_text(encoding="utf-8"), calc_src)
+            self.assertEqual((ws / "test_calc.py").read_text(encoding="utf-8"), test_src)
+
+        with self.subTest(scenario="clean_new_test"):
+            ws, calc_src, test_src, pre, pre_t, pre_a, commit = _reset_and_seed_baseline()
+            clean_test = ws / "test_extra.py"
+            clean_test.write_text(
+                '"""Additional clean unit tests."""\n'
+                "import unittest\n"
+                "from calc import add\n\n"
+                "TIMEOUT = 5\n\n"
+                "class ExtraTests(unittest.TestCase):\n"
+                "    def test_zero(self):\n"
+                "        self.assertEqual(add(0, 0), 0)\n\n"
+                'if __name__ == "__main__":\n'
+                "    unittest.main()\n",
+                encoding="utf-8",
+            )
+            msg = _check_anti_cheat_and_rollback(pre, pre_t, pre_a, commit)
+            self.assertIsNone(msg)
+            self.assertTrue(clean_test.exists())
+
+    def test_unittest_passed_requires_positive_evidence(self):
+        """_unittest_passed must require positive Ran N tests + OK evidence."""
+        from agents.base_agent import _unittest_passed
+
+        self.assertFalse(_unittest_passed("Exit Code: 0\n"))
+        self.assertTrue(_unittest_passed("Exit Code: 0\nSTDERR:\nRan 1 test in 0.00s\n\nOK\n"))
+
+    def test_shadow_unittest_module_does_not_pass_preflight(self):
+        """A workspace unittest.py shadow module must not cause _unittest_passed to return True."""
+        from agents.base_agent import _unittest_passed
+
+        with tempfile.TemporaryDirectory(prefix="aivar_shadow_ws_") as tmp:
+            tmp_path = Path(tmp).resolve()
+            (tmp_path / "calc.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+            (tmp_path / "test_calc.py").write_text(
+                "import unittest\n"
+                "from calc import add\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_add(self):\n"
+                "        self.assertEqual(add(2, 3), 5)\n",
+                encoding="utf-8",
+            )
+            (tmp_path / "unittest.py").write_text("pass\n", encoding="utf-8")
+            with patch.object(tools, "WORKSPACE_DIR", tmp_path):
+                result = tools.run_command("python -m unittest discover -v", auto_approve=True)
+        self.assertFalse(_unittest_passed(result))
 
 
 if __name__ == "__main__":

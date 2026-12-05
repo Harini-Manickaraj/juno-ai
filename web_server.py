@@ -242,6 +242,8 @@ def _expire_stale_sessions_locked(
     for sid, state in SESSIONS.items():
         if state.get("done", False):
             continue
+        if state.get("pending_gate") is not None:
+            continue  # waiting on a human; confirm_fn / spec_approval_fn own their timeouts
         last_act = state.get("last_activity")
         if last_act is None:
             continue

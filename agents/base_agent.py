@@ -62,6 +62,11 @@ def _unittest_passed(output: str) -> bool:
         return False
     if re.search(r"^\s*(?:ok|failed)\s*\([^)]*(?:skipped=|expected\s+failures=)", lower, re.MULTILINE):
         return False
+    m = re.search(r"^Ran (\d+) tests? in ", output, re.MULTILINE)
+    if not m or int(m.group(1)) < 1:
+        return False
+    if not re.search(r"^OK\s*$", output, re.MULTILINE):
+        return False
     return True
 
 

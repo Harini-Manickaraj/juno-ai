@@ -143,4 +143,4 @@ python -m uvicorn web_server:app --port 8000
 python -m unittest discover -s tests -v
 ```
 
-Automated CI runs `ruff` lint checks and `coverage` + `unittest` on both `ubuntu-latest` and `windows-latest` across Python 3.11 and 3.12 via [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+Automated CI runs `ruff check --select E9,F63,F7,F82 --exclude workspace .` (syntax and undefined-name checks only, not full style linting) and `coverage` + `unittest` on both `ubuntu-latest` and `windows-latest` across Python 3.11 and 3.12 via [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
