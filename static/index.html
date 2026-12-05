@@ -6,14 +6,18 @@
   <meta name="aivar-session-token" content="" />
   <meta name="aivar-client-api" content="apiFetch" />
   <title>Juno AI — Agentic SDLC Workbench</title>
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23007acc'/%3E%3Cpath d='M18 7h4v12.5a5.5 5.5 0 0 1-11 0v-1.5h3.8v1.4a1.7 1.7 0 0 0 3.2 0V7z' fill='%23ffffff'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/static/app.css" />
-  <script src="/static/app.js" defer></script>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%237c5cff'/%3E%3Cpath d='M16 6l8 10-8 10-8-10 8-10zm0 5.2L12.2 16 16 20.8 19.8 16 16 11.2z' fill='%23ffffff'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/static/app.css?v=2" />
+  <script src="/static/app.js?v=2" defer></script>
 </head>
 <body>
   <div id="mobileGuardrail" class="mobile-guardrail" role="alert">
     <div class="mobile-guardrail-card">
-      <span class="brand-mark" aria-hidden="true">&#9670;</span>
+      <svg class="juno-emblem" viewBox="0 0 32 32" width="32" height="32" fill="none" aria-hidden="true">
+        <rect width="32" height="32" rx="8" fill="#7c5cff" fill-opacity="0.16" stroke="#7c5cff" stroke-opacity="0.45"/>
+        <path d="M16 6l7.5 10L16 26 8.5 16 16 6z" stroke="#a78bfa" stroke-width="1.7"/>
+        <circle cx="16" cy="16" r="2.4" fill="#f4f4f6"/>
+      </svg>
       <h2>Desktop Viewport Required</h2>
       <p>Juno AI — Agentic SDLC Workbench requires a desktop viewport (<code>&gt;= 900px</code>) for its 3-pane IDE layout. Please resize your window or switch to a desktop screen.</p>
     </div>
@@ -21,7 +25,10 @@
 
   <header class="title-bar">
     <div class="title-brand">
-      <span class="brand-mark" aria-hidden="true">&#9670;</span>
+      <svg class="brand-mark-svg" viewBox="0 0 24 24" width="18" height="18" fill="none" aria-hidden="true">
+        <path d="M12 2.5L20 12l-8 9.5L4 12 12 2.5z" fill="#7c5cff" fill-opacity="0.22" stroke="#7c5cff" stroke-width="1.6"/>
+        <path d="M12 7.5L15.6 12 12 16.5 8.4 12 12 7.5z" fill="#f4f4f6"/>
+      </svg>
       <h1 title="Juno AI — Agentic SDLC Workbench">Juno AI</h1>
       <div class="health-badges">
         <span id="healthApiKey" class="health-pill" title="Gemini API Key Status">API Key …</span>
@@ -29,48 +36,61 @@
       </div>
     </div>
 
-    <div class="stage-strip" aria-label="SDLC Pipeline Stages">
-      <div id="pill-analyst" class="stage-pill"><span class="stage-title">1. Analyst</span><span class="stage-meta">Pending</span></div>
-      <div id="pill-architect" class="stage-pill"><span class="stage-title">2. Architect</span><span class="stage-meta">Pending</span></div>
-      <div id="pill-developer" class="stage-pill"><span class="stage-title">3. Developer</span><span class="stage-meta">Pending</span></div>
-      <div id="pill-qa_debugger" class="stage-pill"><span class="stage-title">4. QA</span><span class="stage-meta">Pending</span></div>
-      <div id="pill-writer" class="stage-pill"><span class="stage-title">5. Writer</span><span class="stage-meta">Pending</span></div>
+    <div class="title-center">
+      <div id="stageProgressPill" class="stage-progress-pill" aria-label="Pipeline Stage Progress">
+        <span class="stage-progress-dot" aria-hidden="true"></span>
+        <span id="statusBadge" class="badge">Ready</span>
+        <span class="stage-progress-track" aria-hidden="true">
+          <span id="stageProgressFill" class="stage-progress-fill"></span>
+        </span>
+      </div>
     </div>
 
     <div class="title-actions">
-      <span id="statusBadge" class="badge">Ready</span>
-      <button type="button" id="undoBtn" class="title-btn">Undo</button>
-      <button type="button" id="resetBtn" class="title-btn">Reset</button>
-      <button type="button" id="togglePromptDrawerBtn" class="title-btn" aria-expanded="true" aria-controls="rightDrawer">AI Prompt</button>
+      <button type="button" id="livePreviewBtn" class="title-btn preview-pill-btn" title="Open generated HTML preview in a new tab" disabled>
+        <span class="preview-dot" aria-hidden="true"></span>
+        <span>Live Preview</span>
+      </button>
+      <button type="button" id="undoBtn" class="title-btn ghost-btn" title="Roll back to previous Git checkpoint">Undo</button>
+      <button type="button" id="resetBtn" class="title-btn ghost-btn" title="Reset workspace">Reset</button>
+      <span class="title-divider" aria-hidden="true"></span>
+      <div class="layout-toggles" role="group" aria-label="Panel Visibility">
+        <button type="button" id="actExplorer" class="layout-icon-btn active" data-activity="explorer" aria-pressed="true" aria-expanded="true" aria-controls="leftSidebar" title="Toggle Explorer Sidebar">
+          <svg viewBox="0 0 18 18" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+            <rect x="2" y="2.5" width="14" height="13" rx="2"/>
+            <line x1="6.5" y1="2.5" x2="6.5" y2="15.5"/>
+          </svg>
+          <span class="sr-only">Toggle Explorer</span>
+        </button>
+        <button type="button" id="toggleBottomBtn" class="layout-icon-btn active" aria-pressed="true" aria-expanded="true" aria-controls="bottomPanel" title="Toggle Terminal Panel (Ctrl+`)">
+          <svg viewBox="0 0 18 18" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+            <rect x="2" y="2.5" width="14" height="13" rx="2"/>
+            <line x1="2" y1="11" x2="16" y2="11"/>
+          </svg>
+          <span class="sr-only">Toggle Terminal Panel</span>
+        </button>
+        <button type="button" id="togglePromptDrawerBtn" class="layout-icon-btn active" aria-pressed="true" aria-expanded="true" aria-controls="rightDrawer" title="Toggle Agent Drawer">
+          <svg viewBox="0 0 18 18" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+            <rect x="2" y="2.5" width="14" height="13" rx="2"/>
+            <line x1="11.5" y1="2.5" x2="11.5" y2="15.5"/>
+          </svg>
+          <span class="sr-only">Toggle Agent Drawer</span>
+        </button>
+      </div>
     </div>
   </header>
 
   <div class="ide-shell">
-    <nav class="activity-bar" aria-label="Activity Bar">
-      <button type="button" id="actExplorer" class="activity-btn active" data-activity="explorer" aria-pressed="true" title="Explorer">
-        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M3 6h6l2 2h10v11a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6z"/></svg>
-        <span class="sr-only">Explorer</span>
-      </button>
-      <button type="button" id="actPipeline" class="activity-btn" data-activity="pipeline" aria-pressed="false" title="Pipeline Activity">
-        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>
-        <span class="sr-only">Pipeline</span>
-      </button>
-      <button type="button" id="actCheckpoints" class="activity-btn" data-activity="checkpoints" aria-pressed="false" title="Checkpoints &amp; Diff">
-        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="6" cy="6" r="3"/><circle cx="18" cy="18" r="3"/><path d="M8.5 8.5L15.5 15.5"/><circle cx="18" cy="6" r="3"/><path d="M18 9v6"/></svg>
-        <span class="sr-only">Checkpoints</span>
-      </button>
-      <button type="button" id="actRunTests" class="activity-btn" data-activity="tests" aria-pressed="false" title="Run Tests (unittest)">
-        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M9 3h6"/><path d="M10 3v5l-5 9a2 2 0 0 0 1.7 3h10.6a2 2 0 0 0 1.7-3l-5-9V3"/></svg>
-        <span class="sr-only">Run Tests</span>
-      </button>
-    </nav>
-
-    <aside id="leftSidebar" class="left-sidebar" aria-label="Workspace Sidebar">
+    <aside id="leftSidebar" class="left-sidebar" aria-label="Workspace Explorer">
       <div class="sidebar-section explorer-section">
         <div class="sidebar-header">
-          <span class="sidebar-title">Explorer</span>
+          <span class="sidebar-title">EXPLORER</span>
           <div class="sidebar-actions">
-            <button type="button" id="newFileBtn" class="icon-text-btn" title="Create new file in workspace">+ New File</button>
+            <button type="button" id="newFileBtn" class="icon-only-btn" title="Create new file in workspace" aria-label="Create new file in workspace">
+              <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+                <path d="M8 3.5v9M3.5 8h9"/>
+              </svg>
+            </button>
           </div>
         </div>
         <div id="newFileRow" class="new-file-row" hidden>
@@ -96,49 +116,78 @@
           <div id="editorBreadcrumb" class="editor-breadcrumb"><span class="crumb-muted">workspace</span></div>
           <div class="editor-actions">
             <span id="specReadOnlyBadge" class="spec-badge" hidden>Spec (Read-Only)</span>
-            <button type="button" id="unlockTestBtn" class="btn-xs" hidden>Unlock Test File</button>
+            <button type="button" id="unlockTestBtn" class="btn-xs ghost-btn" hidden>Unlock Test File</button>
             <span id="saveStatus" class="save-status"></span>
-            <button type="button" id="saveFileBtn" class="btn-xs" disabled>Save (Ctrl+S)</button>
+            <button type="button" id="saveFileBtn" class="btn-xs ghost-btn" disabled>Save (Ctrl+S)</button>
           </div>
         </div>
         <div class="editor-surface">
           <div id="welcomeState" class="welcome-state">
-            <div class="welcome-card">
-              <div class="welcome-kicker">JUNO AI &mdash; AGENTIC SDLC WORKBENCH</div>
-              <h2>5-Stage Autonomous Software Workbench</h2>
-              <p>Enter a project prompt in the AI Prompt drawer or pick a starter example below to run the Analyst &rarr; Architect &rarr; Developer &rarr; QA &rarr; Writer pipeline.</p>
-              <div class="welcome-examples">
-                <button type="button" class="welcome-example-btn" data-welcome-example="0">Password Strength Checker</button>
-                <button type="button" class="welcome-example-btn" data-welcome-example="1">JSON Task Manager</button>
-                <button type="button" class="welcome-example-btn" data-welcome-example="2">CSV Sales Analytics</button>
-                <button type="button" class="welcome-example-btn" data-welcome-example="3">Interactive Arithmetic Calculator</button>
+            <div class="welcome-minimal">
+              <div class="welcome-emblem-row">
+                <svg viewBox="0 0 40 40" width="38" height="38" fill="none" aria-hidden="true">
+                  <path d="M20 3L34 20 20 37 6 20 20 3z" fill="#7c5cff" fill-opacity="0.14" stroke="#7c5cff" stroke-width="1.5"/>
+                  <path d="M20 11.5L26.5 20 20 28.5 13.5 20 20 11.5z" fill="#a78bfa" fill-opacity="0.35" stroke="#c4b5fd" stroke-width="1.2"/>
+                  <circle cx="20" cy="20" r="2.2" fill="#f4f4f6"/>
+                </svg>
+                <span class="welcome-brand-title">JUNO AI</span>
               </div>
-              <div class="welcome-actions">
-                <button type="button" id="welcomeRunBtn" class="btn-primary">Run 5-Stage SDLC</button>
+
+              <div class="welcome-shortcuts" aria-label="Keyboard Shortcuts">
+                <div class="shortcut-row">
+                  <span class="shortcut-label">Run Build</span>
+                  <span class="shortcut-keys"><kbd>Ctrl</kbd><kbd>Enter</kbd></span>
+                </div>
+                <div class="shortcut-row">
+                  <span class="shortcut-label">Iterate Existing</span>
+                  <span class="shortcut-keys"><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>Enter</kbd></span>
+                </div>
+                <div class="shortcut-row">
+                  <span class="shortcut-label">Save File</span>
+                  <span class="shortcut-keys"><kbd>Ctrl</kbd><kbd>S</kbd></span>
+                </div>
+                <div class="shortcut-row">
+                  <span class="shortcut-label">Toggle Terminal</span>
+                  <span class="shortcut-keys"><kbd>Ctrl</kbd><kbd>`</kbd></span>
+                </div>
+              </div>
+
+              <div class="welcome-examples" aria-label="Starter Examples">
+                <button type="button" class="welcome-example-btn" data-welcome-example="0">Stopwatch Web App</button>
+                <button type="button" class="welcome-example-btn" data-welcome-example="1">Password Checker</button>
+                <button type="button" class="welcome-example-btn" data-welcome-example="2">CLI Calculator</button>
+                <button type="button" class="welcome-example-btn" data-welcome-example="3">JSON Task Manager</button>
               </div>
             </div>
           </div>
           <pre id="lineGutter" class="line-gutter" aria-hidden="true" hidden>1</pre>
-          <textarea id="viewer" spellcheck="false" readonly aria-label="Code Editor" hidden></textarea>
+          <div id="codeEditorWrap" class="code-editor-wrap" hidden>
+            <pre id="highlightLayer" class="highlight-layer" aria-hidden="true"><code id="highlightCode"></code></pre>
+            <textarea id="viewer" spellcheck="false" readonly aria-label="Code Editor" hidden></textarea>
+          </div>
         </div>
       </div>
 
       <div id="bottomResizer" class="resizer-horizontal" role="separator" aria-orientation="horizontal" aria-label="Resize Bottom Panel" tabindex="0"></div>
 
-      <section id="bottomPanel" class="bottom-panel" aria-label="Terminal, Activity, and Diff Panel">
+      <section id="bottomPanel" class="bottom-panel" aria-label="Terminal and Diff Panel">
         <div class="panel-tab-bar" role="tablist" aria-label="Output Views">
-          <button type="button" id="tabTerminal" class="panel-tab active" role="tab" aria-selected="true" aria-controls="panelTerminal">TERMINAL</button>
-          <button type="button" id="tabActivity" class="panel-tab" role="tab" aria-selected="false" aria-controls="panelActivity">PIPELINE ACTIVITY <span id="activityCountBadge" class="tab-count" hidden>0</span></button>
-          <button type="button" id="tabDiff" class="panel-tab" role="tab" aria-selected="false" aria-controls="panelDiff">DIFF</button>
+          <div class="panel-tabs-left">
+            <button type="button" id="tabTerminal" class="panel-tab active" role="tab" aria-selected="true" aria-controls="panelTerminal">TERMINAL</button>
+            <button type="button" id="tabDiff" class="panel-tab" role="tab" aria-selected="false" aria-controls="panelDiff">DIFF</button>
+          </div>
+          <div class="panel-tabs-right">
+            <button type="button" id="openPreviewBtn" class="preview-launch-btn btn-xs" hidden title="Open generated HTML app in a new tab">Open Preview &#8599;</button>
+          </div>
         </div>
 
         <div id="panelTerminal" class="panel-body" role="tabpanel" aria-labelledby="tabTerminal">
           <div class="terminal-toolbar">
             <div class="runner-quick">
-              <button type="button" id="runTestsBtn" class="btn-xs">Run Tests (unittest)</button>
-              <button type="button" id="runAppBtn" class="btn-xs">Run App</button>
+              <button type="button" id="runTestsBtn" class="btn-xs ghost-btn">Run Tests (unittest)</button>
+              <button type="button" id="runAppBtn" class="btn-xs ghost-btn">Run App</button>
               <button type="button" id="termStopBtn" class="btn-danger btn-xs" hidden disabled>Stop</button>
-              <button type="button" id="termClearBtn" class="btn-xs">Clear</button>
+              <button type="button" id="termClearBtn" class="btn-xs ghost-btn">Clear</button>
             </div>
             <div class="runner-meta">
               <span id="testBadge" class="test-badge" hidden></span>
@@ -146,70 +195,134 @@
               <span id="cmdStatus" class="runner-status">Idle</span>
             </div>
           </div>
-          <div class="runner-cmd-row">
-            <input id="cmdInput" type="text" placeholder="Enter command to run in workspace/ (e.g., python -u main.py)" aria-label="Terminal command" />
-            <button type="button" id="cmdRunBtn" class="btn-primary btn-xs">Run</button>
-          </div>
           <div class="terminal-console">
-            <pre id="cmdOutput">Ready. Click Run Tests, Run App, or enter a command above to run inside workspace/.</pre>
-            <div class="terminal-stdin-bar">
+            <pre id="cmdOutput">PS workspace&gt; Ready. Click Run Tests, Run App, or enter a command below.</pre>
+            <div class="runner-cmd-row">
+              <span class="ps-prompt" aria-hidden="true">PS workspace&gt;</span>
+              <input id="cmdInput" type="text" placeholder="Enter command to run in workspace/ (e.g., python -u main.py)" aria-label="Terminal command" />
+              <button type="button" id="cmdRunBtn" class="btn-primary btn-xs">Run</button>
+            </div>
+            <div class="terminal-stdin-bar" id="termStdinBar" hidden>
               <span class="terminal-prompt-glyph" aria-hidden="true">&gt;</span>
-              <input id="termStdinInput" type="text" placeholder="Type stdin input and press Enter..." aria-label="Process stdin input" disabled />
+              <input id="termStdinInput" type="text" placeholder="Process running — type stdin input and press Enter..." aria-label="Process stdin input" disabled />
             </div>
           </div>
-        </div>
-
-        <div id="panelActivity" class="panel-body" role="tabpanel" aria-labelledby="tabActivity" hidden>
-          <div id="feed" class="feed"></div>
         </div>
 
         <div id="panelDiff" class="panel-body" role="tabpanel" aria-labelledby="tabDiff" hidden>
           <div class="diff-toolbar">
             <span id="diffFileInfo" class="diff-info">Last Checkpoint Diff</span>
-            <button type="button" id="diffRefreshBtn" class="btn-xs">Refresh Diff</button>
+            <button type="button" id="diffRefreshBtn" class="btn-xs ghost-btn">Refresh Diff</button>
           </div>
           <div id="diffViewer" class="diff-viewer">No checkpoint diff available yet.</div>
         </div>
       </section>
     </section>
 
-    <aside id="rightDrawer" class="right-drawer" aria-label="Juno AI — Agentic SDLC Workbench Controls">
-      <div class="drawer-header">
-        <span class="sidebar-title">Juno AI — Agentic SDLC Workbench</span>
-        <button type="button" id="rightDrawerCloseBtn" class="btn-xs" title="Collapse AI Prompt Panel">&#10005;</button>
-      </div>
+    <div id="rightResizer" class="resizer-vertical" role="separator" aria-orientation="vertical" aria-label="Resize Agent Drawer" tabindex="0"></div>
 
-      <div class="prompt-toolbar">
-        <label for="promptInput" class="field-label">Project Specification</label>
-        <div class="spec-actions">
-          <div class="examples-dropdown" id="examplesDropdown">
-            <button type="button" id="examplesBtn" class="btn-xs" aria-expanded="false" aria-controls="examplesMenu">Examples &#9662;</button>
-            <div class="examples-menu" id="examplesMenu" hidden>
-              <button type="button" data-example="0">Password Strength Checker</button>
-              <button type="button" data-example="1">JSON Task Manager</button>
-              <button type="button" data-example="2">CSV Sales Analytics</button>
-              <button type="button" data-example="3">Interactive Arithmetic Calculator</button>
-            </div>
-          </div>
-          <button type="button" id="clearPromptBtn" class="btn-xs">Clear</button>
+    <aside id="rightDrawer" class="right-drawer" aria-label="Juno AI Agent Stream">
+      <div class="drawer-header">
+        <div class="drawer-session-meta">
+          <span class="session-status-dot" id="sessionStatusDot" aria-hidden="true"></span>
+          <span id="sessionTitle" class="session-title" title="Current Session">New Session</span>
+        </div>
+        <div class="drawer-header-actions">
+          <button type="button" id="newSessionBtn" class="icon-only-btn" title="New Session / Clear Stream" aria-label="New Session">
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+              <path d="M13 8a5 5 0 1 1-1.46-3.54M13 2.5v2.75h-2.75"/>
+            </svg>
+          </button>
+          <button type="button" id="rightDrawerCloseBtn" class="icon-only-btn" title="Collapse Agent Drawer" aria-label="Collapse Agent Drawer">
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+              <path d="M4 4l8 8M12 4l-8 8"/>
+            </svg>
+          </button>
         </div>
       </div>
 
-      <textarea id="promptInput" placeholder="Describe the software project for Juno AI's 5-agent SDLC pipeline to specify, architect, build, test, and document..."></textarea>
+      <div id="agentStream" class="agent-stream" aria-live="polite">
+        <div id="agentStreamEmpty" class="agent-stream-empty">
+          <svg viewBox="0 0 32 32" width="28" height="28" fill="none" aria-hidden="true">
+            <path d="M16 3L27 16 16 29 5 16 16 3z" fill="#7c5cff" fill-opacity="0.16" stroke="#7c5cff" stroke-width="1.5"/>
+            <circle cx="16" cy="16" r="2.2" fill="#f4f4f6"/>
+          </svg>
+          <h3>Let&rsquo;s build</h3>
+          <p>Describe a project or modification below. Juno&rsquo;s 5-stage pipeline will specify, architect, implement, test, and document it.</p>
+        </div>
 
-      <div class="drawer-options">
-        <label class="checkbox-label"><input type="checkbox" id="autoApprove" /> Auto-approve QA test runs</label>
-        <label class="checkbox-label"><input type="checkbox" id="pauseAfterSpec" /> Pause for Spec Review</label>
+        <div id="sessionPromptCard" class="session-prompt-card" hidden>
+          <div class="prompt-card-label">Prompt</div>
+          <div id="sessionPromptText" class="prompt-card-text"></div>
+        </div>
+
+        <div id="stageChecklistCard" class="stage-checklist-card" aria-label="SDLC Pipeline Stages">
+          <div class="checklist-header">
+            <span class="checklist-title">5-Stage SDLC Pipeline</span>
+            <span id="checklistProgress" class="checklist-progress">0/5</span>
+          </div>
+          <div class="checklist-rows">
+            <div id="pill-analyst" class="stage-pill">
+              <span class="stage-icon" aria-hidden="true"></span>
+              <span class="stage-title">1. Product Analyst</span>
+              <span class="stage-meta">Pending</span>
+            </div>
+            <div id="pill-architect" class="stage-pill">
+              <span class="stage-icon" aria-hidden="true"></span>
+              <span class="stage-title">2. System Architect</span>
+              <span class="stage-meta">Pending</span>
+            </div>
+            <div id="pill-developer" class="stage-pill">
+              <span class="stage-icon" aria-hidden="true"></span>
+              <span class="stage-title">3. Senior Developer</span>
+              <span class="stage-meta">Pending</span>
+            </div>
+            <div id="pill-qa_debugger" class="stage-pill">
+              <span class="stage-icon" aria-hidden="true"></span>
+              <span class="stage-title">4. QA &amp; Debugger</span>
+              <span class="stage-meta">Pending</span>
+            </div>
+            <div id="pill-writer" class="stage-pill">
+              <span class="stage-icon" aria-hidden="true"></span>
+              <span class="stage-title">5. Technical Writer</span>
+              <span class="stage-meta">Pending</span>
+            </div>
+          </div>
+        </div>
+
+        <div id="feed" class="feed"></div>
       </div>
 
-      <div class="drawer-actions">
-        <button type="button" id="runBtn" class="btn-primary" disabled>Run 5-Stage SDLC</button>
-        <button type="button" id="iterateBtn" disabled>Iterate / Modify Existing</button>
-        <button type="button" id="stopBtn" class="btn-danger" hidden disabled>Stop</button>
-      </div>
-
-      <div class="drawer-hint">
-        Shortcuts: <code>Ctrl+S</code> save file &bull; Drag splitters or use arrow keys to resize panes.
+      <div class="docked-composer">
+        <div class="composer-box">
+          <textarea id="promptInput" rows="2" placeholder="Ask Juno to build or modify a project..."></textarea>
+          <div class="composer-options">
+            <label class="checkbox-label"><input type="checkbox" id="autoApprove" /> Auto-approve QA</label>
+            <label class="checkbox-label"><input type="checkbox" id="pauseAfterSpec" /> Spec Review</label>
+          </div>
+          <div class="composer-toolbar">
+            <div class="composer-left">
+              <div class="examples-dropdown" id="examplesDropdown">
+                <button type="button" id="examplesBtn" class="composer-chip-btn" aria-expanded="false" aria-controls="examplesMenu">Examples &#9662;</button>
+                <div class="examples-menu" id="examplesMenu" hidden>
+                  <button type="button" data-example="0">Stopwatch Web App</button>
+                  <button type="button" data-example="1">Password Checker</button>
+                  <button type="button" data-example="2">CLI Calculator</button>
+                  <button type="button" data-example="3">JSON Task Manager</button>
+                </div>
+              </div>
+              <select id="buildModeSelect" class="mode-select" aria-label="Build Mode">
+                <option value="new">New Build</option>
+                <option value="iterate">Iterate Existing</option>
+              </select>
+              <button type="button" id="clearPromptBtn" class="composer-chip-btn" title="Clear prompt">Clear</button>
+            </div>
+            <div class="composer-right">
+              <button type="button" id="runBtn" class="btn-primary composer-submit-btn" disabled>Run</button>
+              <button type="button" id="stopBtn" class="btn-danger composer-submit-btn" hidden disabled>Stop</button>
+            </div>
+          </div>
+        </div>
       </div>
     </aside>
   </div>
@@ -221,6 +334,7 @@
       <span id="statusBarStage" class="status-item">Stage 0/5</span>
     </div>
     <div class="status-right">
+      <span id="statusBarCursor" class="status-item"></span>
       <span id="statusBarTests" class="status-item">Tests: —</span>
     </div>
   </footer>
@@ -232,7 +346,7 @@
       </div>
       <p id="confirmModalMessage" class="modal-message"></p>
       <div class="modal-actions">
-        <button type="button" id="confirmModalCancelBtn">Cancel</button>
+        <button type="button" id="confirmModalCancelBtn" class="ghost-btn">Cancel</button>
         <button type="button" id="confirmModalOkBtn" class="btn-primary">Confirm</button>
       </div>
     </div>

@@ -1928,11 +1928,16 @@ class TestAgenticSoftwareFactory(unittest.TestCase):
         self.assertIn("mobileGuardrail", html)
         self.assertIn("welcomeState", html)
         self.assertIn("confirmModal", html)
+        self.assertIn('id="runBtn"', html)
+        self.assertIn('id="buildModeSelect"', html)
+        self.assertIn('id="promptInput"', html)
         self.assertNotIn("UTF-8 | Spaces: 4", html)
         self.assertNotIn("stagesDrawer", html)
         self.assertIn("@media (max-width: 899px)", css)
         self.assertNotIn("window.confirm", js)
         self.assertNotIn("/api/session-token", js)
+        for dom_id in ("runBtn", "buildModeSelect", "promptInput", "welcomeState"):
+            self.assertIn(dom_id, js)
 
 
 if __name__ == "__main__":
