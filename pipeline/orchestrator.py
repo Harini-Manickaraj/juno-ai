@@ -1,10 +1,12 @@
 import argparse
 import ast
 import hashlib
+import io
 import re
 import sys
 import threading
 import time
+import tokenize
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
@@ -20,6 +22,7 @@ STAGE_ORDER = [
     ("developer", "Stage 3: Core Implementation"),
     ("qa_debugger", "Stage 4: QA Testing & Self-Healing"),
     ("writer", "Stage 5: Technical Documentation"),
+    ("reviewer", "Stage 6: Code Review"),
 ]
 
 
@@ -440,6 +443,19 @@ def _build_stage_prompt(
             "Write/update a clear, accurate `README.md` at workspace root (`file_path='README.md'`) "
             "immediately using `write_file`."
         )
+    if stage_key == "reviewer":
+        label = "Follow-up Modification Request" if iterate else "Original Project Request"
+        gen_files = _list_generated_files()
+        files_listing = "\n".join(f"- {f}" for f in gen_files) if gen_files else "(none)"
+        trace_md = _read_workspace_text(".factory/05_traceability.md")
+        return (
+            f"{label}:\n{user_request}\n\n"
+            f"Workspace Files:\n{files_listing}\n\n"
+            f"--- .factory/05_traceability.md ---\n{trace_md or '(not generated)'}\n\n"
+            "Inspect the requirements, source files, and tests using `list_files`, `read_file`, and `grep_search`. "
+            "Write your prioritized findings ONLY to `.factory/06_review.md` (`file_path='.factory/06_review.md'`) "
+            "with sections `## Blocking Findings`, `## Non-Blocking Suggestions`, and `## Verdict` (`APPROVE` or `CHANGES_REQUESTED`)."
+        )
     raise ValueError(f"Unknown stage: {stage_key}")
 
 
@@ -457,6 +473,165 @@ def _write_qa_report(failure_output: str) -> None:
         f"```\n{failure_output}\n```\n"
     )
     report_path.write_text(content, encoding="utf-8")
+
+
+def _has_blocking_review_findings(review_text: str) -> bool:
+    """Return True if .factory/06_review.md reports blocking findings or requests changes."""
+    cleaned = (review_text or "").strip()
+    if not cleaned:
+        return False
+    if re.search(r"^\s*[-*]?\s*(?:\[BLOCKING\]|BLOCKING\s*:|Severity\s*:\s*Blocking)\b", cleaned, re.IGNORECASE | re.MULTILINE):
+        return True
+    if re.search(r"\bCHANGES_REQUESTED\b", cleaned):
+        return True
+    section_match = re.search(
+        r"^##\s+Blocking Findings\b(.*?)(?:^##\s+|\Z)",
+        cleaned,
+        re.IGNORECASE | re.MULTILINE | re.DOTALL,
+    )
+    if section_match:
+        body = section_match.group(1).strip()
+        stripped = re.sub(r"^[-*]\s*", "", body).strip().rstrip(".").lower()
+        if stripped and stripped not in {"none", "n/a", "(none)", "no blocking findings"}:
+            return True
+    return False
+
+
+def _extract_test_trace_corpus(test_files: List[Path]) -> tuple[List[str], List[str]]:
+    """Return (test_names, docstrings_and_comments) extracted from workspace test_*.py files."""
+    test_names: List[str] = []
+    docs_and_comments: List[str] = []
+    for fpath in test_files:
+        try:
+            text = fpath.read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            continue
+        try:
+            tree = ast.parse(text, filename=str(fpath))
+            mod_doc = ast.get_docstring(tree)
+            if mod_doc:
+                docs_and_comments.append(mod_doc)
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        test_names.append(node.name)
+                    doc = ast.get_docstring(node)
+                    if doc:
+                        docs_and_comments.append(doc)
+        except SyntaxError:
+            pass
+        try:
+            for tok in tokenize.generate_tokens(io.StringIO(text).readline):
+                if tok.type == tokenize.COMMENT:
+                    docs_and_comments.append(tok.string)
+        except (tokenize.TokenError, IndentationError):
+            pass
+    return test_names, docs_and_comments
+
+
+def check_requirement_traceability() -> Dict[str, Any]:
+    """Verify FR-* IDs across .factory/01_requirements.md, .factory/03_tasks.md, and test_*.py.
+
+    Writes `.factory/05_traceability.md` with a coverage matrix and returns gap metadata.
+    """
+    ws = tools.WORKSPACE_DIR
+    req_text = _read_workspace_text(".factory/01_requirements.md")
+    tasks_text = _read_workspace_text(".factory/03_tasks.md")
+    test_files = _iter_workspace_test_files()
+
+    raw_ids = re.findall(r"\bFR-\d+[A-Za-z0-9_-]*\b", req_text)
+    fr_ids = list(dict.fromkeys(raw_ids))
+
+    test_names, docs_and_comments = _extract_test_trace_corpus(test_files)
+    joined_docs = "\n".join(docs_and_comments)
+
+    rows: List[str] = []
+    missing_in_tasks: List[str] = []
+    missing_in_tests: List[str] = []
+
+    for fr_id in fr_ids:
+        id_pat = re.compile(rf"\b{re.escape(fr_id)}\b")
+        in_tasks = bool(id_pat.search(tasks_text))
+        alt_name_pat = re.compile(rf"(?:^|_){re.escape(fr_id.replace('-', '_'))}(?:_|$)", re.IGNORECASE)
+        in_tests = bool(id_pat.search(joined_docs)) or any(
+            alt_name_pat.search(name) for name in test_names
+        )
+        if not in_tasks:
+            missing_in_tasks.append(fr_id)
+        if not in_tests:
+            missing_in_tests.append(fr_id)
+        status = "COVERED" if (in_tasks and in_tests) else "GAP"
+        rows.append(
+            f"| {fr_id} | {'Yes' if in_tasks else 'No'} | {'Yes' if in_tests else 'No'} | {status} |"
+        )
+
+    covered_count = sum(
+        1 for fr_id in fr_ids if fr_id not in missing_in_tasks and fr_id not in missing_in_tests
+    )
+
+    lines = [
+        "# Requirement Traceability Matrix",
+        "",
+        "| FR ID | In `.factory/03_tasks.md` | In `test_*.py` | Status |",
+        "| :--- | :---: | :---: | :---: |",
+    ]
+    if rows:
+        lines.extend(rows)
+        lines.extend([
+            "",
+            f"**Summary:** {covered_count}/{len(fr_ids)} requirements fully traced across tasks and tests.",
+        ])
+    else:
+        lines.extend([
+            "| (none) | — | — | NO_FR_IDS |",
+            "",
+            "**Summary:** No `FR-*` identifiers found in `.factory/01_requirements.md`.",
+        ])
+
+    warning_parts: List[str] = []
+    if missing_in_tasks:
+        warning_parts.append(f"missing in tasks: {', '.join(missing_in_tasks)}")
+    if missing_in_tests:
+        warning_parts.append(f"missing in tests: {', '.join(missing_in_tests)}")
+
+    warning = ""
+    if warning_parts:
+        warning = f"[TRACEABILITY] Coverage gaps detected ({'; '.join(warning_parts)})."
+        lines.extend(["", "## Warnings", f"- {warning}"])
+
+    factory_dir = ws / ".factory"
+    factory_dir.mkdir(parents=True, exist_ok=True)
+    (factory_dir / "05_traceability.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    return {
+        "fr_ids": fr_ids,
+        "covered_count": covered_count,
+        "missing_in_tasks": missing_in_tasks,
+        "missing_in_tests": missing_in_tests,
+        "warning": warning,
+    }
+
+
+def _emit_traceability_report(
+    stage_key: str,
+    role: str,
+    res: AgentRunResult,
+    emit: Callable[[Dict[str, Any]], None],
+) -> None:
+    """Run deterministic traceability check and emit a warning event on gaps."""
+    trace = check_requirement_traceability()
+    if ".factory/05_traceability.md" not in res.artifacts_touched:
+        res.artifacts_touched.append(".factory/05_traceability.md")
+    if trace["warning"]:
+        emit({
+            "type": "tool_result",
+            "stage_key": stage_key,
+            "role": role,
+            "tool": trace["warning"],
+            "output": trace["warning"],
+            "detail": trace["warning"],
+        })
+        res.summary = f"{res.summary}\n{trace['warning']}" if res.summary else trace["warning"]
 
 
 def run_software_factory(
@@ -512,7 +687,8 @@ def run_software_factory(
         )
 
     if auto_approve_tests and confirm_fn is None:
-        confirm_fn = lambda _cmd: True
+        def confirm_fn(_cmd: str) -> bool:
+            return True
 
     emit({
         "type": "pipeline_start",
@@ -578,6 +754,14 @@ def run_software_factory(
             stage_start_commit = tools.get_head_commit()
             qa_pre_ast_hashes = _snapshot_test_ast_hashes()
             qa_pre_tests, qa_pre_asserts = _count_tests_and_assertions()
+        elif stage_key == "reviewer":
+            stage_t0 = time.perf_counter()
+            tools.checkpoint_workspace("stage_start: reviewer")
+            stage_start_commit = tools.get_head_commit()
+            qa_pre_ast_hashes = _snapshot_test_ast_hashes()
+            qa_pre_tests, qa_pre_asserts = _count_tests_and_assertions()
+
+        if stage_key == "qa_debugger":
 
             test_files = list(tools.WORKSPACE_DIR.glob("test_*.py"))
             workspace_files = _list_generated_files()
@@ -615,6 +799,7 @@ def run_software_factory(
                             total_tokens=0,
                             elapsed_sec=stage_elapsed,
                         )
+                        _emit_traceability_report(stage_key, agent.role, res, emit)
                         stage_results.append(res)
                         summaries[stage_key] = res.summary
                         emit({
@@ -874,6 +1059,113 @@ def run_software_factory(
                             )
 
             res.elapsed_sec = round(time.perf_counter() - stage_t0, 2)
+            if res.success:
+                _emit_traceability_report(stage_key, agent.role, res, emit)
+
+        # ── Code Reviewer post-processing: blocking findings -> fix + retest ─
+        if stage_key == "reviewer":
+            review_file = tools.WORKSPACE_DIR / ".factory" / "06_review.md"
+            if not review_file.exists():
+                review_file.parent.mkdir(parents=True, exist_ok=True)
+                review_file.write_text(
+                    f"# Code Review Report\n\n## Blocking Findings\nNone.\n\n## Summary\n{res.summary}\n\n## Verdict\nAPPROVE\n",
+                    encoding="utf-8",
+                )
+                if ".factory/06_review.md" not in res.artifacts_touched:
+                    res.artifacts_touched.append(".factory/06_review.md")
+            review_text = _read_workspace_text(".factory/06_review.md")
+            if _has_blocking_review_findings(review_text):
+                if _is_cancelled():
+                    return _finish_cancelled(stage_title)
+                emit({
+                    "type": "code_review_fix_start",
+                    "stage_key": stage_key,
+                    "detail": "Blocking review finding detected — invoking bounded Developer fix pass.",
+                })
+                dev_fix_prompt = (
+                    f"Original Project Request:\n{user_request}\n\n"
+                    "URGENT — Code Review reported blocking findings in `.factory/06_review.md`. "
+                    "Address every blocking finding in the non-test production source files "
+                    "(do NOT modify `test_*.py` files).\n\n"
+                    f"--- .factory/06_review.md ---\n{review_text}"
+                )
+                dev_fix_agent = SpecializedAgent(
+                    role="Senior Developer",
+                    allowed_tools=["read_file", "write_file", "edit_file", "list_files"],
+                    max_steps=6,
+                    system_prompt=agents["developer"].system_prompt,
+                )
+                fix_res = dev_fix_agent.run(
+                    task_prompt=dev_fix_prompt,
+                    on_event=on_event,
+                    confirm_fn=confirm_fn,
+                    cancel_event=cancel_event,
+                )
+                if _is_cancelled() or fix_res.error == "cancelled":
+                    return _finish_cancelled(stage_title)
+                emit({
+                    "type": "code_review_fix_end",
+                    "stage_key": stage_key,
+                    "developer_success": fix_res.success,
+                    "developer_summary": fix_res.summary,
+                })
+
+                review_cheat_msg = _check_anti_cheat_and_rollback(
+                    qa_pre_ast_hashes,
+                    qa_pre_tests,
+                    qa_pre_asserts,
+                    stage_start_commit,
+                    context_label="Code review fix pass",
+                )
+                if review_cheat_msg:
+                    emit({"type": "anti_cheat_violation", "stage_key": stage_key, "detail": review_cheat_msg})
+                    res = AgentRunResult(
+                        role=agent.role,
+                        success=False,
+                        summary=review_cheat_msg,
+                        steps_used=res.steps_used + fix_res.steps_used,
+                        total_tokens=res.total_tokens + fix_res.total_tokens,
+                        elapsed_sec=round(time.perf_counter() - stage_t0, 2),
+                        error="anti_cheat_violation",
+                    )
+                else:
+                    emit({
+                        "type": "tool_call",
+                        "stage_key": stage_key,
+                        "role": agent.role,
+                        "tool": "run_command",
+                        "args": {"command": "python -m unittest discover -v"},
+                    })
+                    tools.set_current_cancel_event(cancel_event)
+                    try:
+                        review_test_out = tools.run_command("python -m unittest discover -v", auto_approve=True)
+                    finally:
+                        tools.set_current_cancel_event(None)
+                    if _is_cancelled():
+                        return _finish_cancelled(stage_title)
+                    emit({
+                        "type": "tool_result",
+                        "stage_key": stage_key,
+                        "role": agent.role,
+                        "tool": "run_command",
+                        "result": review_test_out,
+                    })
+                    res.steps_used += fix_res.steps_used
+                    res.total_tokens += fix_res.total_tokens
+                    res.artifacts_touched = sorted(set(res.artifacts_touched + fix_res.artifacts_touched))
+                    if _unittest_passed(review_test_out):
+                        res.success = True
+                        res.error = None
+                        res.summary = (
+                            f"Blocking review findings fixed and unit tests re-verified.\n{review_test_out}"
+                        )
+                    else:
+                        res.success = False
+                        res.error = "review_fix_tests_failed"
+                        res.summary = (
+                            f"Unit tests failed after Code Reviewer fix pass.\n{review_test_out}"
+                        )
+            res.elapsed_sec = round(time.perf_counter() - stage_t0, 2)
 
         # ── Spec approval gate: pause after Stage 2 if requested ──────────
         if stage_key == "architect" and pause_after_spec and not is_iterate and res.success:
@@ -1083,10 +1375,10 @@ def run_quick_fix(
 def _cli_event_printer(event: Dict[str, Any]) -> None:
     etype = event.get("type")
     if etype == "stage_start":
-        print(f"\n{'='*65}\n[{event['stage_index']}/5] {event['stage_title']}\n{'='*65}")
+        print(f"\n{'='*65}\n[{event['stage_index']}/{len(STAGE_ORDER)}] {event['stage_title']}\n{'='*65}")
     elif etype == "tool_call":
         print(f"  -> ({event.get('role', '?')}) {event['tool']}({list(event.get('args', {}).keys())})")
-    elif etype == "tool_result" and str(event.get("tool", "")).startswith("[ITERATE]"):
+    elif etype == "tool_result" and str(event.get("tool", "")).startswith(("[ITERATE]", "[TRACEABILITY]")):
         print(f"  [WARN] {event.get('output') or event['tool']}")
     elif etype == "stage_end":
         status = "PASS" if event["success"] else "FAIL"
@@ -1102,6 +1394,11 @@ def _cli_event_printer(event: Dict[str, Any]) -> None:
     elif etype == "qa_feedback_loop_end":
         ok = event.get("developer_success")
         print(f"  [QA->Dev] Developer repair {'succeeded' if ok else 'failed'}.")
+    elif etype == "code_review_fix_start":
+        print(f"  [Review->Dev] {event.get('detail', 'Bounded review fix pass starting...')}")
+    elif etype == "code_review_fix_end":
+        ok = event.get("developer_success")
+        print(f"  [Review->Dev] Developer fix {'succeeded' if ok else 'failed'}.")
 
 
 def main() -> None:

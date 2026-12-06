@@ -1,4 +1,5 @@
 import difflib
+import logging
 import os
 import re
 import shutil
@@ -22,7 +23,7 @@ _SENSITIVE_ENV_RE = re.compile(
 
 # Strict cross-platform allowlist of environment variables exposed to child processes.
 # Note: HOME and USERPROFILE are intentionally excluded so child processes cannot
-# expand ~ to read ~/.aivar/.env or user home secrets.
+# expand ~ to read ~/.juno/.env or user home secrets.
 _SAFE_ENV_ALLOWLIST = frozenset({
     "PATH",
     "SYSTEMROOT",
@@ -66,15 +67,13 @@ WORKSPACE_DIR.mkdir(parents=True, exist_ok=True)
 
 
 def resolve_env_file() -> Path:
-    """Resolve .env path: JUNO_ENV_FILE -> AIVAR_ENV_FILE -> ~/.juno/.env -> ~/.aivar/.env -> repo .env."""
-    for env_var in ("JUNO_ENV_FILE", "AIVAR_ENV_FILE"):
-        override = os.getenv(env_var, "").strip()
-        if override:
-            return Path(override).expanduser().resolve()
-    for folder in (".juno", ".aivar"):
-        home_env = Path.home() / folder / ".env"
-        if home_env.is_file():
-            return home_env.resolve()
+    """Resolve .env path: JUNO_ENV_FILE -> ~/.juno/.env -> repo .env."""
+    override = os.getenv("JUNO_ENV_FILE", "").strip()
+    if override:
+        return Path(override).expanduser().resolve()
+    home_env = Path.home() / ".juno" / ".env"
+    if home_env.is_file():
+        return home_env.resolve()
     return (BASE_DIR / ".env").resolve()
 
 
@@ -131,6 +130,7 @@ _ROLE_WRITE_PREFIXES: dict[str, list[str] | None] = {
     "Senior Developer":   None,          # custom check: allow any EXCEPT .factory/ and existing test_* overwrites
     "QA & Debugger":      None,          # custom check: allow .factory/04_ and non-test bug fixes; block test_* writes/deletes
     "Technical Writer":   ["README.md", "docs/"],
+    "Code Reviewer":      [".factory/06_review.md"],
 }
 
 
@@ -199,7 +199,7 @@ def check_write_permission(role: str, file_path: str, operation: str = "write") 
         return  # no restriction
     for prefix in prefixes:
         cf_prefix = prefix.casefold()
-        if prefix == "README.md":
+        if prefix in ("README.md", ".factory/06_review.md"):
             if cf_rel == cf_prefix:
                 return
         elif cf_rel.startswith(cf_prefix):
@@ -431,8 +431,8 @@ def _ensure_workspace_git() -> None:
             git_dir.unlink()
 
     _git("init")
-    _git("config", "user.email", "agent@aivar.local")
-    _git("config", "user.name", "AIVAR Agent")
+    _git("config", "user.email", "agent@juno.local")
+    _git("config", "user.name", "Juno Agent")
     _git("config", "core.autocrlf", "false")
     _git("add", "-A")
     _git("commit", "-m", "checkpoint: initial workspace", "--allow-empty")
@@ -658,6 +658,60 @@ def todo_write(tasks: list[str] | None = None, completed: list[str] | None = Non
     return f"Plan updated ({len(completed_set)}/{len(active_tasks)} completed)."
 
 
+def is_docker_sandbox_enabled() -> bool:
+    """Return True when JUNO_DOCKER_SANDBOX requests container-isolated execution."""
+    return os.getenv("JUNO_DOCKER_SANDBOX", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def build_docker_command(
+    command: str,
+    workspace_dir: Path | None = None,
+    interactive: bool = False,
+) -> tuple[list[str], str | None]:
+    """Build hardened ``docker run`` arguments or return a fallback warning if docker is missing."""
+    docker_bin = shutil.which("docker")
+    if not docker_bin:
+        return (
+            [],
+            "Docker sandbox requested (JUNO_DOCKER_SANDBOX=1) but `docker` was not found on PATH; "
+            "falling back to local execution.",
+        )
+
+    ws = str((workspace_dir or WORKSPACE_DIR).resolve())
+    image = os.getenv("JUNO_DOCKER_IMAGE", "python:3.12-slim").strip() or "python:3.12-slim"
+    memory = os.getenv("JUNO_DOCKER_MEMORY", "512m").strip() or "512m"
+    cpus = os.getenv("JUNO_DOCKER_CPUS", "1.0").strip() or "1.0"
+
+    args = [
+        docker_bin,
+        "run",
+        "--rm",
+        "--network",
+        "none",
+        "--read-only",
+        "--tmpfs",
+        "/tmp:rw,noexec,nosuid,size=64m",
+        "--memory",
+        memory,
+        "--cpus",
+        cpus,
+        "--pids-limit",
+        "128",
+        "-e",
+        "PYTHONDONTWRITEBYTECODE=1",
+        "-e",
+        "PYTHONUNBUFFERED=1",
+        "-v",
+        f"{ws}:/workspace:rw",
+        "-w",
+        "/workspace",
+    ]
+    if interactive:
+        args.append("-i")
+    args.extend([image, "sh", "-c", command])
+    return args, None
+
+
 def run_command(command: str, auto_approve: bool = False) -> str:
     """Runs a shell command inside WORKSPACE_DIR with denylist filtering and HITL approval."""
     for blocked in COMMAND_DENYLIST:
@@ -674,12 +728,24 @@ def run_command(command: str, auto_approve: bool = False) -> str:
     if cancel_ev is not None and cancel_ev.is_set():
         return "Command cancelled by user."
 
+    exec_target: str | list[str] = command
+    use_shell = True
+    fallback_note = ""
+    if is_docker_sandbox_enabled():
+        docker_args, fallback_msg = build_docker_command(command, interactive=False)
+        if docker_args:
+            exec_target = docker_args
+            use_shell = False
+        elif fallback_msg:
+            logging.getLogger("juno.tools").warning(fallback_msg)
+            fallback_note = f"{fallback_msg}\n"
+
     try:
         safe_env = _make_safe_env()
         if cancel_ev is None:
             result = subprocess.run(
-                command,
-                shell=True,
+                exec_target,
+                shell=use_shell,
                 cwd=str(WORKSPACE_DIR),
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
@@ -692,7 +758,7 @@ def run_command(command: str, auto_approve: bool = False) -> str:
             stderr = result.stderr
         else:
             popen_kwargs: dict = {
-                "shell": True,
+                "shell": use_shell,
                 "cwd": str(WORKSPACE_DIR),
                 "stdin": subprocess.DEVNULL,
                 "stdout": subprocess.PIPE,
@@ -704,7 +770,7 @@ def run_command(command: str, auto_approve: bool = False) -> str:
                 popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
             else:
                 popen_kwargs["start_new_session"] = True
-            proc = subprocess.Popen(command, **popen_kwargs)
+            proc = subprocess.Popen(exec_target, **popen_kwargs)
             comm_result: dict[str, str] = {}
             comm_done = threading.Event()
 
@@ -734,6 +800,8 @@ def run_command(command: str, auto_approve: bool = False) -> str:
             stderr = comm_result.get("stderr", "")
 
         output = f"Exit Code: {returncode}\n"
+        if fallback_note:
+            output += fallback_note
         if stdout:
             output += f"STDOUT:\n{stdout}\n"
         if stderr:

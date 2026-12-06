@@ -1,6 +1,7 @@
 {
-  "benchmark": "Juno AI 5-Task End-to-End SDLC Suite",
-  "source_report_section": "REPORT.md Section 5.1",
+  "benchmark": "Juno AI 5-Task End-to-End SDLC Suite (Legacy Manual Record)",
+  "legacy_manual_data": true,
+  "note": "LEGACY MANUAL DATA: Early single-run metrics transcribed from REPORT.md Section 5.1 prior to automated multi-run output in benchmarks/results/<timestamp>.json. Run `python scripts/run_benchmarks.py --runs 3` for verified multi-run raw data.",
   "summary": {
     "total_tasks": 5,
     "passed": 5,

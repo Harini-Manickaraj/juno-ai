@@ -47,6 +47,7 @@ class AgentRunResult:
     elapsed_sec: float = 0.0
     artifacts_touched: List[str] = field(default_factory=list)
     error: Optional[str] = None
+    model_used: Optional[str] = None
 
 
 def _unittest_passed(output: str) -> bool:
@@ -174,6 +175,7 @@ class SpecializedAgent:
         for model_name in MODEL_CHAIN:
             for attempt in range(max_attempts):
                 try:
+                    self._last_model_used = model_name
                     return client.models.generate_content(
                         model=model_name,
                         contents=contents,
@@ -243,6 +245,8 @@ class SpecializedAgent:
         total_tokens = 0
         artifacts_touched: List[str] = []
         recent_signatures: List[str] = []
+        models_seen: List[str] = []
+        self._last_model_used: Optional[str] = None
 
         def emit(payload: Dict[str, Any]) -> None:
             if on_event:
@@ -268,6 +272,8 @@ class SpecializedAgent:
             contents = self._trim_history(contents)
             try:
                 response = self._call_gemini(client, contents, tool_decls)
+                if getattr(self, "_last_model_used", None):
+                    models_seen.append(self._last_model_used)
             except Exception as exc:
                 return AgentRunResult(
                     role=self.role,
@@ -278,6 +284,7 @@ class SpecializedAgent:
                     elapsed_sec=round(time.time() - start_time, 2),
                     artifacts_touched=artifacts_touched,
                     error=str(exc),
+                    model_used=", ".join(dict.fromkeys(models_seen)) or None,
                 )
 
             usage = getattr(response, "usage_metadata", None)
@@ -305,6 +312,7 @@ class SpecializedAgent:
                     total_tokens=total_tokens,
                     elapsed_sec=round(time.time() - start_time, 2),
                     artifacts_touched=sorted(set(artifacts_touched)),
+                    model_used=", ".join(dict.fromkeys(models_seen)) or None,
                 )
 
             response_parts: List[types.Part] = []
@@ -380,6 +388,7 @@ class SpecializedAgent:
                                 total_tokens=total_tokens,
                                 elapsed_sec=round(time.time() - start_time, 2),
                                 artifacts_touched=sorted(set(artifacts_touched)),
+                                model_used=", ".join(dict.fromkeys(models_seen)) or None,
                             )
                         result_str += f"\n\n[Auto-Test Verification]\n{auto_test}"
                         if "ran 0 tests" in auto_test.lower() or "no tests ran" in auto_test.lower():
@@ -407,6 +416,7 @@ class SpecializedAgent:
                         total_tokens=total_tokens,
                         elapsed_sec=round(time.time() - start_time, 2),
                         artifacts_touched=sorted(set(artifacts_touched)),
+                        model_used=", ".join(dict.fromkeys(models_seen)) or None,
                     )
 
                 trimmed_obs = _truncate_output(result_str)
@@ -435,4 +445,5 @@ class SpecializedAgent:
             elapsed_sec=round(time.time() - start_time, 2),
             artifacts_touched=sorted(set(artifacts_touched)),
             error="max_steps_exceeded",
+            model_used=", ".join(dict.fromkeys(models_seen)) or None,
         )

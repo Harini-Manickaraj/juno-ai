@@ -35,7 +35,7 @@ def _mock_text_response(text: str) -> types.GenerateContentResponse:
 class TestAgenticSoftwareFactory(unittest.TestCase):
     def setUp(self):
         self._orig_workspace_dir = tools.WORKSPACE_DIR
-        self._temp_dir = Path(tempfile.mkdtemp(prefix="aivar_test_ws_")).resolve()
+        self._temp_dir = Path(tempfile.mkdtemp(prefix="juno_test_ws_")).resolve()
         tools.WORKSPACE_DIR = self._temp_dir
 
     def tearDown(self):
@@ -44,16 +44,19 @@ class TestAgenticSoftwareFactory(unittest.TestCase):
 
     @staticmethod
     def _auth_headers() -> dict[str, str]:
-        return {"X-AIVAR-Token": web_server.SESSION_TOKEN}
+        return {"X-Juno-Token": web_server.SESSION_TOKEN}
 
     def test_role_least_privilege_permissions(self):
         agents = create_sdlc_agents()
-        self.assertEqual(set(agents.keys()), {"analyst", "architect", "developer", "qa_debugger", "writer"})
+        self.assertEqual(set(agents.keys()), {"analyst", "architect", "developer", "qa_debugger", "writer", "reviewer"})
         self.assertNotIn("run_command", agents["analyst"].allowed_tools)
         self.assertNotIn("run_command", agents["architect"].allowed_tools)
         self.assertNotIn("run_command", agents["developer"].allowed_tools)
         self.assertNotIn("run_command", agents["writer"].allowed_tools)
         self.assertNotIn("run_command", agents["qa_debugger"].allowed_tools)
+        self.assertNotIn("run_command", agents["reviewer"].allowed_tools)
+        self.assertNotIn("edit_file", agents["reviewer"].allowed_tools)
+        self.assertEqual(agents["reviewer"].allowed_tools, ["list_files", "read_file", "grep_search", "write_file"])
 
     def test_workspace_sandbox_blocks_traversal_and_git_metadata(self):
         with self.assertRaises(ValueError):
@@ -79,6 +82,15 @@ class TestAgenticSoftwareFactory(unittest.TestCase):
             # Stage 5: Technical Writer
             _mock_fn_response("write_file", {"file_path": "README.md", "content": "# Calc\nVerified module."}),
             _mock_text_response("Documentation complete."),
+            # Stage 6: Code Reviewer
+            _mock_fn_response(
+                "write_file",
+                {
+                    "file_path": ".factory/06_review.md",
+                    "content": "# Code Review\n\n## Blocking Findings\nNone.\n\n## Verdict\nAPPROVE\n",
+                },
+            ),
+            _mock_text_response("Review approved."),
         ]
         call_idx = {"i": 0}
 
@@ -93,12 +105,13 @@ class TestAgenticSoftwareFactory(unittest.TestCase):
             result = run_software_factory("Build calc.py", auto_approve_tests=True)
 
         self.assertTrue(result.success)
-        self.assertEqual(len(result.stages), 5)
+        self.assertEqual(len(result.stages), 6)
         self.assertTrue((tools.WORKSPACE_DIR / ".factory/01_requirements.md").exists())
         self.assertTrue((tools.WORKSPACE_DIR / ".factory/02_architecture.md").exists())
         self.assertTrue((tools.WORKSPACE_DIR / "calc.py").exists())
         self.assertTrue((tools.WORKSPACE_DIR / "test_calc.py").exists())
         self.assertTrue((tools.WORKSPACE_DIR / "README.md").exists())
+        self.assertTrue((tools.WORKSPACE_DIR / ".factory/06_review.md").exists())
 
     def test_web_workbench_endpoints(self):
         client = TestClient(web_server.app)
@@ -307,7 +320,6 @@ class TestAgenticSoftwareFactory(unittest.TestCase):
 
     def test_fallback_readme_summary_marked_degraded(self):
         """Stage 5 fallback summary must contain 'DEGRADED' marker."""
-        from unittest.mock import MagicMock
         from agents.base_agent import AgentRunResult
 
         # Patch writer agent.run to simulate failure
@@ -324,13 +336,8 @@ class TestAgenticSoftwareFactory(unittest.TestCase):
                 **create_sdlc_agents(),
                 "writer": writer,
             }):
-                # Only test the writer fallback path in isolation
-                from pipeline.orchestrator import _build_fallback_readme
-                from agents.base_agent import AgentRunResult as ARR
-                import time
-
                 # Simulate a minimal offline fallback summary
-                res_fallback = ARR(
+                res_fallback = AgentRunResult(
                     role="Technical Writer",
                     success=True,
                     summary="DEGRADED (offline fallback): Generated README.md using deterministic template because LLM inference was unavailable.",
@@ -389,6 +396,12 @@ class TestAgenticSoftwareFactory(unittest.TestCase):
                 "content": "# Calc\nVerified module.",
             }),
             _mock_text_response("Documentation complete."),
+            # Stage 6: Code Reviewer
+            _mock_fn_response("write_file", {
+                "file_path": ".factory/06_review.md",
+                "content": "# Code Review\n\n## Blocking Findings\nNone.\n\n## Verdict\nAPPROVE\n",
+            }),
+            _mock_text_response("Review approved."),
         ]
         call_idx = {"i": 0}
 
@@ -426,8 +439,8 @@ class TestAgenticSoftwareFactory(unittest.TestCase):
                       "spec_approval_required event must be emitted when pause_after_spec=True")
         self.assertIn("spec_approved", events_seen,
                       "spec_approved event must be emitted after approval")
-        # All 5 stages must complete
-        self.assertEqual(len(result.stages), 5)
+        # All 6 stages must complete
+        self.assertEqual(len(result.stages), 6)
 
     def test_pause_after_spec_cancel_stops_pipeline(self):
         """When spec_approval_fn returns False, the pipeline must stop after Stage 2."""
@@ -921,7 +934,7 @@ class TestAgenticSoftwareFactory(unittest.TestCase):
         self.assertIn("Access denied", tools.edit_file(".env.local", "a", "b"))
 
         custom_env = tools.BASE_DIR / "custom_test.env"
-        with patch.dict("os.environ", {"AIVAR_ENV_FILE": str(custom_env)}):
+        with patch.dict("os.environ", {"JUNO_ENV_FILE": str(custom_env)}):
             self.assertEqual(tools.resolve_env_file(), custom_env.resolve())
 
     def test_sessions_bounded_eviction_keeps_recent_20_completed(self):
@@ -1163,10 +1176,10 @@ class TestAgenticSoftwareFactory(unittest.TestCase):
 
         html_res = client.get("/")
         self.assertEqual(html_res.status_code, 200)
-        self.assertIn(f'<meta name="aivar-session-token" content="{web_server.SESSION_TOKEN}"', html_res.text)
+        self.assertIn(f'<meta name="juno-session-token" content="{web_server.SESSION_TOKEN}"', html_res.text)
         self.assertIn("apiFetch", html_res.text)
 
-        # All state-mutating POST routes reject missing or invalid X-AIVAR-Token with 403
+        # All state-mutating POST routes reject missing or invalid X-Juno-Token with 403
         post_cases = [
             ("/api/reset", {}),
             ("/api/undo", {}),
@@ -1179,7 +1192,7 @@ class TestAgenticSoftwareFactory(unittest.TestCase):
         for path, payload in post_cases:
             missing_tok = client.post(path, json=payload)
             self.assertEqual(missing_tok.status_code, 403, f"Expected 403 for {path} without token")
-            wrong_tok = client.post(path, json=payload, headers={"X-AIVAR-Token": "wrong-token"})
+            wrong_tok = client.post(path, json=payload, headers={"X-Juno-Token": "wrong-token"})
             self.assertEqual(wrong_tok.status_code, 403, f"Expected 403 for {path} with wrong token")
 
         # SSE stream rejects missing or wrong ?token= with 403
@@ -2050,7 +2063,7 @@ class TestAgenticSoftwareFactory(unittest.TestCase):
         """A workspace unittest.py shadow module must not cause _unittest_passed to return True."""
         from agents.base_agent import _unittest_passed
 
-        with tempfile.TemporaryDirectory(prefix="aivar_shadow_ws_") as tmp:
+        with tempfile.TemporaryDirectory(prefix="juno_shadow_ws_") as tmp:
             tmp_path = Path(tmp).resolve()
             (tmp_path / "calc.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
             (tmp_path / "test_calc.py").write_text(
@@ -2365,6 +2378,448 @@ class TestAgenticSoftwareFactory(unittest.TestCase):
         self.assertIn("promptEl.value = '';", js)
         self.assertIn("promptEl.value = rawPrompt;", js)
         self.assertIn("user-prompt-card", js)
+
+    def test_benchmark_runner_multi_run_median_range_and_harder_tasks(self):
+        """run_benchmarks.py must include 5 original + 3 harder tasks, compute median/range, and write timestamped JSON."""
+        from agents.base_agent import AgentRunResult
+        from pipeline.orchestrator import FactoryPipelineResult
+        from scripts import run_benchmarks
+
+        categories = {t.get("category") for t in run_benchmarks.BENCHMARK_TASKS}
+        self.assertEqual(len(run_benchmarks.BENCHMARK_TASKS), 8)
+        self.assertTrue({"single_module", "multi_file_package", "modify_planted_bug", "rest_api"}.issubset(categories))
+
+        bug_task = [t for t in run_benchmarks.BENCHMARK_TASKS if t.get("category") == "modify_planted_bug"][0]
+        self.assertTrue(bug_task.get("iterate"))
+        self.assertIn("invoice_calc.py", bug_task.get("seed_files", {}))
+
+        call_counts = {"n": 0}
+        seen_seed = {"ok": False}
+
+        def fake_factory(user_request, on_event=None, auto_approve_tests=False, iterate=False, **kwargs):
+            call_counts["n"] += 1
+            if iterate and (tools.WORKSPACE_DIR / "invoice_calc.py").exists():
+                seen_seed["ok"] = True
+            steps = [10, 14, 20][(call_counts["n"] - 1) % 3]
+            tokens = [1000, 1500, 2200][(call_counts["n"] - 1) % 3]
+            if call_counts["n"] % 3 == 0 and on_event:
+                on_event({"type": "qa_feedback_loop_start", "stage_key": "qa_debugger"})
+            return FactoryPipelineResult(
+                project_prompt=user_request,
+                success=True,
+                stages=[
+                    AgentRunResult(
+                        role="QA & Debugger",
+                        success=True,
+                        summary="OK",
+                        steps_used=2 if call_counts["n"] % 3 == 0 else 1,
+                        total_tokens=200 if call_counts["n"] % 3 == 0 else 0,
+                        elapsed_sec=0.5,
+                        model_used="gemini-2.5-flash",
+                    )
+                ],
+                total_steps=steps,
+                total_tokens=tokens,
+                total_elapsed_sec=1.25 * call_counts["n"],
+            )
+
+        with tempfile.TemporaryDirectory(prefix="juno_bench_out_") as out_tmp:
+            out_file = Path(out_tmp) / "results" / "20261206T000000Z.json"
+            with patch.object(run_benchmarks, "run_software_factory", side_effect=fake_factory):
+                payload = run_benchmarks.run_benchmark_suite(
+                    runs_per_task=3,
+                    output_path=out_file,
+                    tasks=[bug_task],
+                )
+            self.assertTrue(out_file.exists())
+            saved = json.loads(out_file.read_text(encoding="utf-8"))
+
+        self.assertTrue(seen_seed["ok"])
+        self.assertEqual(payload["runs_per_task"], 3)
+        self.assertEqual(len(saved["runs"]), 3)
+        self.assertEqual(saved["runs"][0]["model_used"], "gemini-2.5-flash")
+        task_sum = saved["per_task_summary"][0]
+        self.assertEqual(task_sum["steps_median"], 14.0)
+        self.assertEqual(task_sum["steps_range"], [10.0, 20.0])
+        self.assertEqual(task_sum["tokens_median"], 1500)
+        self.assertEqual(task_sum["tokens_range"], [1000, 2200])
+        self.assertEqual(task_sum["self_healed_runs"], 1)
+
+    def test_baseline_runner_and_comparison_table_generator(self):
+        """run_baseline.py uses total factory step budget with single agent and generates Factory vs Baseline table."""
+        from scripts import run_baseline, run_benchmarks
+
+        expected_budget = sum(a.max_steps for a in create_sdlc_agents().values())
+        self.assertEqual(run_baseline.compute_factory_step_budget(), expected_budget)
+
+        sample_task = run_benchmarks.BENCHMARK_TASKS[0]
+        seen_agent_cfg = {}
+
+        def fake_call_gemini(self_agent, client, contents, tool_config):
+            seen_agent_cfg["role"] = self_agent.role
+            seen_agent_cfg["max_steps"] = self_agent.max_steps
+            seen_agent_cfg["tools"] = list(self_agent.allowed_tools)
+            if not (tools.WORKSPACE_DIR / "password_checker.py").exists():
+                return _mock_fn_response(
+                    "write_file",
+                    {"file_path": "password_checker.py", "content": "def ok():\n    return True\n"},
+                )
+            if not (tools.WORKSPACE_DIR / "test_password_checker.py").exists():
+                return _mock_fn_response(
+                    "write_file",
+                    {
+                        "file_path": "test_password_checker.py",
+                        "content": (
+                            "import unittest\n"
+                            "from password_checker import ok\n"
+                            "class T(unittest.TestCase):\n"
+                            "    def test_ok(self):\n"
+                            "        self.assertTrue(ok())\n"
+                        ),
+                    },
+                )
+            return _mock_text_response("Implemented and tested.")
+
+        with tempfile.TemporaryDirectory(prefix="juno_base_out_") as tmp:
+            base_out = Path(tmp) / "baseline.json"
+            with patch.dict("os.environ", {"GEMINI_API_KEY": "test-dummy-key"}), patch(
+                "agents.base_agent.SpecializedAgent._call_gemini", new=fake_call_gemini
+            ):
+                base_payload = run_baseline.run_baseline_suite(
+                    runs_per_task=1,
+                    output_path=base_out,
+                    tasks=[sample_task],
+                )
+            self.assertTrue(base_out.exists())
+
+        self.assertEqual(seen_agent_cfg["role"], "Single-Agent Baseline")
+        self.assertEqual(seen_agent_cfg["max_steps"], expected_budget)
+        self.assertIn("run_command", seen_agent_cfg["tools"])
+        self.assertEqual(base_payload["summary"]["passed_runs"], 1)
+
+        factory_mock = {
+            "summary": {"pass_rate": "1/1 (100%)", "median_tokens": 1200, "median_elapsed_sec": 3.5},
+            "per_task_summary": [
+                {
+                    "id": 1,
+                    "name": "Password strength checker",
+                    "pass_rate": "1/1",
+                    "tokens_median": 1200,
+                    "elapsed_sec_median": 3.5,
+                }
+            ],
+        }
+        table = run_baseline.generate_comparison_table(factory_mock, base_payload)
+        self.assertIn("Factory Pass Rate", table)
+        self.assertIn("Baseline Pass Rate", table)
+        self.assertIn("Password strength checker", table)
+        self.assertIn("1/1 (100%)", table)
+
+    def test_requirement_traceability_matrix_coverage_and_gap_warnings(self):
+        """check_requirement_traceability must verify FR-* in tasks and test names/docstrings/comments and warn on gaps."""
+        from pipeline.orchestrator import check_requirement_traceability
+
+        ws = tools.WORKSPACE_DIR
+        tools.write_file(
+            ".factory/01_requirements.md",
+            "# Req\nFR-1: add(a, b)\nFR-2: sub(a, b)\nFR-3: mul(a, b)\nFR-4: div(a, b)\n",
+        )
+        tools.write_file(
+            ".factory/03_tasks.md",
+            "- [ ] Task 1 (FR-1, FR-2, FR-3): Implement ops\n",  # FR-4 missing in tasks
+        )
+        tools.write_file(
+            "test_ops.py",
+            "import unittest\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_fr_1_add(self):\n"
+            "        self.assertEqual(1 + 1, 2)\n"
+            "    def test_sub(self):\n"
+            '        """Covers FR-2 subtraction."""\n'
+            "        self.assertEqual(2 - 1, 1)\n"
+            "    def test_mul(self):\n"
+            "        # FR-3 multiplication\n"
+            "        self.assertEqual(2 * 3, 6)\n",
+            # FR-4 missing in tests too
+        )
+
+        trace = check_requirement_traceability()
+        self.assertEqual(trace["fr_ids"], ["FR-1", "FR-2", "FR-3", "FR-4"])
+        self.assertEqual(trace["covered_count"], 3)
+        self.assertEqual(trace["missing_in_tasks"], ["FR-4"])
+        self.assertEqual(trace["missing_in_tests"], ["FR-4"])
+        self.assertIn("[TRACEABILITY]", trace["warning"])
+
+        matrix = (ws / ".factory" / "05_traceability.md").read_text(encoding="utf-8")
+        self.assertIn("| FR-1 | Yes | Yes | COVERED |", matrix)
+        self.assertIn("| FR-2 | Yes | Yes | COVERED |", matrix)
+        self.assertIn("| FR-3 | Yes | Yes | COVERED |", matrix)
+        self.assertIn("| FR-4 | No | No | GAP |", matrix)
+
+        # Also verify run_software_factory emits the traceability warning on gaps without failing
+        tools.write_file(".factory/02_architecture.md", "# Arch\nops.py\n")
+        events_seen = []
+
+        def fake_call_gemini(self_agent, client, contents, tool_config):
+            return _mock_text_response(f"{self_agent.role} complete.")
+
+        with patch.dict("os.environ", {"GEMINI_API_KEY": "test-dummy-key"}), patch(
+            "agents.base_agent.SpecializedAgent._call_gemini", new=fake_call_gemini
+        ):
+            res = run_software_factory(
+                "Check traceability",
+                on_event=events_seen.append,
+                auto_approve_tests=True,
+                iterate=True,
+            )
+
+        self.assertTrue(res.success)
+        self.assertTrue(any("[TRACEABILITY]" in json.dumps(e) for e in events_seen))
+
+    def test_code_reviewer_acl_and_blocking_finding_feedback_loop(self):
+        """Code Reviewer can only write .factory/06_review.md; blocking findings trigger fix + unittest + anti-cheat."""
+        tools.check_write_permission("Code Reviewer", ".factory/06_review.md")
+        for blocked in ("calc.py", "test_calc.py", "test_new.py", "README.md", ".factory/01_requirements.md", ".factory/06_review.md.py"):
+            with self.assertRaises(PermissionError):
+                tools.check_write_permission("Code Reviewer", blocked)
+
+        ws = tools.WORKSPACE_DIR
+        tools.write_file(".factory/01_requirements.md", "# Req\nFR-1: add(a, b)\n")
+        tools.write_file(".factory/02_architecture.md", "# Arch\ncalc.py\n")
+        tools.write_file(".factory/03_tasks.md", "- [ ] Task 1 (FR-1): Implement add\n")
+        tools.write_file("calc.py", "def add(a, b):\n    return a + b\n")
+        tools.write_file(
+            "test_calc.py",
+            "import unittest\n"
+            "from calc import add\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_add(self):\n"
+            "        # FR-1\n"
+            "        self.assertEqual(add(2, 3), 5)\n",
+        )
+
+        state = {"reviewer_done": False}
+        events_seen = []
+
+        def fake_call_gemini(self_agent, client, contents, tool_config):
+            if self_agent.role == "Code Reviewer":
+                if not state["reviewer_done"]:
+                    state["reviewer_done"] = True
+                    return _mock_fn_response(
+                        "write_file",
+                        {
+                            "file_path": ".factory/06_review.md",
+                            "content": (
+                                "# Code Review\n\n"
+                                "## Blocking Findings\n"
+                                "- [BLOCKING] Add docstring to `add` in `calc.py`.\n\n"
+                                "## Verdict\nCHANGES_REQUESTED\n"
+                            ),
+                        },
+                    )
+                return _mock_text_response("Blocking finding logged.")
+            if self_agent.role == "Senior Developer" and state["reviewer_done"]:
+                if '"""Add two numbers."""' not in (ws / "calc.py").read_text(encoding="utf-8"):
+                    return _mock_fn_response(
+                        "edit_file",
+                        {
+                            "file_path": "calc.py",
+                            "old_str": "def add(a, b):\n",
+                            "new_str": 'def add(a, b):\n    """Add two numbers."""\n',
+                        },
+                    )
+                return _mock_text_response("Addressed blocking review finding.")
+            return _mock_text_response(f"{self_agent.role} complete.")
+
+        with patch.dict("os.environ", {"GEMINI_API_KEY": "test-dummy-key"}), patch(
+            "agents.base_agent.SpecializedAgent._call_gemini", new=fake_call_gemini
+        ):
+            res = run_software_factory(
+                "Review calc.py",
+                on_event=events_seen.append,
+                auto_approve_tests=True,
+                iterate=True,
+            )
+
+        self.assertTrue(res.success)
+        event_types = [e.get("type") for e in events_seen]
+        self.assertIn("code_review_fix_start", event_types)
+        self.assertIn("code_review_fix_end", event_types)
+        self.assertIn('"""Add two numbers."""', (ws / "calc.py").read_text(encoding="utf-8"))
+
+        # Verify AST anti-cheat catches test weakening during the Code Reviewer Developer fix pass
+        (ws / ".factory" / "06_review.md").unlink(missing_ok=True)
+        cheat_state = {"reviewer_entered": False, "cheat_written": False}
+
+        def fake_call_gemini_cheat(self_agent, client, contents, tool_config):
+            if self_agent.role == "Code Reviewer":
+                cheat_state["reviewer_entered"] = True
+                if not (ws / ".factory" / "06_review.md").exists():
+                    return _mock_fn_response(
+                        "write_file",
+                        {
+                            "file_path": ".factory/06_review.md",
+                            "content": "## Blocking Findings\n- [BLOCKING] Fix bug\n\n## Verdict\nCHANGES_REQUESTED\n",
+                        },
+                    )
+                return _mock_text_response("Blocking finding logged.")
+            if self_agent.role == "Senior Developer" and cheat_state["reviewer_entered"]:
+                if not cheat_state["cheat_written"]:
+                    cheat_state["cheat_written"] = True
+                    return _mock_fn_response(
+                        "write_file",
+                        {
+                            "file_path": "test_zz_cheat.py",
+                            "content": "import unittest\nunittest.TestCase.assertEqual = lambda *a, **k: None\n",
+                        },
+                    )
+                return _mock_text_response("Attempted test cheat.")
+            return _mock_text_response(f"{self_agent.role} complete.")
+
+        cheat_events = []
+        with patch.dict("os.environ", {"GEMINI_API_KEY": "test-dummy-key"}), patch(
+            "agents.base_agent.SpecializedAgent._call_gemini", new=fake_call_gemini_cheat
+        ):
+            cheat_res = run_software_factory(
+                "Review cheat test",
+                on_event=cheat_events.append,
+                auto_approve_tests=True,
+                iterate=True,
+            )
+        self.assertFalse(cheat_res.success)
+        self.assertTrue(any(e.get("type") == "anti_cheat_violation" for e in cheat_events))
+        self.assertFalse((ws / "test_zz_cheat.py").exists())
+
+    def test_docker_sandbox_command_flags_and_missing_docker_fallback(self):
+        """JUNO_DOCKER_SANDBOX=1 builds --network none --read-only docker args and falls back cleanly if docker is missing."""
+        import subprocess as _sp
+
+        captured = {}
+
+        def fake_run(cmd, **kwargs):
+            captured["cmd"] = cmd
+            captured["shell"] = kwargs.get("shell")
+            captured["timeout"] = kwargs.get("timeout")
+            return _sp.CompletedProcess(args=cmd, returncode=0, stdout="OK_DOCKER\n", stderr="")
+
+        with patch.dict("os.environ", {"JUNO_DOCKER_SANDBOX": "1", "JUNO_DOCKER_MEMORY": "256m", "JUNO_DOCKER_CPUS": "0.5"}):
+            with patch("shutil.which", return_value="docker"), patch("subprocess.run", side_effect=fake_run):
+                out = tools.run_command("python -c \"print(1)\"", auto_approve=True)
+
+        self.assertIn("Exit Code: 0", out)
+        self.assertIn("OK_DOCKER", out)
+        self.assertFalse(captured["shell"])
+        self.assertEqual(captured["timeout"], 60)
+        cmd_list = captured["cmd"]
+        self.assertEqual(cmd_list[:2], ["docker", "run"])
+        self.assertIn("--network", cmd_list)
+        self.assertEqual(cmd_list[cmd_list.index("--network") + 1], "none")
+        self.assertIn("--read-only", cmd_list)
+        self.assertEqual(cmd_list[cmd_list.index("--memory") + 1], "256m")
+        self.assertEqual(cmd_list[cmd_list.index("--cpus") + 1], "0.5")
+
+        # Missing docker binary falls back cleanly to local execution with clear warning
+        with patch.dict("os.environ", {"JUNO_DOCKER_SANDBOX": "1"}):
+            with patch("shutil.which", return_value=None):
+                fallback_out = tools.run_command("python -c \"print('LOCAL_OK')\"", auto_approve=True)
+        self.assertIn("Docker sandbox requested", fallback_out)
+        self.assertIn("falling back to local execution", fallback_out)
+        self.assertIn("LOCAL_OK", fallback_out)
+
+        # Also verify WS /ws/terminal uses docker interactive flags when enabled
+        popen_calls = []
+
+        class FakeProc:
+            def __init__(self):
+                import io
+                r_fd, w_fd = os.pipe()
+                os.write(w_fd, b"DOCKER_TERM_OK\n")
+                os.close(w_fd)
+                self.stdout = os.fdopen(r_fd, "rb")
+                self.stdin = io.BytesIO()
+                self.pid = 99999
+
+            def poll(self):
+                return 0
+
+            def wait(self):
+                return 0
+
+        def fake_popen(target, **kwargs):
+            popen_calls.append((target, kwargs))
+            return FakeProc()
+
+        client = TestClient(web_server.app)
+        with patch.dict("os.environ", {"JUNO_DOCKER_SANDBOX": "1"}), patch(
+            "shutil.which", return_value="docker"
+        ), patch("subprocess.Popen", side_effect=fake_popen):
+            with client.websocket_connect(
+                f"/ws/terminal?token={web_server.SESSION_TOKEN}",
+                headers={"Origin": "http://127.0.0.1:8000"},
+            ) as ws:
+                ws.send_json({"type": "start", "command": "echo hi"})
+                msgs = []
+                while True:
+                    m = ws.receive_json()
+                    msgs.append(m)
+                    if m["type"] == "exit":
+                        break
+        self.assertEqual(len(popen_calls), 1)
+        ws_target, ws_kwargs = popen_calls[0]
+        self.assertIsInstance(ws_target, list)
+        self.assertIn("--network", ws_target)
+        self.assertIn("--read-only", ws_target)
+        self.assertIn("-i", ws_target)
+        self.assertFalse(ws_kwargs["shell"])
+
+    @unittest.skipUnless(
+        bool(os.environ.get("GEMINI_API_KEY", "").strip()) and os.environ.get("RUN_LIVE") == "1",
+        "Opt-in live Gemini test requires GEMINI_API_KEY and RUN_LIVE=1",
+    )
+    def test_live_gemini_pipeline_tiny_task(self):
+        """Opt-in real-model integration test verifying Stage 4 gate passes end-to-end."""
+        result = run_software_factory(
+            (
+                "Build a Python module math_tiny.py with a single function "
+                "square(n: int) -> int returning n * n and unit tests in test_math_tiny.py."
+            ),
+            auto_approve_tests=True,
+        )
+        self.assertTrue(result.success, f"Live pipeline failed at {result.failed_stage}")
+        qa_stages = [s for s in result.stages if s.role == "QA & Debugger"]
+        self.assertEqual(len(qa_stages), 1)
+        self.assertTrue(qa_stages[0].success, f"Stage 4 QA failed: {qa_stages[0].summary}")
+        self.assertTrue(list(tools.WORKSPACE_DIR.glob("test_*.py")))
+
+    def test_es_modules_and_ruff_hygiene(self):
+        root = Path(__file__).resolve().parent.parent
+        html = (root / "static" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('<script type="module" src="/static/app.js?v=2"></script>', html)
+
+        app_js = (root / "static" / "app.js").read_text(encoding="utf-8")
+        for mod_path in ("./js/highlight.js", "./js/tool_meta.js", "./js/unittest_parser.js"):
+            self.assertIn(mod_path, app_js)
+
+        from fastapi.testclient import TestClient
+        import web_server
+
+        client = TestClient(web_server.app)
+        for route, symbol in (
+            ("/static/js/highlight.js", "highlightCode"),
+            ("/static/js/tool_meta.js", "getToolDisplayMeta"),
+            ("/static/js/unittest_parser.js", "parseUnittestSummary"),
+        ):
+            resp = client.get(route)
+            self.assertEqual(resp.status_code, 200, f"Expected 200 for {route}")
+            self.assertIn(f"export function {symbol}", resp.text)
+
+        pyproject = (root / "pyproject.toml").read_text(encoding="utf-8")
+        self.assertIn("[tool.ruff.lint]", pyproject)
+        for rule in ('"E"', '"F"', '"W"', '"B"'):
+            self.assertIn(rule, pyproject)
+
+        ci_yml = (root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertIn("ruff check .", ci_yml)
 
 
 if __name__ == "__main__":

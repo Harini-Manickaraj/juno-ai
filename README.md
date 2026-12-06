@@ -2,35 +2,33 @@
 
 ![CI](https://github.com/Harini-Manickaraj/juno-ai/actions/workflows/ci.yml/badge.svg)
 
-An autonomous multi-agent Software Development Lifecycle (SDLC) workbench that turns a natural-language feature prompt into a tested, documented Python codebase across five specialized agent stages.
+Juno AI turns a feature prompt into a tested, reviewed, and documented Python codebase via a 6-stage SDLC pipeline.
+Each agent operates with least-privilege tool scoping, resolve-first write ACLs, and isolated workspace sandboxing.
+Deterministic pre-flight `unittest` execution, AST-hash anti-cheat checks, and `FR-*` traceability prevent hallucinated passes.
+When QA or Stage 6 Code Review finds blocking issues, bounded repair loops fix source files without weakening tests.
+A FastAPI + dark web IDE workbench provides live tool telemetry, checkpoints/undo, and session-token + optional Docker isolation.
 
-> **Demo Video:** _[Add Project 2 Demo Video link here]_
+```mermaid
+flowchart LR
+    Prompt([Prompt]) --> S1["1. Analyst<br/>01_requirements.md"]
+    S1 --> S2["2. Architect<br/>02_architecture.md + 03_tasks.md"]
+    S2 --> S3["3. Developer<br/>src + test_*.py"]
+    S3 --> S4{"4. QA & Traceability<br/>unittest + 05_traceability.md"}
+    S4 -->|"Fail"| S4
+    S4 -->|"Pass"| S5["5. Docs<br/>README.md"]
+    S5 --> S6{"6. Reviewer<br/>06_review.md"}
+    S6 -->|"Blocking"| S3
+    S6 -->|"Clean"| Output([Verified Codebase])
+```
 
-> **Desktop UI Requirement:** The Juno AI web IDE workbench is designed for **desktop viewports (`>= 900px`)**; viewports below `900px` display a responsive notice instead of a cramped layout.
+> **Demo Video:** _[Add Project 2 Demo Video link here]_ · **Desktop UI:** Designed for viewports `>= 900px`.
 
 ---
 
 ## Evolution: Project 1 -> Project 2
 
-* **Project 1 ([`aivar-coding-agent`](https://github.com/Harini-Manickaraj/aivar-coding-agent)):** Built a single autonomous ReAct execution loop (`plan -> tool call -> observe -> decide -> stop`) capable of reading/editing files and running shell commands inside a workspace directory.
-* **Project 2 (`juno-ai` — Juno AI — Agentic SDLC Workbench):** Extracts Project 1's core ReAct loop into `agents/base_agent.py` and scales it into a **5-stage collaborative SDLC ecosystem** (`pipeline/orchestrator.py`), adding role-based least-privilege tool scoping (`agents/roles.py`), path-resolve-first write ACLs (`tools.py`), structured `.factory/` artifact handoffs, deterministic pre-flight `unittest` verification, AST-hash anti-cheat rollbacks, and a FastAPI + VS Code-style dark web workbench (`web_server.py`, `static/index.html`, `static/app.css`, `static/app.js`).
-
----
-
-## System Architecture
-
-```mermaid
-flowchart LR
-    Prompt([User Feature Prompt]) --> S1
-    subgraph Pipeline["5-Stage SDLC Orchestrator (pipeline/orchestrator.py)"]
-        direction LR
-        S1["1. Product Analyst<br/><i>agents/roles.py</i>"] -->|".factory/01_requirements.md"| S2["2. System Architect"]
-        S2 -->|".factory/02_architecture.md + 03_tasks.md"| S3["3. Senior Developer"]
-        S3 -->|"module.py + test_*.py"| S4{"4. QA & Debugger<br/><i>Verification + Repair Loop</i>"}
-        S4 -->|"Exit Code: 0"| S5["5. Technical Writer"]
-    end
-    S5 --> Output(["README.md + Verified Code"])
-```
+* **Project 1 ([`aivar-coding-agent`](https://github.com/Harini-Manickaraj/aivar-coding-agent)):** Single ReAct execution loop (`plan -> tool call -> observe -> decide -> stop`) editing files and running commands in a workspace.
+* **Project 2 (`juno-ai`):** Scales that ReAct loop (`agents/base_agent.py`) into a **6-stage SDLC pipeline** (`pipeline/orchestrator.py`) with strict ACLs (`tools.py`), traceability & review gates, and a FastAPI workbench (`web_server.py`, `static/app.js`).
 
 ### Stage Roles & Least-Privilege Permissions
 
@@ -41,6 +39,7 @@ flowchart LR
 | **3. Implementation** | Senior Developer | 20 | `read_file`, `write_file`, `edit_file`, `list_files` | Workspace source & initial `test_*.py` (blocks `.factory/`; blocks overwriting existing `test_*` except during iterate Stage 3) |
 | **4. QA & Self-Healing** | QA & Debugger | 10 | `list_files`, `read_file`, `write_file`, `edit_file`, `grep_search` | Non-test source fixes & `.factory/04_*` (no shell `run_command`; blocked from creating/modifying/deleting `test_*`) |
 | **5. Documentation** | Technical Writer | 10 | `list_files`, `read_file`, `write_file` | `README.md`, `docs/` only |
+| **6. Code Review** | Code Reviewer | 8 | `list_files`, `read_file`, `grep_search`, `write_file` | `.factory/06_review.md` only (triggers bounded Developer fix on `BLOCKING:` findings) |
 
 ---
 
@@ -52,8 +51,8 @@ flowchart LR
   * `QA & Debugger` cannot create, modify, or delete `test_*.py` files; if a test failure requires test-side or deeper fixes, QA writes `.factory/04_qa_report.md` and hands off to the bounded Stage 4 Developer repair pass (`max_steps=6`).
 * **Local Single-User Guardrails (Not a Container or OS Sandbox):**
   * `_safe_path()` confines file operations to `workspace/`, blocking symlinks, `.git/` metadata, and `.env` / `.env.*` files.
-  * `_make_safe_env()` filters subprocess environments down to a strict 13-variable cross-platform allowlist (`PATH`, `SYSTEMROOT`, `COMSPEC`, `PATHEXT`, `WINDIR`, `TEMP`, `TMP`, `LANG`, `LC_ALL`, `PYTHONPATH`, `PYTHONIOENCODING`, `PYTHONUTF8`, `VIRTUAL_ENV`), plus `PYTHONDONTWRITEBYTECODE=1` forced — explicitly stripping `HOME` and `USERPROFILE` so child processes cannot expand `~` to read `~/.juno/.env` or `~/.aivar/.env` — and prepends `os.path.dirname(sys.executable)` to `PATH`.
-  * Web requests on `/api/*` and `WS /ws/terminal` are protected by `TrustedHostMiddleware` (`127.0.0.1`, `localhost`, `[::1]`, `testserver`), port-agnostic `Origin` validation (matching `http://127.0.0.1:<port>`, `http://localhost:<port>`, or `http://[::1]:<port>` against the request `Host` header), and a per-process `SESSION_TOKEN` injected via `<meta name="aivar-session-token">` (`X-AIVAR-Token` on state-mutating `POST` routes and `?token=` on SSE/WebSocket endpoints), alongside baseline response headers (`X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`).
+  * `_make_safe_env()` filters subprocess environments down to a strict 13-variable cross-platform allowlist (`PATH`, `SYSTEMROOT`, `COMSPEC`, `PATHEXT`, `WINDIR`, `TEMP`, `TMP`, `LANG`, `LC_ALL`, `PYTHONPATH`, `PYTHONIOENCODING`, `PYTHONUTF8`, `VIRTUAL_ENV`), plus `PYTHONDONTWRITEBYTECODE=1` forced — explicitly stripping `HOME` and `USERPROFILE` so child processes cannot expand `~` to read `~/.juno/.env` — and prepends `os.path.dirname(sys.executable)` to `PATH`.
+  * Web requests on `/api/*` and `WS /ws/terminal` are protected by `TrustedHostMiddleware` (`127.0.0.1`, `localhost`, `[::1]`, `testserver`), port-agnostic `Origin` validation (matching `http://127.0.0.1:<port>`, `http://localhost:<port>`, or `http://[::1]:<port>` against the request `Host` header), and a per-process `SESSION_TOKEN` injected via `<meta name="juno-session-token">` (`X-Juno-Token` on state-mutating `POST` routes and `?token=` on SSE/WebSocket endpoints), alongside baseline response headers (`X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`).
   * **Honest Security Scope:** `COMMAND_DENYLIST` + `shell=True` subprocess execution in `tools.run_command()` and `WS /ws/terminal` provides local single-user guardrails against accidental hazards, **not** an OS-level or container sandbox. Do not expose this server to untrusted networks or execute untrusted prompts without container isolation.
 * **Wrong-Test Handling (Explicit Design Trade-Off / Known Limitation):**
   * In iterate mode, the `Senior Developer` may edit existing `test_*.py` during Stage 3 only (the anti-cheat baseline is captured at Stage 4 start); `QA & Debugger` and the Stage 4 Developer repair pass remain blocked from modifying `test_*.py`.
@@ -103,7 +102,7 @@ python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 # 3. Configure your Gemini API key (recommended: ~/.juno/.env outside workspace;
-#    also supports JUNO_ENV_FILE, AIVAR_ENV_FILE, ~/.aivar/.env, or repo .env)
+#    also supports JUNO_ENV_FILE or repo .env)
 New-Item -ItemType Directory -Force "$HOME\.juno" | Out-Null
 Copy-Item .env.example "$HOME\.juno\.env"
 # Edit $HOME\.juno\.env -> GEMINI_API_KEY=your_api_key_here
@@ -127,7 +126,7 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 # 3. Configure your Gemini API key (recommended: ~/.juno/.env outside workspace;
-#    also supports JUNO_ENV_FILE, AIVAR_ENV_FILE, ~/.aivar/.env, or repo .env)
+#    also supports JUNO_ENV_FILE or repo .env)
 mkdir -p ~/.juno
 cp .env.example ~/.juno/.env
 # Edit ~/.juno/.env -> GEMINI_API_KEY=your_api_key_here

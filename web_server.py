@@ -28,8 +28,8 @@ import tools
 
 tools.load_app_env()
 
-import pipeline.orchestrator
-from pipeline.orchestrator import STAGE_ORDER, run_software_factory
+import pipeline.orchestrator  # noqa: E402
+from pipeline.orchestrator import STAGE_ORDER, run_software_factory  # noqa: E402
 
 ALLOWED_LOCAL_HOSTNAMES = {"127.0.0.1", "localhost", "::1"}
 ALLOWED_HOST_NAMES = {"127.0.0.1", "localhost", "[::1]", "testserver"}
@@ -50,7 +50,7 @@ PREVIEW_CSP = (
 
 mimetypes.add_type("text/markdown", ".md")
 mimetypes.add_type("image/svg+xml", ".svg")
-logger = logging.getLogger("aivar.web_server")
+logger = logging.getLogger("juno.web_server")
 
 
 @asynccontextmanager
@@ -142,7 +142,7 @@ app.add_middleware(
     allow_origin_regex=r"^http://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$",
     allow_credentials=False,
     allow_methods=["GET", "POST"],
-    allow_headers=["Content-Type", "X-AIVAR-Token"],
+    allow_headers=["Content-Type", "X-Juno-Token"],
 )
 
 # Restrict Host header across HTTP and WebSocket connections
@@ -174,7 +174,7 @@ async def origin_and_host_guard(request: Request, call_next):
         if not _is_allowed_origin(origin, host):
             return JSONResponse({"detail": "Forbidden: Cross-origin request blocked."}, status_code=403)
         if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
-            provided = (request.headers.get("x-aivar-token") or "").strip()
+            provided = (request.headers.get("x-juno-token") or "").strip()
             if not provided or not secrets.compare_digest(provided, SESSION_TOKEN):
                 return JSONResponse(
                     {"detail": "Forbidden: Missing or invalid session token."},
@@ -358,10 +358,10 @@ def index() -> HTMLResponse:
     if not html_file.exists():
         return HTMLResponse("<h1>Static UI missing</h1>", status_code=500)
     page_html = html_file.read_text(encoding="utf-8")
-    token_meta = f'<meta name="aivar-session-token" content="{html_lib.escape(SESSION_TOKEN, quote=True)}" />'
-    if '<meta name="aivar-session-token"' in page_html:
+    token_meta = f'<meta name="juno-session-token" content="{html_lib.escape(SESSION_TOKEN, quote=True)}" />'
+    if '<meta name="juno-session-token"' in page_html:
         page_html = re.sub(
-            r'<meta\s+name="aivar-session-token"[^>]*>',
+            r'<meta\s+name="juno-session-token"[^>]*>',
             token_meta,
             page_html,
             count=1,
@@ -661,8 +661,19 @@ async def terminal_websocket(websocket: WebSocket) -> None:
                 safe_env = tools._make_safe_env()
                 safe_env["PYTHONUNBUFFERED"] = "1"
 
+                term_target: Any = cmd
+                term_shell = True
+                if tools.is_docker_sandbox_enabled():
+                    docker_args, fallback_msg = tools.build_docker_command(cmd, interactive=True)
+                    if docker_args:
+                        term_target = docker_args
+                        term_shell = False
+                    elif fallback_msg:
+                        logger.warning(fallback_msg)
+                        await out_queue.put({"type": "output", "data": f"{fallback_msg}\n"})
+
                 popen_kwargs: Dict[str, Any] = {
-                    "shell": True,
+                    "shell": term_shell,
                     "cwd": str(tools.WORKSPACE_DIR),
                     "stdin": subprocess.PIPE,
                     "stdout": subprocess.PIPE,
@@ -676,7 +687,7 @@ async def terminal_websocket(websocket: WebSocket) -> None:
                     popen_kwargs["start_new_session"] = True
 
                 try:
-                    proc = subprocess.Popen(cmd, **popen_kwargs)
+                    proc = subprocess.Popen(term_target, **popen_kwargs)
                 except Exception as exc:
                     await out_queue.put({"type": "output", "data": f"Error starting command: {exc}\n"})
                     await out_queue.put({"type": "exit", "code": -1})

@@ -1,15 +1,17 @@
-'use strict';
+import { highlightCode } from './js/highlight.js';
+import { getToolDisplayMeta, makeToolSvg, summarizeToolArgs } from './js/tool_meta.js';
+import { parseUnittestSummary } from './js/unittest_parser.js';
 
-(function () {
-  const BASE_TITLE = 'Juno AI — Agentic SDLC Workbench';
+const BASE_TITLE = 'Juno AI — Agentic SDLC Workbench';
   const ALLOWED_SAVE_EXTENSIONS = new Set(['.py', '.html', '.css', '.js', '.md', '.json', '.csv', '.txt']);
-  const STAGE_KEYS = ['analyst', 'architect', 'developer', 'qa_debugger', 'writer'];
+  const STAGE_KEYS = ['analyst', 'architect', 'developer', 'qa_debugger', 'writer', 'reviewer'];
   const STAGE_SHORT_NAMES = {
     analyst: 'Analyst',
     architect: 'Architect',
     developer: 'Developer',
     qa_debugger: 'QA',
-    writer: 'Writer'
+    writer: 'Writer',
+    reviewer: 'Review'
   };
   const EXAMPLES = [
     'Build a modern dark minimalist Stopwatch Web App in index.html (with embedded CSS and JavaScript) featuring Start, Pause, Lap split recording, Reset, keyboard shortcuts (Space toggle, L lap, R reset), and a Python unittest suite test_stopwatch.py verifying index.html contains the stopwatch controls and logic.',
@@ -58,9 +60,9 @@
   }
 
   function readMetaToken() {
-    const meta = document.querySelector('meta[name="aivar-session-token"]');
+    const meta = document.querySelector('meta[name="juno-session-token"]');
     if (meta && meta.content) return meta.content;
-    if (typeof window.__AIVAR_SESSION_TOKEN__ === 'string') return window.__AIVAR_SESSION_TOKEN__;
+    if (typeof window.__JUNO_SESSION_TOKEN__ === 'string') return window.__JUNO_SESSION_TOKEN__;
     return '';
   }
 
@@ -77,17 +79,17 @@
       let fresh = '';
       try {
         const doc = new DOMParser().parseFromString(htmlText, 'text/html');
-        const parsedMeta = doc.querySelector('meta[name="aivar-session-token"]');
+        const parsedMeta = doc.querySelector('meta[name="juno-session-token"]');
         if (parsedMeta && parsedMeta.content) {
           fresh = parsedMeta.content;
         }
       } catch (_err) {
-        const m = htmlText.match(/<meta\s+name=["']aivar-session-token["']\s+content=["']([^"']+)["']/i);
+        const m = htmlText.match(/<meta\s+name=["']juno-session-token["']\s+content=["']([^"']+)["']/i);
         if (m) fresh = m[1];
       }
       if (fresh) {
         sessionToken = fresh;
-        const meta = document.querySelector('meta[name="aivar-session-token"]');
+        const meta = document.querySelector('meta[name="juno-session-token"]');
         if (meta) {
           meta.content = sessionToken;
         }
@@ -100,7 +102,7 @@
     const token = await getSessionToken(false);
     const headers = new Headers(options.headers || {});
     if (token) {
-      headers.set('X-AIVAR-Token', token);
+      headers.set('X-Juno-Token', token);
     }
     const res = await fetch(url, { ...options, headers });
     if (res.status === 403 && !options._retriedToken) {
@@ -111,7 +113,7 @@
           const fresh = await getSessionToken(true);
           if (fresh) {
             const retryHeaders = new Headers(options.headers || {});
-            retryHeaders.set('X-AIVAR-Token', fresh);
+            retryHeaders.set('X-Juno-Token', fresh);
             return fetch(url, { ...options, headers: retryHeaders, _retriedToken: true });
           }
         }
@@ -224,11 +226,11 @@
     }
     if (typeof stageIndex === 'number') {
       const stageBar = $('statusBarStage');
-      if (stageBar) stageBar.textContent = `Stage ${stageIndex}/5`;
+      if (stageBar) stageBar.textContent = `Stage ${stageIndex}/${STAGE_KEYS.length}`;
     }
     const checklistProg = $('checklistProgress');
     if (checklistProg) {
-      checklistProg.textContent = `${completedStagesCount}/5`;
+      checklistProg.textContent = `${completedStagesCount}/${STAGE_KEYS.length}`;
     }
   }
 
@@ -239,9 +241,9 @@
     stageStepCounts = {};
     STAGE_KEYS.forEach((key) => setStageState(key, '', 'Pending'));
     const stageBar = $('statusBarStage');
-    if (stageBar) stageBar.textContent = 'Stage 0/5';
+    if (stageBar) stageBar.textContent = `Stage 0/${STAGE_KEYS.length}`;
     const checklistProg = $('checklistProgress');
-    if (checklistProg) checklistProg.textContent = '0/5';
+    if (checklistProg) checklistProg.textContent = `0/${STAGE_KEYS.length}`;
     setProgressBar(0, '');
   }
 
@@ -252,7 +254,7 @@
     const stepLabel = `${steps} ${steps === 1 ? 'step' : 'steps'}`;
     const badge = $('statusBadge');
     if (badge) {
-      badge.textContent = `Stage ${currentStageIndex}/5 \u00b7 ${shortName} \u00b7 ${stepLabel}`;
+      badge.textContent = `Stage ${currentStageIndex}/${STAGE_KEYS.length} \u00b7 ${shortName} \u00b7 ${stepLabel}`;
       badge.className = 'badge running';
     }
     const activePill = $('pill-' + currentStageKey);
@@ -260,9 +262,10 @@
       const meta = activePill.querySelector('.stage-meta');
       if (meta) meta.textContent = `${stepLabel}\u2026`;
     }
-    const basePct = (currentStageIndex - 1) * 20;
-    const withinSlice = Math.min(17, 5 + steps * 2);
-    setProgressBar(basePct + withinSlice, 'running');
+    const slice = 100 / STAGE_KEYS.length;
+    const basePct = (currentStageIndex - 1) * slice;
+    const withinSlice = Math.min(slice - 2, 4 + steps * 2);
+    setProgressBar(Math.round(basePct + withinSlice), 'running');
   }
 
   function setSessionHeader(promptText) {
@@ -403,78 +406,6 @@
       wrap.appendChild(document.createTextNode(' ' + bodyText));
     }
     appendFeedNode(wrap, cls);
-  }
-
-  function summarizeToolArgs(args) {
-    if (!args || typeof args !== 'object') return '';
-    const parts = [];
-    Object.entries(args).forEach(([k, v]) => {
-      if (k === 'content' || k === 'new_str' || k === 'old_str') {
-        const s = String(v);
-        parts.push(`${k}: ${s.length} chars`);
-      } else if (Array.isArray(v)) {
-        parts.push(`${k}: [${v.length} items]`);
-      } else {
-        parts.push(`${k}: ${String(v)}`);
-      }
-    });
-    return parts.join('\n');
-  }
-
-  function getToolDisplayMeta(toolName, args) {
-    const safeArgs = args && typeof args === 'object' ? args : {};
-    if (toolName === 'write_file') {
-      return { action: 'Write File', target: safeArgs.file_path || '', icon: 'file' };
-    }
-    if (toolName === 'edit_file') {
-      return { action: 'Edit File', target: safeArgs.file_path || '', icon: 'edit' };
-    }
-    if (toolName === 'read_file') {
-      return { action: 'Read File', target: safeArgs.file_path || '', icon: 'read' };
-    }
-    if (toolName === 'list_files') {
-      return { action: 'List Files', target: 'workspace/', icon: 'folder' };
-    }
-    if (toolName === 'grep_search') {
-      return { action: 'Search', target: safeArgs.pattern || safeArgs.query || '', icon: 'search' };
-    }
-    if (toolName === 'todo_write') {
-      const items = safeArgs.todos || safeArgs.tasks || [];
-      return { action: 'Plan Tasks', target: Array.isArray(items) ? `${items.length} items` : '', icon: 'list' };
-    }
-    if (toolName === 'run_command') {
-      const cmd = String(safeArgs.command || '');
-      if (cmd.includes('unittest')) {
-        return { action: 'Run Tests', target: 'unittest', icon: 'test' };
-      }
-      return { action: 'Run Command', target: cmd, icon: 'cmd' };
-    }
-    return { action: toolName || 'Tool', target: '', icon: 'tool' };
-  }
-
-  function makeToolSvg(kind) {
-    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-    svg.setAttribute('viewBox', '0 0 16 16');
-    svg.setAttribute('width', '13');
-    svg.setAttribute('height', '13');
-    svg.setAttribute('fill', 'none');
-    svg.setAttribute('stroke', 'currentColor');
-    svg.setAttribute('stroke-width', '1.4');
-    svg.setAttribute('aria-hidden', 'true');
-    const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-    if (kind === 'edit') {
-      path.setAttribute('d', 'M11.5 2.5l2 2L5 13H3v-2l8.5-8.5z');
-    } else if (kind === 'test') {
-      path.setAttribute('d', 'M6 2.5h4M7 2.5v3.2L3.8 11.5A1.3 1.3 0 0 0 5 13.5h6a1.3 1.3 0 0 0 1.2-2L9 5.7V2.5');
-    } else if (kind === 'cmd') {
-      path.setAttribute('d', 'M3.5 4.5L7 8l-3.5 3.5M8 11.5h4.5');
-    } else if (kind === 'search') {
-      path.setAttribute('d', 'M7 11.5a4.5 4.5 0 1 0 0-9 4.5 4.5 0 0 0 0 9zm3.5-1l3 3');
-    } else {
-      path.setAttribute('d', 'M4 2.5h5.5L12.5 5.5v8H4v-11zM9.5 2.5v3h3');
-    }
-    svg.appendChild(path);
-    return svg;
   }
 
   function createToolPill(data) {
@@ -727,156 +658,6 @@
   /* -----------------------------------------------------------------------
    * Lightweight Client-Side Syntax Highlighter (No External CDN)
    * ----------------------------------------------------------------------- */
-  function escapeHtml(text) {
-    return text
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;');
-  }
-
-  function detectLanguage(path) {
-    if (!path) return 'plain';
-    const lower = path.toLowerCase();
-    if (lower.endsWith('.py')) return 'python';
-    if (/\.(js|jsx|mjs|cjs|ts|tsx)$/.test(lower)) return 'js';
-    if (/\.(html?|svg)$/.test(lower)) return 'html';
-    if (lower.endsWith('.css')) return 'css';
-    if (lower.endsWith('.json')) return 'json';
-    if (lower.endsWith('.md')) return 'markdown';
-    return 'plain';
-  }
-
-  const PY_KEYWORDS = new Set([
-    'False', 'None', 'True', 'and', 'as', 'assert', 'async', 'await', 'break',
-    'class', 'continue', 'def', 'del', 'elif', 'else', 'except', 'finally',
-    'for', 'from', 'global', 'if', 'import', 'in', 'is', 'lambda', 'nonlocal',
-    'not', 'or', 'pass', 'raise', 'return', 'try', 'while', 'with', 'yield'
-  ]);
-  const PY_BUILTINS = new Set([
-    'abs', 'all', 'any', 'bool', 'dict', 'enumerate', 'float', 'int', 'len',
-    'list', 'map', 'max', 'min', 'open', 'print', 'range', 'repr', 'round',
-    'set', 'sorted', 'str', 'sum', 'super', 'tuple', 'type', 'zip', 'self', 'cls'
-  ]);
-
-  const JS_KEYWORDS = new Set([
-    'async', 'await', 'break', 'case', 'catch', 'class', 'const', 'continue',
-    'debugger', 'default', 'delete', 'do', 'else', 'enum', 'export', 'extends',
-    'finally', 'for', 'from', 'function', 'if', 'implements', 'import', 'in',
-    'instanceof', 'interface', 'let', 'new', 'of', 'private', 'protected',
-    'public', 'readonly', 'return', 'static', 'switch', 'this', 'throw', 'try',
-    'type', 'typeof', 'var', 'void', 'while', 'with', 'yield'
-  ]);
-  const JS_CONSTS = new Set(['true', 'false', 'null', 'undefined', 'NaN', 'Infinity']);
-
-  function tokenizeWithRegex(code, regex, classifyFn) {
-    let out = '';
-    let lastIndex = 0;
-    let match;
-    regex.lastIndex = 0;
-    while ((match = regex.exec(code)) !== null) {
-      if (match.index > lastIndex) {
-        out += escapeHtml(code.slice(lastIndex, match.index));
-      }
-      const cls = classifyFn(match, code);
-      const escaped = escapeHtml(match[0]);
-      out += cls ? `<span class="${cls}">${escaped}</span>` : escaped;
-      lastIndex = regex.lastIndex;
-      if (match[0].length === 0) {
-        regex.lastIndex += 1;
-      }
-    }
-    if (lastIndex < code.length) {
-      out += escapeHtml(code.slice(lastIndex));
-    }
-    return out;
-  }
-
-  function highlightPython(code) {
-    const rx = /(?:[frbuFRBU]{0,2})(?:'''[\s\S]*?'''|"""[\s\S]*?"""|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')|#[^\n]*|@[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*|\b(?:0[xXbBoO][\da-fA-F_]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?j?)\b|\b[A-Za-z_]\w*\b/g;
-    return tokenizeWithRegex(code, rx, (m, src) => {
-      const tok = m[0];
-      const ch = tok[0];
-      if (ch === '#') return 'tok-com';
-      if (ch === '@') return 'tok-meta';
-      if (ch === '"' || ch === "'" || (/^[frbuFRBU]{1,2}["']/.test(tok))) return 'tok-str';
-      if (/^\d/.test(tok)) return 'tok-num';
-      if (tok === 'True' || tok === 'False' || tok === 'None') return 'tok-const';
-      if (PY_KEYWORDS.has(tok)) return 'tok-kw';
-      if (PY_BUILTINS.has(tok)) return 'tok-fn';
-      const prefix = src.slice(Math.max(0, m.index - 8), m.index);
-      if (/\bdef\s+$/.test(prefix)) return 'tok-fn';
-      if (/\bclass\s+$/.test(prefix)) return 'tok-type';
-      return '';
-    });
-  }
-
-  function highlightJs(code) {
-    const rx = /\/\*[\s\S]*?\*\/|\/\/[^\n]*|`(?:\\.|[^`\\])*`|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|\b(?:0[xXbBoO][\da-fA-F_]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\b|\b[A-Za-z_$][\w$]*\b/g;
-    return tokenizeWithRegex(code, rx, (m, src) => {
-      const tok = m[0];
-      if (tok.startsWith('//') || tok.startsWith('/*')) return 'tok-com';
-      if (tok[0] === '"' || tok[0] === "'" || tok[0] === '`') return 'tok-str';
-      if (/^\d/.test(tok)) return 'tok-num';
-      if (JS_CONSTS.has(tok)) return 'tok-const';
-      if (JS_KEYWORDS.has(tok)) return 'tok-kw';
-      const prefix = src.slice(Math.max(0, m.index - 11), m.index);
-      if (/\bfunction\s+$/.test(prefix)) return 'tok-fn';
-      if (/\b(?:class|interface|type)\s+$/.test(prefix)) return 'tok-type';
-      return '';
-    });
-  }
-
-  function highlightHtml(code) {
-    const rx = /<!--[\s\S]*?-->|<!DOCTYPE[^>]*>|<\/?[A-Za-z][A-Za-z0-9:-]*|\b[A-Za-z_:][\w:.-]*(?=\s*=)|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/gi;
-    return tokenizeWithRegex(code, rx, (m) => {
-      const tok = m[0];
-      if (tok.startsWith('<!--')) return 'tok-com';
-      if (tok.toUpperCase().startsWith('<!DOCTYPE')) return 'tok-meta';
-      if (tok[0] === '<') return 'tok-tag';
-      if (tok[0] === '"' || tok[0] === "'") return 'tok-str';
-      return 'tok-attr';
-    });
-  }
-
-  function highlightCss(code) {
-    const rx = /\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|@[a-zA-Z-]+|--[A-Za-z0-9_-]+|#[0-9a-fA-F]{3,8}\b|\b\d+(?:\.\d+)?(?:px|rem|em|vh|vw|%|s|ms|deg|fr)?\b|[a-z-]+(?=\s*:)/g;
-    return tokenizeWithRegex(code, rx, (m) => {
-      const tok = m[0];
-      if (tok.startsWith('/*')) return 'tok-com';
-      if (tok[0] === '"' || tok[0] === "'") return 'tok-str';
-      if (tok[0] === '@') return 'tok-meta';
-      if (tok.startsWith('--')) return 'tok-type';
-      if (tok[0] === '#' || /^\d/.test(tok)) return 'tok-num';
-      return 'tok-attr';
-    });
-  }
-
-  function highlightJson(code) {
-    const rx = /"(?:\\.|[^"\\\n])*"(?=\s*:)|"(?:\\.|[^"\\\n])*"|\b(?:true|false|null)\b|-?\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b/g;
-    return tokenizeWithRegex(code, rx, (m, src) => {
-      const tok = m[0];
-      if (tok[0] === '"') {
-        const after = src.slice(m.index + tok.length);
-        return /^\s*:/.test(after) ? 'tok-attr' : 'tok-str';
-      }
-      if (tok === 'true' || tok === 'false' || tok === 'null') return 'tok-const';
-      return 'tok-num';
-    });
-  }
-
-  function highlightMarkdown(code) {
-    const rx = /^```[^\n]*|^#{1,6}\s+[^\n]*|^>\s+[^\n]*|`[^`\n]+`|\[[^\]]+\]\([^)]+\)|\*\*[^*\n]+\*\*/gm;
-    return tokenizeWithRegex(code, rx, (m) => {
-      const tok = m[0];
-      if (tok.startsWith('#')) return 'tok-meta';
-      if (tok.startsWith('```') || tok.startsWith('`')) return 'tok-str';
-      if (tok.startsWith('>')) return 'tok-com';
-      if (tok.startsWith('[')) return 'tok-fn';
-      if (tok.startsWith('**')) return 'tok-kw';
-      return '';
-    });
-  }
-
   function renderSyntaxHighlight() {
     const viewer = $('viewer');
     const codeEl = $('highlightCode');
@@ -887,16 +668,7 @@
     if (text.length > 200000) {
       codeEl.textContent = text + (text.endsWith('\n') ? ' ' : '');
     } else {
-      const lang = detectLanguage(activeFile);
-      let html = '';
-      if (lang === 'python') html = highlightPython(text);
-      else if (lang === 'js') html = highlightJs(text);
-      else if (lang === 'html') html = highlightHtml(text);
-      else if (lang === 'css') html = highlightCss(text);
-      else if (lang === 'json') html = highlightJson(text);
-      else if (lang === 'markdown') html = highlightMarkdown(text);
-      else html = escapeHtml(text);
-
+      let html = highlightCode(text, activeFile);
       if (text.endsWith('\n')) {
         html += ' ';
       }
@@ -1616,25 +1388,6 @@
     if (barTests) barTests.textContent = 'Tests: \u2014';
   }
 
-  function parseUnittestSummary(output, exitCode) {
-    const ranMatch = output.match(/Ran\s+(\d+)\s+tests?\s+in\s+[\d.]+s/i);
-    const total = ranMatch ? parseInt(ranMatch[1], 10) : null;
-    const failedMatch = output.match(/FAILED\s*\(([^)]+)\)/i);
-    const hasOk = /^\s*OK(\s|$)/m.test(output);
-
-    if (exitCode === 0 && hasOk && total !== null && total > 0) {
-      return { passed: true, label: `\u2713 ${total} passed` };
-    }
-    if (exitCode === 0 && total === 0) {
-      return { passed: false, label: '\u2715 0 tests ran' };
-    }
-    if (failedMatch) {
-      return { passed: false, label: `\u2715 Failed (${failedMatch[1]})` };
-    }
-    const ok = exitCode === 0 && hasOk;
-    return { passed: ok, label: ok ? '\u2713 Passed' : '\u2715 Failed' };
-  }
-
   function updateTestSummary(output, exitCode) {
     lastTestOutput = output;
     const parsed = parseUnittestSummary(output, exitCode);
@@ -1973,7 +1726,7 @@
         stageStepCounts[currentStageKey] = 0;
         setStageState(data.stage_key, 'active', 'Running\u2026', data.stage_index);
         updateStageHeaderProgress();
-        addFeedText(`[${data.stage_index}/5] ${data.stage_title}`, '', 'stage');
+        addFeedText(`[${data.stage_index}/${STAGE_KEYS.length}] ${data.stage_title}`, '', 'stage');
       } else if (data.type === 'tool_call') {
         const key = data.stage_key || currentStageKey;
         if (key) {
@@ -1992,6 +1745,14 @@
         addFeedText(
           'Repair Pass Complete:',
           data.developer_success ? 'Re-running test verification.' : 'Repair pass finished.',
+          data.developer_success ? 'pass' : ''
+        );
+      } else if (data.type === 'code_review_fix_start') {
+        addFeedText('Code Review Fix:', data.detail || 'Invoking bounded Developer fix pass.', 'stage');
+      } else if (data.type === 'code_review_fix_end') {
+        addFeedText(
+          'Review Fix Complete:',
+          data.developer_success ? 'Re-running anti-cheat and test verification.' : 'Review fix pass finished.',
           data.developer_success ? 'pass' : ''
         );
       } else if (data.type === 'approval_required') {
@@ -2033,7 +1794,7 @@
       } else if (data.type === 'anti_cheat_violation') {
         addFeedText('Anti-Cheat Guardrail:', data.detail || 'Rolled back invalid test edits.', 'err');
       } else if (data.type === 'stage_end') {
-        completedStagesCount = Math.min(5, completedStagesCount + 1);
+        completedStagesCount = Math.min(STAGE_KEYS.length, completedStagesCount + 1);
         if (data.skipped) {
           setStageState(data.stage_key, 'skipped', data.summary || 'Skipped', data.stage_index);
           addFeedText(`${data.stage_title}:`, `SKIPPED (${data.summary || 'Reused Existing Spec'})`);
@@ -2053,11 +1814,14 @@
           }
         }
         if (typeof data.stage_index === 'number') {
-          setProgressBar(data.stage_index * 20, data.success || data.skipped ? 'running' : 'error');
+          setProgressBar(
+            Math.round((data.stage_index / STAGE_KEYS.length) * 100),
+            data.success || data.skipped ? 'running' : 'error'
+          );
         }
         await refreshWorkspace(false);
       } else if (data.type === 'pipeline_done') {
-        setStatus('Stage 5/5 \u00b7 Done', 'done');
+        setStatus(`Stage ${STAGE_KEYS.length}/${STAGE_KEYS.length} \u00b7 Done`, 'done');
         addFeedText(
           'Pipeline Complete!',
           `Total: ${data.total_steps} steps, ${data.total_tokens} tokens in ${data.total_elapsed_sec}s.`,
@@ -2600,7 +2364,7 @@
     setupResizers();
   }
 
-  document.addEventListener('DOMContentLoaded', () => {
+  function initApp() {
     wireEventListeners();
     updatePromptControls();
     updateEditorChrome();
@@ -2608,5 +2372,10 @@
     refreshWorkspace(true);
     refreshDiff();
     reconnectActiveSession();
-  });
-})();
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', initApp);
+  } else {
+    initApp();
+  }
