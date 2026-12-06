@@ -26,6 +26,7 @@ if str(ROOT_DIR) not in sys.path:
 from agents.base_agent import MODEL_CHAIN, SpecializedAgent, TOOL_REGISTRY, _unittest_passed  # noqa: E402
 from agents.roles import create_sdlc_agents  # noqa: E402
 from scripts.run_benchmarks import (  # noqa: E402
+    is_infra_error,
     BENCHMARK_TASKS,
     _seed_workspace,
     parse_task_selection,
@@ -91,6 +92,7 @@ def _run_single_baseline_task(task: Dict[str, Any], run_index: int = 1) -> Dict[
         "model_used": agent_res.model_used or MODEL_CHAIN[0],
         "stage4_self_healing_used": False,
         "error": None if passed else (agent_res.error or "unittest_failed"),
+        "infra_error": (not passed) and is_infra_error(agent_res.error),
     }
 
 
@@ -107,7 +109,10 @@ def run_baseline_suite(
     out_file = output_path or (ROOT_DIR / "benchmarks" / "results" / f"baseline_{stamp}.json")
 
     all_runs: List[Dict[str, Any]] = []
+    aborted_reason = None
     for task in selected_tasks:
+        if aborted_reason:
+            break
         for run_idx in range(1, runs_per_task + 1):
             if run_idx > 1:
                 time.sleep(8)
@@ -121,6 +126,10 @@ def run_baseline_suite(
                 f"  -> {rec['result']} | steps={rec['steps']}/{rec['step_budget']} "
                 f"| tokens={rec['tokens']} | time={rec['elapsed_sec']}s"
             )
+            if rec.get("infra_error"):
+                aborted_reason = "API quota/rate limit (429) - enable billing or wait for quota reset, then re-run"
+                print(f"  !! {aborted_reason}. Aborting suite; this run is excluded from pass rate.")
+                break
 
     task_summaries = summarize_task_runs(all_runs)
     payload = {
@@ -129,6 +138,7 @@ def run_baseline_suite(
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "runs_per_task": runs_per_task,
         "step_budget": compute_factory_step_budget(),
+        "aborted_reason": aborted_reason,
         "summary": summarize_overall(all_runs, task_summaries),
         "per_task_summary": task_summaries,
         "runs": all_runs,

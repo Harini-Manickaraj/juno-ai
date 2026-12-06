@@ -157,6 +157,15 @@ BENCHMARK_TASKS: List[Dict[str, Any]] = [
 ]
 
 
+INFRA_ERROR_MARKERS = ("429", "resource_exhausted", "quota")
+
+
+def is_infra_error(text: Any) -> bool:
+    """True when an error string is an API quota/rate-limit failure, not an agent failure."""
+    low = str(text or "").lower()
+    return any(marker in low for marker in INFRA_ERROR_MARKERS)
+
+
 def _seed_workspace(ws: Path, seed_files: Dict[str, str]) -> None:
     """Populate a fresh temp workspace with seed files and an initial git commit."""
     for rel_path, content in seed_files.items():
@@ -246,6 +255,7 @@ def _run_single_task(task: Dict[str, Any], run_index: int = 1) -> Dict[str, Any]
         "stage4_qa_tokens": qa_tokens,
         "stage4_qa_elapsed_sec": qa_elapsed,
         "failed_stage": pipeline_res.failed_stage,
+        "infra_error": (not pipeline_res.success) and any(is_infra_error(st["error"]) for st in stages_out),
         "stages": stages_out,
     }
 
@@ -269,9 +279,15 @@ def summarize_task_runs(runs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
     summaries: List[Dict[str, Any]] = []
     for task_id in sorted(by_task):
-        group = by_task[task_id]
-        head = group[0]
-        passed = sum(1 for r in group if r["success"])
+        full_group = by_task[task_id]
+        head = full_group[0]
+        infra = sum(1 for r in full_group if r.get("infra_error"))
+        group = [r for r in full_group if not r.get("infra_error")] or full_group
+        if infra == len(full_group):
+            infra_only = True
+        else:
+            infra_only = False
+        passed = sum(1 for r in group if r["success"]) if not infra_only else 0
         steps_stats = _median_and_range([float(r["steps"]) for r in group])
         tokens_stats = _median_and_range([float(r["tokens"]) for r in group])
         time_stats = _median_and_range([float(r["elapsed_sec"]) for r in group])
@@ -281,9 +297,10 @@ def summarize_task_runs(runs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             "category": head.get("category", "single_module"),
             "name": head["name"],
             "module": head["module"],
-            "runs": len(group),
+            "runs": len(group) if not infra_only else 0,
+            "infra_error_runs": infra,
             "passed": passed,
-            "pass_rate": f"{passed}/{len(group)}",
+            "pass_rate": f"{passed}/{len(group)}" if not infra_only else "n/a (API quota)",
             "steps_median": steps_stats["median"],
             "steps_range": [steps_stats["min"], steps_stats["max"]],
             "tokens_median": round(tokens_stats["median"]),
@@ -329,6 +346,8 @@ def parse_task_selection(task_specs: List[str] | None) -> List[Dict[str, Any]]:
 
 def summarize_overall(runs: List[Dict[str, Any]], task_summaries: List[Dict[str, Any]]) -> Dict[str, Any]:
     """Compute overall benchmark statistics across all recorded runs."""
+    infra = sum(1 for r in runs if r.get("infra_error"))
+    runs = [r for r in runs if not r.get("infra_error")]
     n = len(runs)
     passed = sum(1 for r in runs if r["success"])
     steps_stats = _median_and_range([float(r["steps"]) for r in runs])
@@ -337,6 +356,7 @@ def summarize_overall(runs: List[Dict[str, Any]], task_summaries: List[Dict[str,
     return {
         "total_tasks": len(task_summaries),
         "total_runs": n,
+        "infra_error_runs_excluded": infra,
         "passed_runs": passed,
         "pass_rate": f"{passed}/{n} ({round((passed / n) * 100) if n else 0}%)",
         "median_steps": steps_stats["median"],
@@ -362,7 +382,10 @@ def run_benchmark_suite(
     out_file = output_path or (ROOT_DIR / "benchmarks" / "results" / f"{stamp}.json")
 
     all_runs: List[Dict[str, Any]] = []
+    aborted_reason = None
     for task in selected_tasks:
+        if aborted_reason:
+            break
         for run_idx in range(1, runs_per_task + 1):
             if run_idx > 1:
                 time.sleep(8)
@@ -377,6 +400,10 @@ def run_benchmark_suite(
                 f"| time={rec['elapsed_sec']}s | model={rec['model_used']} "
                 f"| healed={rec['stage4_self_healing_used']}"
             )
+            if rec.get("infra_error"):
+                aborted_reason = "API quota/rate limit (429) - enable billing or wait for quota reset, then re-run"
+                print(f"  !! {aborted_reason}. Aborting suite; this run is excluded from pass rate.")
+                break
 
     task_summaries = summarize_task_runs(all_runs)
     payload = {
@@ -384,6 +411,7 @@ def run_benchmark_suite(
         "mode": "factory",
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "runs_per_task": runs_per_task,
+        "aborted_reason": aborted_reason,
         "summary": summarize_overall(all_runs, task_summaries),
         "per_task_summary": task_summaries,
         "runs": all_runs,

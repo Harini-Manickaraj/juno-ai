@@ -3088,5 +3088,38 @@ class TestAgenticSoftwareFactory(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, f"Node ESM check failed:\n{proc.stderr}")
 
 
+
+
+class TestBenchmarkInfraErrors(unittest.TestCase):
+    """Quota/rate-limit failures must not be counted as agent failures."""
+
+    def test_is_infra_error_detects_quota(self):
+        from scripts.run_benchmarks import is_infra_error
+        self.assertTrue(is_infra_error("429 RESOURCE_EXHAUSTED. You exceeded your current quota"))
+        self.assertFalse(is_infra_error("unittest_failed"))
+        self.assertFalse(is_infra_error(None))
+
+    def test_summaries_exclude_infra_error_runs(self):
+        from scripts.run_benchmarks import summarize_overall, summarize_task_runs
+        base = {"id": 1, "category": "c", "name": "n", "module": "m", "steps": 5, "tokens": 100,
+                "elapsed_sec": 2.0, "stage4_self_healing_used": False}
+        runs = [
+            {**base, "success": True, "infra_error": False},
+            {**base, "success": False, "infra_error": True, "steps": 1, "tokens": 0},
+        ]
+        per_task = summarize_task_runs(runs)
+        self.assertEqual(per_task[0]["pass_rate"], "1/1")
+        self.assertEqual(per_task[0]["infra_error_runs"], 1)
+        overall = summarize_overall(runs, per_task)
+        self.assertEqual(overall["total_runs"], 1)
+        self.assertEqual(overall["infra_error_runs_excluded"], 1)
+
+    def test_all_infra_errors_reports_na(self):
+        from scripts.run_benchmarks import summarize_task_runs
+        rec = {"id": 2, "category": "c", "name": "n", "module": "m", "steps": 1, "tokens": 0,
+               "elapsed_sec": 1.0, "stage4_self_healing_used": False, "success": False, "infra_error": True}
+        self.assertIn("n/a", summarize_task_runs([rec])[0]["pass_rate"])
+
+
 if __name__ == "__main__":
     unittest.main()
