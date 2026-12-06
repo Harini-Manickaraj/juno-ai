@@ -1,5 +1,7 @@
 # Juno AI — Agentic SDLC Workbench
 
+![Tests](https://github.com/Harini-Manickaraj/juno-ai/actions/workflows/ci.yml/badge.svg)
+
 ![CI](https://github.com/Harini-Manickaraj/juno-ai/actions/workflows/ci.yml/badge.svg)
 
 An autonomous multi-agent Software Development Lifecycle (SDLC) workbench that turns a natural-language feature prompt into a tested, documented Python codebase across five specialized agent stages.
