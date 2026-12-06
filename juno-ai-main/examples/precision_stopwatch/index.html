@@ -1,0 +1,720 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Precision Stopwatch & Countdown</title>
+    <style>
+        :root {
+            --bg-color: #0f172a;
+            --card-bg: #1e293b;
+            --card-border: #334155;
+            --text-primary: #f8fafc;
+            --text-secondary: #94a3b8;
+            --accent-glow: rgba(56, 189, 248, 0.15);
+            
+            --btn-start: #10b981;
+            --btn-start-hover: #059669;
+            --btn-pause: #f59e0b;
+            --btn-pause-hover: #d97706;
+            --btn-lap: #3b82f6;
+            --btn-lap-hover: #2563eb;
+            --btn-reset: #ef4444;
+            --btn-reset-hover: #dc2626;
+            --btn-disabled: #475569;
+            
+            --lap-fastest: rgba(16, 185, 129, 0.2);
+            --lap-fastest-border: #10b981;
+            --lap-slowest: rgba(239, 68, 68, 0.2);
+            --lap-slowest-border: #ef4444;
+            
+            --alert-bg: rgba(239, 68, 68, 0.25);
+            --alert-border: #ef4444;
+        }
+
+        * {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+        }
+
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+            background-color: var(--bg-color);
+            color: var(--text-primary);
+            min-height: 100vh;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            padding: 20px;
+        }
+
+        .container {
+            width: 100%;
+            max-width: 650px;
+            background-color: var(--card-bg);
+            border: 1px solid var(--card-border);
+            border-radius: 16px;
+            box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.5), 0 8px 10px -6px rgba(0, 0, 0, 0.5);
+            padding: 32px;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+        }
+
+        header {
+            width: 100%;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 24px;
+        }
+
+        header h1 {
+            font-size: 1.5rem;
+            font-weight: 600;
+            letter-spacing: 0.05em;
+            color: var(--text-secondary);
+            text-transform: uppercase;
+        }
+
+        .mode-switch {
+            display: flex;
+            background-color: #0f172a;
+            border: 1px solid var(--card-border);
+            border-radius: 8px;
+            padding: 3px;
+        }
+
+        .mode-btn {
+            background: transparent;
+            border: none;
+            color: var(--text-secondary);
+            padding: 6px 12px;
+            font-size: 0.85rem;
+            font-weight: 600;
+            border-radius: 6px;
+            cursor: pointer;
+            transition: all 0.2s;
+        }
+
+        .mode-btn.active {
+            background-color: var(--card-border);
+            color: var(--text-primary);
+        }
+
+        .countdown-inputs {
+            display: none;
+            gap: 12px;
+            margin-bottom: 24px;
+            align-items: center;
+            background-color: rgba(15, 23, 42, 0.5);
+            padding: 12px 20px;
+            border-radius: 10px;
+            border: 1px solid var(--card-border);
+            width: 100%;
+            justify-content: center;
+        }
+
+        .countdown-inputs.visible {
+            display: flex;
+        }
+
+        .countdown-inputs label {
+            font-size: 0.9rem;
+            color: var(--text-secondary);
+            font-weight: 500;
+        }
+
+        .countdown-inputs input {
+            width: 70px;
+            background-color: #0f172a;
+            border: 1px solid var(--card-border);
+            color: var(--text-primary);
+            padding: 8px;
+            border-radius: 6px;
+            text-align: center;
+            font-family: ui-monospace, monospace;
+            font-size: 1rem;
+        }
+
+        .alert-banner {
+            width: 100%;
+            background-color: var(--alert-bg);
+            border: 1px solid var(--alert-border);
+            color: #f87171;
+            padding: 12px;
+            border-radius: 8px;
+            text-align: center;
+            font-weight: 600;
+            margin-bottom: 20px;
+            display: none;
+            animation: pulse 1.5s infinite;
+        }
+
+        .alert-banner.visible {
+            display: block;
+        }
+
+        @keyframes pulse {
+            0% { opacity: 1; }
+            50% { opacity: 0.6; }
+            100% { opacity: 1; }
+        }
+
+        .timer-display {
+            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+            font-size: 4.2rem;
+            font-weight: 700;
+            font-variant-numeric: tabular-nums;
+            letter-spacing: -0.03em;
+            color: var(--text-primary);
+            margin-bottom: 32px;
+            text-align: center;
+            text-shadow: 0 0 20px var(--accent-glow);
+        }
+
+        .controls {
+            display: flex;
+            gap: 16px;
+            width: 100%;
+            margin-bottom: 32px;
+        }
+
+        .btn {
+            flex: 1;
+            padding: 14px 0;
+            font-size: 1rem;
+            font-weight: 600;
+            border: none;
+            border-radius: 8px;
+            cursor: pointer;
+            color: #ffffff;
+            transition: background-color 0.2s, transform 0.1s, opacity 0.2s;
+            box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.2);
+        }
+
+        .btn:active:not(:disabled) {
+            transform: scale(0.97);
+        }
+
+        .btn:disabled {
+            background-color: var(--btn-disabled) !important;
+            color: #94a3b8;
+            opacity: 0.5;
+            cursor: not-allowed;
+            box-shadow: none;
+            transform: none;
+        }
+
+        #startBtn { background-color: var(--btn-start); }
+        #startBtn:hover:not(:disabled) { background-color: var(--btn-start-hover); }
+
+        #lapBtn { background-color: var(--btn-lap); }
+        #lapBtn:hover:not(:disabled) { background-color: var(--btn-lap-hover); }
+
+        #resetBtn { background-color: var(--btn-reset); }
+        #resetBtn:hover:not(:disabled) { background-color: var(--btn-reset-hover); }
+
+        .shortcuts-hint {
+            font-size: 0.85rem;
+            color: var(--text-secondary);
+            margin-bottom: 24px;
+            text-align: center;
+        }
+
+        .shortcuts-hint kbd {
+            background-color: #334155;
+            border: 1px solid #475569;
+            border-radius: 4px;
+            padding: 2px 6px;
+            font-family: inherit;
+            color: #f8fafc;
+            font-weight: 500;
+            box-shadow: 0 2px 0 #0f172a;
+        }
+
+        .lap-header-row {
+            width: 100%;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 8px;
+        }
+
+        .export-btn {
+            background-color: #334155;
+            border: 1px solid #475569;
+            color: var(--text-primary);
+            padding: 6px 12px;
+            border-radius: 6px;
+            font-size: 0.85rem;
+            font-weight: 600;
+            cursor: pointer;
+            transition: background-color 0.2s;
+        }
+
+        .export-btn:hover:not(:disabled) {
+            background-color: #475569;
+        }
+
+        .export-btn:disabled {
+            opacity: 0.4;
+            cursor: not-allowed;
+        }
+
+        .lap-container {
+            width: 100%;
+            max-height: 220px;
+            overflow-y: auto;
+            border-top: 1px solid var(--card-border);
+            display: none;
+        }
+
+        .lap-container.visible {
+            display: block;
+        }
+
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+            font-size: 0.95rem;
+        }
+
+        thead th {
+            position: sticky;
+            top: 0;
+            background-color: var(--card-bg);
+            color: var(--text-secondary);
+            font-weight: 600;
+            text-align: left;
+            padding: 12px 16px;
+            border-bottom: 2px solid var(--card-border);
+        }
+
+        tbody td {
+            padding: 12px 16px;
+            border-bottom: 1px solid var(--card-border);
+            font-variant-numeric: tabular-nums;
+        }
+
+        tbody tr.fastest {
+            background-color: var(--lap-fastest);
+            color: #34d399;
+            font-weight: 600;
+        }
+
+        tbody tr.slowest {
+            background-color: var(--lap-slowest);
+            color: #f87171;
+            font-weight: 600;
+        }
+
+        /* Custom scrollbar */
+        ::-webkit-scrollbar {
+            width: 6px;
+        }
+        ::-webkit-scrollbar-track {
+            background: var(--card-bg);
+        }
+        ::-webkit-scrollbar-thumb {
+            background: #475569;
+            border-radius: 3px;
+        }
+        ::-webkit-scrollbar-thumb:hover {
+            background: #64748b;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <header>
+            <h1 id="appTitle">Stopwatch</h1>
+            <div class="mode-switch">
+                <button id="modeStopwatch" class="mode-btn active">Stopwatch</button>
+                <button id="modeCountdown" class="mode-btn">Countdown</button>
+            </div>
+        </header>
+
+        <div id="countdownInputs" class="countdown-inputs">
+            <label for="targetMin">Min:</label>
+            <input type="number" id="targetMin" min="0" max="999" value="1">
+            <label for="targetSec">Sec:</label>
+            <input type="number" id="targetSec" min="0" max="59" value="0">
+        </div>
+
+        <div id="alertBanner" class="alert-banner">
+            🔔 Countdown Reached 00:00:00.00!
+        </div>
+
+        <div id="display" class="timer-display">00:00:00.00</div>
+
+        <div class="controls">
+            <button id="startBtn" class="btn">Start</button>
+            <button id="lapBtn" class="btn" disabled>Lap</button>
+            <button id="resetBtn" class="btn" disabled>Reset</button>
+        </div>
+
+        <div class="shortcuts-hint">
+            Shortcuts: <kbd>Space</kbd> Start/Pause &nbsp;|&nbsp; <kbd>L</kbd> Lap &nbsp;|&nbsp; <kbd>R</kbd> Reset
+        </div>
+
+        <div class="lap-header-row" id="lapHeaderRow" style="display: none;">
+            <span style="font-size: 0.9rem; font-weight: 600; color: var(--text-secondary);">Lap History</span>
+            <button id="exportCsvBtn" class="export-btn" disabled>Export CSV</button>
+        </div>
+
+        <div id="lapContainer" class="lap-container">
+            <table>
+                <thead>
+                    <tr>
+                        <th>Lap</th>
+                        <th>Split Time</th>
+                        <th>Total Time</th>
+                    </tr>
+                </thead>
+                <tbody id="lapTableBody">
+                </tbody>
+            </table>
+        </div>
+    </div>
+
+    <script>
+        // State management matching Python Stopwatch class
+        let mode = 'stopwatch'; // 'stopwatch' | 'countdown'
+        let state = 'stopped';  // 'stopped' | 'running' | 'paused'
+        let elapsedMs = 0;
+        let countdownTargetMs = 60000; // default 1 min
+        let startTime = 0;
+        let rafId = null;
+        let laps = [];
+        let lastLapTotalMs = 0;
+        let alertTriggered = false;
+
+        // DOM elements
+        const appTitle = document.getElementById('appTitle');
+        const modeStopwatchBtn = document.getElementById('modeStopwatch');
+        const modeCountdownBtn = document.getElementById('modeCountdown');
+        const countdownInputs = document.getElementById('countdownInputs');
+        const targetMinInput = document.getElementById('targetMin');
+        const targetSecInput = document.getElementById('targetSec');
+        const alertBanner = document.getElementById('alertBanner');
+        const displayEl = document.getElementById('display');
+        const startBtn = document.getElementById('startBtn');
+        const lapBtn = document.getElementById('lapBtn');
+        const resetBtn = document.getElementById('resetBtn');
+        const lapHeaderRow = document.getElementById('lapHeaderRow');
+        const exportCsvBtn = document.getElementById('exportCsvBtn');
+        const lapContainer = document.getElementById('lapContainer');
+        const lapTableBody = document.getElementById('lapTableBody');
+
+        // Web Audio API beep chime
+        let audioCtx = null;
+        function playBeepChime() {
+            try {
+                if (!audioCtx) {
+                    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+                }
+                if (audioCtx.state === 'suspended') {
+                    audioCtx.resume();
+                }
+                const osc = audioCtx.createOscillator();
+                const gain = audioCtx.createGain();
+                osc.type = 'sine';
+                osc.frequency.setValueAtTime(880, audioCtx.currentTime); // A5 note
+                gain.gain.setValueAtTime(0.2, audioCtx.currentTime);
+                gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.6);
+                osc.connect(gain);
+                gain.connect(audioCtx.destination);
+                osc.start();
+                osc.stop(audioCtx.currentTime + 0.6);
+            } catch (e) {
+                console.warn('Web Audio beep chime not supported or blocked:', e);
+            }
+        }
+
+        function formatTime(ms) {
+            if (ms < 0) ms = 0;
+            const totalCentiseconds = Math.floor(ms / 10);
+            const centiseconds = totalCentiseconds % 100;
+            const totalSeconds = Math.floor(totalCentiseconds / 100);
+            const seconds = totalSeconds % 60;
+            const totalMinutes = Math.floor(totalSeconds / 60);
+            const minutes = totalMinutes % 60;
+            const hours = Math.floor(totalMinutes / 60);
+
+            const pad = (n) => String(n).padStart(2, '0');
+            return `${pad(hours)}:${pad(minutes)}:${pad(seconds)}.${pad(centiseconds)}`;
+        }
+
+        function getRawElapsed() {
+            if (state === 'running') {
+                return elapsedMs + (performance.now() - startTime);
+            }
+            return elapsedMs;
+        }
+
+        function getElapsedMs() {
+            const raw = getRawElapsed();
+            if (mode === 'countdown') {
+                const remaining = countdownTargetMs - raw;
+                return Math.max(0, remaining);
+            }
+            return raw;
+        }
+
+        function updateDisplay() {
+            const currentMs = getElapsedMs();
+            displayEl.textContent = formatTime(currentMs);
+
+            if (mode === 'countdown' && state === 'running') {
+                const raw = getRawElapsed();
+                if (raw >= countdownTargetMs) {
+                    // Countdown reached zero
+                    elapsedMs = countdownTargetMs;
+                    state = 'stopped';
+                    cancelAnimationFrame(rafId);
+                    displayEl.textContent = formatTime(0);
+                    updateButtonStates();
+                    triggerAlert();
+                    return;
+                }
+            }
+
+            if (state === 'running') {
+                rafId = requestAnimationFrame(updateDisplay);
+            }
+        }
+
+        function triggerAlert() {
+            if (!alertTriggered) {
+                alertTriggered = true;
+                alertBanner.classList.add('visible');
+                playBeepChime();
+            }
+        }
+
+        function updateButtonStates() {
+            if (state === 'stopped') {
+                startBtn.textContent = 'Start';
+                startBtn.style.backgroundColor = 'var(--btn-start)';
+                lapBtn.disabled = true;
+                const hasData = mode === 'stopwatch' ? (elapsedMs > 0 || laps.length > 0) : (elapsedMs > 0);
+                resetBtn.disabled = !hasData && !alertBanner.classList.contains('visible');
+            } else if (state === 'running') {
+                startBtn.textContent = 'Pause';
+                startBtn.style.backgroundColor = 'var(--btn-pause)';
+                lapBtn.disabled = mode === 'countdown'; // Laps disabled in countdown mode
+                resetBtn.disabled = true;
+            } else if (state === 'paused') {
+                startBtn.textContent = 'Resume';
+                startBtn.style.backgroundColor = 'var(--btn-start)';
+                lapBtn.disabled = true;
+                resetBtn.disabled = false;
+            }
+
+            // Mode switch disabled while running or paused with elapsed time
+            modeStopwatchBtn.disabled = state !== 'stopped' || elapsedMs > 0;
+            modeCountdownBtn.disabled = state !== 'stopped' || elapsedMs > 0;
+        }
+
+        function setMode(newMode) {
+            if (state !== 'stopped' || elapsedMs > 0) return;
+            mode = newMode;
+            alertTriggered = false;
+            alertBanner.classList.remove('visible');
+
+            if (mode === 'stopwatch') {
+                appTitle.textContent = 'Stopwatch';
+                modeStopwatchBtn.classList.add('active');
+                modeCountdownBtn.classList.remove('active');
+                countdownInputs.classList.remove('visible');
+                lapHeaderRow.style.display = 'flex';
+            } else {
+                appTitle.textContent = 'Countdown Timer';
+                modeCountdownBtn.classList.add('active');
+                modeStopwatchBtn.classList.remove('active');
+                countdownInputs.classList.add('visible');
+                lapHeaderRow.style.display = 'none';
+                lapContainer.classList.remove('visible');
+                updateCountdownTargetFromInputs();
+            }
+            updateDisplay();
+            updateButtonStates();
+        }
+
+        function updateCountdownTargetFromInputs() {
+            const mins = parseInt(targetMinInput.value) || 0;
+            const secs = parseInt(targetSecInput.value) || 0;
+            countdownTargetMs = (mins * 60 + secs) * 1000;
+            if (countdownTargetMs <= 0) countdownTargetMs = 1000; // minimum 1s safety
+            displayEl.textContent = formatTime(countdownTargetMs);
+        }
+
+        function startStopwatch() {
+            if (state === 'stopped' || state === 'paused') {
+                if (mode === 'countdown') {
+                    updateCountdownTargetFromInputs();
+                    if (elapsedMs >= countdownTargetMs) {
+                        elapsedMs = 0; // reset if previously finished
+                    }
+                }
+                state = 'running';
+                startTime = performance.now();
+                alertTriggered = false;
+                alertBanner.classList.remove('visible');
+                updateDisplay();
+                updateButtonStates();
+            } else if (state === 'running') {
+                pauseStopwatch();
+            }
+        }
+
+        function pauseStopwatch() {
+            if (state === 'running') {
+                elapsedMs += performance.now() - startTime;
+                state = 'paused';
+                cancelAnimationFrame(rafId);
+                updateDisplay();
+                updateButtonStates();
+            }
+        }
+
+        function recordLap() {
+            if (state !== 'running' || mode !== 'stopwatch') return;
+            const currentTotalMs = getElapsedMs();
+            const splitMs = currentTotalMs - lastLapTotalMs;
+            lastLapTotalMs = currentTotalMs;
+
+            const lapNumber = laps.length + 1;
+            laps.unshift({ lapNumber, splitMs, totalMs: currentTotalMs });
+            renderLaps();
+        }
+
+        function resetStopwatch() {
+            state = 'stopped';
+            elapsedMs = 0;
+            startTime = 0;
+            lastLapTotalMs = 0;
+            laps = [];
+            alertTriggered = false;
+            alertBanner.classList.remove('visible');
+            cancelAnimationFrame(rafId);
+            if (mode === 'countdown') {
+                updateCountdownTargetFromInputs();
+            } else {
+                updateDisplay();
+                renderLaps();
+            }
+            updateButtonStates();
+        }
+
+        function exportLapsCSV() {
+            if (laps.length === 0) return;
+            let csvContent = "data:text/csv;charset=utf-8,Lap #,Split Time,Total Time\n";
+            // Laps are stored newest first in UI array; export chronologically or reverse as displayed
+            // Let's export in chronological order or matching table order. Table shows newest first (unshift). Let's export chronologically (Lap 1 first).
+            const chronologicalLaps = [...laps].reverse();
+            chronologicalLaps.forEach(lap => {
+                const splitStr = formatTime(lap.splitMs);
+                const totalStr = formatTime(lap.totalMs);
+                csvContent += `${lap.lapNumber},${splitStr},${totalStr}\n`;
+            });
+
+            const encodedUri = encodeURI(csvContent);
+            const link = document.createElement("a");
+            link.setAttribute("href", encodedUri);
+            link.setAttribute("download", "laps.csv");
+            document.body.appendChild(link);
+            link.click();
+            document.body.removeChild(link);
+        }
+
+        function renderLaps() {
+            if (mode !== 'stopwatch') {
+                lapHeaderRow.style.display = 'none';
+                lapContainer.classList.remove('visible');
+                return;
+            }
+
+            if (laps.length === 0) {
+                lapHeaderRow.style.display = 'none';
+                lapContainer.classList.remove('visible');
+                exportCsvBtn.disabled = true;
+                lapTableBody.innerHTML = '';
+                return;
+            }
+
+            lapHeaderRow.style.display = 'flex';
+            lapContainer.classList.add('visible');
+            exportCsvBtn.disabled = false;
+
+            // Find fastest and slowest lap split times if 2+ laps exist
+            let fastestSplit = Infinity;
+            let slowestSplit = -1;
+
+            if (laps.length >= 2) {
+                laps.forEach(lap => {
+                    if (lap.splitMs < fastestSplit) fastestSplit = lap.splitMs;
+                    if (lap.splitMs > slowestSplit) slowestSplit = lap.splitMs;
+                });
+                if (fastestSplit === slowestSplit) {
+                    fastestSplit = -1;
+                    slowestSplit = -1;
+                }
+            }
+
+            lapTableBody.innerHTML = laps.map(lap => {
+                let rowClass = '';
+                if (laps.length >= 2 && fastestSplit !== slowestSplit) {
+                    if (lap.splitMs === fastestSplit) rowClass = 'fastest';
+                    else if (lap.splitMs === slowestSplit) rowClass = 'slowest';
+                }
+                return `<tr class="${rowClass}">
+                    <td>Lap ${lap.lapNumber}</td>
+                    <td>${formatTime(lap.splitMs)}</td>
+                    <td>${formatTime(lap.totalMs)}</td>
+                </tr>`;
+            }).join('');
+        }
+
+        // Event listeners
+        modeStopwatchBtn.addEventListener('click', () => setMode('stopwatch'));
+        modeCountdownBtn.addEventListener('click', () => setMode('countdown'));
+        targetMinInput.addEventListener('input', () => { if (state === 'stopped') updateCountdownTargetFromInputs(); });
+        targetSecInput.addEventListener('input', () => { if (state === 'stopped') updateCountdownTargetFromInputs(); });
+        startBtn.addEventListener('click', startStopwatch);
+        lapBtn.addEventListener('click', recordLap);
+        resetBtn.addEventListener('click', resetStopwatch);
+        exportCsvBtn.addEventListener('click', exportLapsCSV);
+
+        // Keyboard shortcuts
+        window.addEventListener('keydown', (e) => {
+            if (['INPUT', 'TEXTAREA'].includes(document.activeElement.tagName)) return;
+
+            if (e.code === 'Space') {
+                e.preventDefault();
+                if (state === 'stopped' || state === 'paused') {
+                    startStopwatch();
+                } else if (state === 'running') {
+                    pauseStopwatch();
+                }
+            } else if (e.code === 'KeyL') {
+                e.preventDefault();
+                if (!lapBtn.disabled) {
+                    recordLap();
+                }
+            } else if (e.code === 'KeyR') {
+                e.preventDefault();
+                if (!resetBtn.disabled) {
+                    resetStopwatch();
+                }
+            }
+        });
+
+        // Initial setup
+        setMode('stopwatch');
+    </script>
+</body>
+</html>

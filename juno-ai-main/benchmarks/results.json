@@ -1,0 +1,83 @@
+{
+  "benchmark": "Juno AI 5-Task End-to-End SDLC Suite (Legacy Manual Record)",
+  "legacy_manual_data": true,
+  "note": "LEGACY MANUAL DATA: Early single-run metrics transcribed from REPORT.md Section 5.1 prior to automated multi-run output in benchmarks/results/<timestamp>.json. Run `python scripts/run_benchmarks.py --runs 3` for verified multi-run raw data.",
+  "summary": {
+    "total_tasks": 5,
+    "passed": 5,
+    "pass_rate": "5/5 (100%)",
+    "mean_steps": 23.4,
+    "mean_tokens": 95622,
+    "mean_elapsed_sec": 113.66,
+    "self_healed_runs": 2,
+    "first_try_passes": 3
+  },
+  "runs": [
+    {
+      "id": 1,
+      "name": "Password strength checker",
+      "module": "password_checker.py",
+      "result": "PASS",
+      "success": true,
+      "steps": 27,
+      "tokens": 129923,
+      "elapsed_sec": 158.53,
+      "stage4_self_healing_used": true,
+      "stage4_note": "Yes (Stage 4 QA repaired source)"
+    },
+    {
+      "id": 2,
+      "name": "JSON-backed todo list manager",
+      "module": "todo_manager.py",
+      "result": "PASS",
+      "success": true,
+      "steps": 23,
+      "tokens": 80636,
+      "elapsed_sec": 103.18,
+      "stage4_self_healing_used": false,
+      "stage4_qa_tokens": 0,
+      "stage4_qa_elapsed_sec": 0.56,
+      "stage4_note": "No (0-token pre-flight pass in 0.56s)"
+    },
+    {
+      "id": 3,
+      "name": "Unit converter",
+      "module": "unit_converter.py",
+      "result": "PASS",
+      "success": true,
+      "steps": 22,
+      "tokens": 84248,
+      "elapsed_sec": 94.59,
+      "stage4_self_healing_used": false,
+      "stage4_qa_tokens": 0,
+      "stage4_qa_elapsed_sec": 0.68,
+      "stage4_note": "No (0-token pre-flight pass in 0.68s)"
+    },
+    {
+      "id": 4,
+      "name": "Text-to-slug & string utility",
+      "module": "slug_utils.py",
+      "result": "PASS",
+      "success": true,
+      "steps": 27,
+      "tokens": 138617,
+      "elapsed_sec": 134.08,
+      "stage4_self_healing_used": true,
+      "stage4_note": "Yes (Stage 4 QA repaired source)"
+    },
+    {
+      "id": 5,
+      "name": "Bank account class with validation",
+      "module": "bank_account.py",
+      "result": "PASS",
+      "success": true,
+      "steps": 18,
+      "tokens": 44685,
+      "elapsed_sec": 77.92,
+      "stage4_self_healing_used": false,
+      "stage4_qa_tokens": 0,
+      "stage4_qa_elapsed_sec": 0.6,
+      "stage4_note": "No (0-token pre-flight pass in 0.60s)"
+    }
+  ]
+}
