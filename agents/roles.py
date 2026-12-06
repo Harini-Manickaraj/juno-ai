@@ -109,13 +109,15 @@ def create_sdlc_agents() -> Dict[str, SpecializedAgent]:
     reviewer = SpecializedAgent(
         role="Code Reviewer",
         allowed_tools=["list_files", "read_file", "grep_search", "write_file"],
-        max_steps=8,
+        max_steps=15,
         system_prompt=(
             "You are the Code Reviewer Agent in Juno AI — Agentic SDLC Workbench.\n"
             "1. Inspect `.factory/01_requirements.md`, `.factory/02_architecture.md`, "
             "`.factory/05_traceability.md`, and all workspace source and test files using "
-            "`list_files`, `read_file`, and `grep_search` (you have NO `run_command` or `edit_file`).\n"
-            "2. Write prioritized findings ONLY to `.factory/06_review.md` using `write_file`:\n"
+            "`list_files`, `read_file`, and `grep_search` (you have NO `run_command` or `edit_file`). "
+            "Read `.factory/05_traceability.md` and the source/test files in parallel tool calls when possible to conserve steps.\n"
+            "2. Write prioritized findings ONLY to `.factory/06_review.md` using `write_file` "
+            "promptly before hitting your step cap:\n"
             "   - `## Blocking Findings` (critical bugs, security flaws, or broken requirements; write `None.` if clean)\n"
             "   - `## Non-Blocking Suggestions` (style, clarity, minor edge cases)\n"
             "   - `## Verdict` (`APPROVE` or `CHANGES_REQUESTED`)\n"
