@@ -94,27 +94,18 @@ flowchart TD
 * **Automated Test Suite (`tests/test_factory.py`):** Verified via `python -m unittest discover -s tests -v` in isolated temporary workspaces (and via cross-platform GitHub Actions CI with `ruff check .` configured via `pyproject.toml` for `E`, `F`, `W`, `B` rules ignoring `E501`, plus `coverage` across `ubuntu-latest` / `windows-latest` on Python 3.11 and 3.12), covering 6-stage orchestration, `FR-*` requirement traceability (`05_traceability.md`), Stage 6 Code Reviewer (`06_review.md` & blocking fix loop), optional Docker sandbox flags/timeout/fallback/Windows paths (`JUNO_EXEC_MODE=docker`), frontend ES module split (`api`, `stages`, `render`, `terminal`) & XSS escaping, least-privilege & Windows case-folded/traversal ACLs, HITL gate routing & timeout events, AST-hash anti-cheat & skip rejection, CSRF/port-agnostic Origin/Host/`X-Juno-Token` rejection, widened 409 run-locks, 900s stale-session watchdog & force-reset, cooperative stop cancellation, pair-safe `_trim_history()`, model fallback narrowing, and env allowlisting (`HOME`/`USERPROFILE` stripped), plus opt-in live Gemini verification (`RUN_LIVE=1`).
 * **Reproducible Multi-Run & Baseline Harness (`scripts/run_benchmarks.py`, `scripts/run_baseline.py`):** Supports running all 8 benchmark tasks or a subset (`--runs`, `--tasks`) in isolated temp workspaces, computing per-task and overall medians and `[min, max]` ranges into `benchmarks/results/<timestamp>.json`, running the single-agent baseline comparator into `benchmarks/results/baseline_<timestamp>.json`, and generating factory-vs-baseline Markdown tables (`--compare`). Live multi-run benchmark tables are populated only from real `GEMINI_API_KEY` runs.
 
-### 5.1 Factory vs single-agent baseline
+### 5.1 Factory vs. Single-Agent Baseline Comparison
 
-> **[PLACEHOLDER — DO NOT FABRICATE METRICS]**  
-> Populate the table below **only** from real `benchmarks/results/*.json` outputs generated with a live `GEMINI_API_KEY` using:
-> ```bash
-> python scripts/run_benchmarks.py --runs 3 --tasks 1-8
-> python scripts/run_baseline.py --runs 3 --tasks 1-8
-> python scripts/run_baseline.py --compare benchmarks/results/<factory_timestamp>.json benchmarks/results/baseline_<timestamp>.json
-> ```
+Live Task 1 comparison generated from [`benchmarks/results/20261206T164243Z.json`](benchmarks/results/20261206T164243Z.json) and [`benchmarks/results/baseline_20261206T165044Z.json`](benchmarks/results/baseline_20261206T165044Z.json) (`infra_error_runs_excluded: 0` in both) via `python scripts/run_baseline.py --compare`:
 
 | # | Task | Factory Pass Rate | Baseline Pass Rate | Factory Tokens (med [min,max]) | Baseline Tokens (med [min,max]) | Factory Seconds (med [min,max]) | Baseline Seconds (med [min,max]) |
 | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| 1 | Password strength checker | _pending real `results/*.json`_ | _pending real `results/*.json`_ | _pending_ | _pending_ | _pending_ | _pending_ |
-| 2 | JSON-backed todo list manager | _pending real `results/*.json`_ | _pending real `results/*.json`_ | _pending_ | _pending_ | _pending_ | _pending_ |
-| 3 | Unit converter | _pending real `results/*.json`_ | _pending real `results/*.json`_ | _pending_ | _pending_ | _pending_ | _pending_ |
-| 4 | Text-to-slug & string utility | _pending real `results/*.json`_ | _pending real `results/*.json`_ | _pending_ | _pending_ | _pending_ | _pending_ |
-| 5 | Bank account class with validation | _pending real `results/*.json`_ | _pending real `results/*.json`_ | _pending_ | _pending_ | _pending_ | _pending_ |
-| 6 | Multi-file inventory package | _pending real `results/*.json`_ | _pending real `results/*.json`_ | _pending_ | _pending_ | _pending_ | _pending_ |
-| 7 | Modify existing codebase with planted bug | _pending real `results/*.json`_ | _pending real `results/*.json`_ | _pending_ | _pending_ | _pending_ | _pending_ |
-| 8 | FastAPI REST API with tests | _pending real `results/*.json`_ | _pending real `results/*.json`_ | _pending_ | _pending_ | _pending_ | _pending_ |
-| **All** | **Overall Median / Pass Rate** | **_pending_** | **_pending_** | **_pending_** | **_pending_** | **_pending_** | **_pending_** |
+| 1 | Password strength checker | 0/1 | 1/1 | 107338 [107338, 107338] | 87298 [87298, 87298] | 206.37s [206.37s, 206.37s] | 51.96s [51.96s, 51.96s] |
+| **All** | **Overall Median / Pass Rate** | **0/1 (0%)** | **1/1 (100%)** | **107338 [107338, 107338]** | **87298 [87298, 87298]** | **206.37s [206.37s, 206.37s]** | **51.96s [51.96s, 51.96s]** |
+
+- **Stage-by-Stage Progression & Self-Healing:** On Task 1 (`password_checker.py`), the Factory completed Stages 1–5 (`Product Analyst`, `System Architect`, `Senior Developer`, `QA & Debugger`, and `Technical Writer`), invoking Stage 4 self-healing (`stage4_self_healing_used: true`, 3 QA steps, 15,115 tokens) to satisfy the `unittest` suite and requirement traceability matrix (`.factory/05_traceability.md`).
+- **Stage 6 Step-Budget Bottleneck:** The Factory run was marked `FAIL` (`34` total steps, `107,338` tokens, `206.37s`) solely in **Stage 6 (`Code Reviewer`)** with `error: "max_steps_exceeded"` (8 steps), showing that tight per-role step caps can fail an otherwise test-passing build when the reviewer spends too many turns reading artifacts before writing `.factory/06_review.md`.
+- **Governance vs. Speed Tradeoff:** Given the equivalent total step budget (`62` steps), the unconstrained single-agent baseline completed Task 1 in `14` steps (`87,298` tokens, `51.96s`, `1/1` pass), ~1.23x fewer tokens and ~3.97x faster wall-clock time, because it skips multi-role specification (`.factory/01–03`), traceability verification, and independent code review.
 
 ### 5.2 Legacy Single-Run Benchmark Archive (Historical Manual Data)
 

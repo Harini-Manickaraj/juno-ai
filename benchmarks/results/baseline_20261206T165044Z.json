@@ -1,0 +1,79 @@
+{
+  "benchmark": "Juno AI Single-Agent Baseline Suite",
+  "mode": "single_agent_baseline",
+  "generated_at_utc": "2026-12-06T16:51:36.321129+00:00",
+  "runs_per_task": 1,
+  "step_budget": 62,
+  "aborted_reason": null,
+  "summary": {
+    "total_tasks": 1,
+    "total_runs": 1,
+    "infra_error_runs_excluded": 0,
+    "passed_runs": 1,
+    "pass_rate": "1/1 (100%)",
+    "median_steps": 14.0,
+    "steps_range": [
+      14.0,
+      14.0
+    ],
+    "median_tokens": 87298,
+    "tokens_range": [
+      87298,
+      87298
+    ],
+    "median_elapsed_sec": 51.96,
+    "elapsed_sec_range": [
+      51.96,
+      51.96
+    ],
+    "self_healed_runs": 0
+  },
+  "per_task_summary": [
+    {
+      "id": 1,
+      "category": "single_module",
+      "name": "Password strength checker",
+      "module": "password_checker.py",
+      "runs": 1,
+      "infra_error_runs": 0,
+      "passed": 1,
+      "pass_rate": "1/1",
+      "steps_median": 14.0,
+      "steps_range": [
+        14.0,
+        14.0
+      ],
+      "tokens_median": 87298,
+      "tokens_range": [
+        87298,
+        87298
+      ],
+      "elapsed_sec_median": 51.96,
+      "elapsed_sec_range": [
+        51.96,
+        51.96
+      ],
+      "self_healed_runs": 0
+    }
+  ],
+  "runs": [
+    {
+      "id": 1,
+      "run_index": 1,
+      "timestamp_utc": "2026-12-06T16:50:44.364932+00:00",
+      "category": "single_module",
+      "name": "Password strength checker",
+      "module": "password_checker.py",
+      "result": "PASS",
+      "success": true,
+      "steps": 14,
+      "step_budget": 62,
+      "tokens": 87298,
+      "elapsed_sec": 51.96,
+      "model_used": "gemini-3.5-flash-lite",
+      "stage4_self_healing_used": false,
+      "error": null,
+      "infra_error": false
+    }
+  ]
+}

@@ -1,0 +1,156 @@
+{
+  "benchmark": "Juno AI End-to-End SDLC Benchmark Suite",
+  "mode": "factory",
+  "generated_at_utc": "2026-12-06T16:46:09.867362+00:00",
+  "runs_per_task": 1,
+  "aborted_reason": null,
+  "summary": {
+    "total_tasks": 1,
+    "total_runs": 1,
+    "infra_error_runs_excluded": 0,
+    "passed_runs": 0,
+    "pass_rate": "0/1 (0%)",
+    "median_steps": 34.0,
+    "steps_range": [
+      34.0,
+      34.0
+    ],
+    "median_tokens": 107338,
+    "tokens_range": [
+      107338,
+      107338
+    ],
+    "median_elapsed_sec": 206.37,
+    "elapsed_sec_range": [
+      206.37,
+      206.37
+    ],
+    "self_healed_runs": 1
+  },
+  "per_task_summary": [
+    {
+      "id": 1,
+      "category": "single_module",
+      "name": "Password strength checker",
+      "module": "password_checker.py",
+      "runs": 1,
+      "infra_error_runs": 0,
+      "passed": 0,
+      "pass_rate": "0/1",
+      "steps_median": 34.0,
+      "steps_range": [
+        34.0,
+        34.0
+      ],
+      "tokens_median": 107338,
+      "tokens_range": [
+        107338,
+        107338
+      ],
+      "elapsed_sec_median": 206.37,
+      "elapsed_sec_range": [
+        206.37,
+        206.37
+      ],
+      "self_healed_runs": 1
+    }
+  ],
+  "runs": [
+    {
+      "id": 1,
+      "run_index": 1,
+      "timestamp_utc": "2026-12-06T16:42:43.454477+00:00",
+      "category": "single_module",
+      "name": "Password strength checker",
+      "module": "password_checker.py",
+      "result": "FAIL",
+      "success": false,
+      "steps": 34,
+      "tokens": 107338,
+      "elapsed_sec": 206.37,
+      "model_used": "gemini-3.5-flash-lite, gemini-3.8-flash",
+      "stage4_self_healing_used": true,
+      "stage4_qa_tokens": 15115,
+      "stage4_qa_elapsed_sec": 8.82,
+      "failed_stage": "Stage 6: Code Review",
+      "infra_error": false,
+      "stages": [
+        {
+          "role": "Product Analyst",
+          "success": true,
+          "steps_used": 4,
+          "total_tokens": 4525,
+          "elapsed_sec": 11.72,
+          "model_used": "gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            ".factory/01_requirements.md"
+          ],
+          "error": null
+        },
+        {
+          "role": "System Architect",
+          "success": true,
+          "steps_used": 4,
+          "total_tokens": 7591,
+          "elapsed_sec": 10.94,
+          "model_used": "gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            ".factory/02_architecture.md",
+            ".factory/03_tasks.md"
+          ],
+          "error": null
+        },
+        {
+          "role": "Senior Developer",
+          "success": true,
+          "steps_used": 10,
+          "total_tokens": 40164,
+          "elapsed_sec": 147.62,
+          "model_used": "gemini-3.5-flash-lite, gemini-3.8-flash",
+          "artifacts_touched": [
+            "password_checker.py",
+            "test_password_checker.py"
+          ],
+          "error": null
+        },
+        {
+          "role": "QA & Debugger",
+          "success": true,
+          "steps_used": 3,
+          "total_tokens": 15115,
+          "elapsed_sec": 8.82,
+          "model_used": "gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            "password_checker.py",
+            ".factory/05_traceability.md"
+          ],
+          "error": null
+        },
+        {
+          "role": "Technical Writer",
+          "success": true,
+          "steps_used": 5,
+          "total_tokens": 20073,
+          "elapsed_sec": 14.44,
+          "model_used": "gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            "README.md"
+          ],
+          "error": null
+        },
+        {
+          "role": "Code Reviewer",
+          "success": false,
+          "steps_used": 8,
+          "total_tokens": 19870,
+          "elapsed_sec": 12.58,
+          "model_used": "gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            ".factory/06_review.md"
+          ],
+          "error": "max_steps_exceeded"
+        }
+      ]
+    }
+  ]
+}
