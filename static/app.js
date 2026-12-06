@@ -573,9 +573,16 @@
         badgeText = 'FAILED';
         badgeCls = 'fail';
       }
-    } else if (/\[PERMISSION DENIED\]|Access denied|Error/i.test(outText)) {
+    } else if (
+      outText.startsWith('[PERMISSION DENIED]') ||
+      outText.startsWith('Access denied') ||
+      outText.startsWith('Security Error')
+    ) {
       badgeText = 'DENIED';
       badgeCls = 'fail';
+    } else if (outText.startsWith('Error')) {
+      badgeText = 'ERROR';
+      badgeCls = 'warn';
     }
 
     if (!pill) {
@@ -586,6 +593,13 @@
     pill.resolved = true;
     pill.statusSpan.textContent = badgeText;
     pill.statusSpan.className = `tool-pill-status ${badgeCls}`;
+    if (badgeCls === 'warn') {
+      pill.statusSpan.style.background = 'var(--warn-bg)';
+      pill.statusSpan.style.color = 'var(--warn)';
+    } else {
+      pill.statusSpan.style.background = '';
+      pill.statusSpan.style.color = '';
+    }
     if (outText) {
       const preview = outText.length > 600 ? outText.slice(0, 600) + '\n\u2026' : outText;
       pill.resultEl.textContent = preview;
@@ -1678,9 +1692,16 @@
       }
       const outEl = $('cmdOutput');
       const statusEl = $('cmdStatus');
+      const trimmedCommand = command.trim();
       hideTestSummary();
       termBuffer = '';
       outEl.textContent = `PS workspace> ${command}\n`;
+      if (
+        !workspaceFiles.includes('package.json') &&
+        /^(?:npm|npx|yarn|pnpm|node)(?:\.cmd)?(?:\s|$)/i.test(trimmedCommand)
+      ) {
+        outEl.textContent += 'Static HTML/Python workspace: use Live Preview (HTML) or Run App (Python).\n';
+      }
       statusEl.textContent = 'Running...';
       statusEl.className = 'runner-status';
       setTerminalRunning(true);
@@ -1701,6 +1722,16 @@
         } else if (msg.type === 'exit') {
           settled = true;
           setTerminalRunning(false);
+          if (!termBuffer.trim()) {
+            let exitHint = `[process exited with code ${msg.code} — no output]`;
+            if (
+              msg.code === 0 &&
+              /^python(?:\d+(?:\.\d+)?)?(?:\s+-u)?\s+(?!-)["']?[^\s"']+["']?(?:\s|$)/i.test(trimmedCommand)
+            ) {
+              exitHint += "\nTip: this file may only define functions; add an if __name__ == '__main__': block to make it runnable.";
+            }
+            appendTerminalText(`${exitHint}\n`);
+          }
           const ok = msg.code === 0;
           statusEl.textContent = `Exit Code: ${msg.code}`;
           statusEl.className = 'runner-status ' + (ok ? 'ok' : 'fail');
@@ -2087,10 +2118,30 @@
     }
   }
 
+  function renderUserPromptCard(promptText) {
+    const feed = $('feed');
+    if (!feed) return;
+    const emptyEl = $('agentStreamEmpty');
+    if (emptyEl) emptyEl.hidden = true;
+    const card = document.createElement('div');
+    card.className = 'session-prompt-card user-prompt-card';
+    const label = document.createElement('div');
+    label.className = 'prompt-card-label';
+    label.textContent = 'User';
+    const body = document.createElement('div');
+    body.className = 'prompt-card-text';
+    body.textContent = promptText;
+    card.appendChild(label);
+    card.appendChild(body);
+    feed.appendChild(card);
+    scrollAgentStreamToBottom();
+  }
+
   async function startFactory(iterateOverride = null) {
     const promptEl = $('promptInput');
     if (!promptEl) return;
-    const prompt = promptEl.value.trim();
+    const rawPrompt = promptEl.value;
+    const prompt = rawPrompt.trim();
     if (!prompt || isPipelineRunning) return;
 
     const modeEl = $('buildModeSelect');
@@ -2135,6 +2186,7 @@
           // Keep HTTP fallback message
         }
         addFeedText('Error:', detail, 'err');
+        promptEl.value = rawPrompt;
         isPipelineRunning = false;
         setStatus('Error', 'error');
         updatePromptControls();
@@ -2146,6 +2198,7 @@
       const session_id = payload && payload.session_id;
       if (!session_id) {
         addFeedText('Error:', 'Server did not return a session ID.', 'err');
+        promptEl.value = rawPrompt;
         isPipelineRunning = false;
         setStatus('Error', 'error');
         updatePromptControls();
@@ -2153,9 +2206,13 @@
         return;
       }
       currentSessionId = session_id;
+      renderUserPromptCard(prompt);
+      promptEl.value = '';
+      updatePromptControls();
       await connectFactoryStream(session_id, -1);
     } catch (err) {
       addFeedText('Error:', err && err.message ? err.message : 'Network error starting pipeline.', 'err');
+      promptEl.value = rawPrompt;
       isPipelineRunning = false;
       setStatus('Error', 'error');
       updatePromptControls();

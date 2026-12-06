@@ -2052,6 +2052,306 @@ class TestAgenticSoftwareFactory(unittest.TestCase):
                 result = tools.run_command("python -m unittest discover -v", auto_approve=True)
         self.assertFalse(_unittest_passed(result))
 
+    def test_user_save_allows_existing_test_file_with_undo_and_denies_protected_paths(self):
+        """Human /api/workspace/save allows existing test_*.py with checkpoints while blocking .factory/.git/.env*."""
+        client = TestClient(web_server.app)
+        original_test = (
+            "import unittest\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_one(self):\n"
+            "        self.assertEqual(1, 1)\n"
+        )
+        updated_test = (
+            "import unittest\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_one(self):\n"
+            "        self.assertEqual(2, 2)\n"
+        )
+        tools.write_file("test_calc.py", original_test)
+
+        # Direct check_user_write_permission allows existing test_*.py and rejects protected paths
+        tools.check_user_write_permission("test_calc.py")
+        with self.assertRaises(PermissionError):
+            tools.check_user_write_permission(".factory/01_requirements.md")
+        with self.assertRaises((PermissionError, ValueError)):
+            tools.check_user_write_permission(".git/config")
+        with self.assertRaises((PermissionError, ValueError)):
+            tools.check_user_write_permission(".env.local")
+
+        # HTTP save of existing test file succeeds and creates an undoable checkpoint
+        res = client.post(
+            "/api/workspace/save",
+            json={"path": "test_calc.py", "content": updated_test},
+            headers=self._auth_headers(),
+        )
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json(), {"status": "saved", "path": "test_calc.py"})
+        self.assertEqual((tools.WORKSPACE_DIR / "test_calc.py").read_text(encoding="utf-8"), updated_test)
+
+        undo_msg = tools.undo_last_checkpoint()
+        self.assertIn("Rolled back", undo_msg)
+        self.assertEqual((tools.WORKSPACE_DIR / "test_calc.py").read_text(encoding="utf-8"), original_test)
+
+        # Protected paths still return 403
+        for blocked in (".factory/01_requirements.md", ".git/config", ".env", ".env.txt"):
+            resp = client.post(
+                "/api/workspace/save",
+                json={"path": blocked, "content": "blocked"},
+                headers=self._auth_headers(),
+            )
+            self.assertEqual(resp.status_code, 403, f"Expected 403 for {blocked}")
+
+    def test_iterate_developer_can_edit_existing_test_stage3_only_not_repair_or_qa(self):
+        """Iterate Stage 3 allows Senior Developer to edit existing test_*.py; repair pass and QA remain denied."""
+        ws = tools.WORKSPACE_DIR
+        tools.write_file(".factory/01_requirements.md", "# Req\nFR-1: add(a, b)\n")
+        tools.write_file(".factory/02_architecture.md", "# Arch\ncalc.py\n")
+        tools.write_file(".factory/03_tasks.md", "- [ ] Task 1\n")
+        tools.write_file("calc.py", "def add(a, b):\n    return a + b\n")
+        tools.write_file(
+            "test_calc.py",
+            "import unittest\n"
+            "from calc import add\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_add(self):\n"
+            "        self.assertEqual(add(2, 3), 5)\n",
+        )
+
+        observed = {
+            "stage3_prompt": "",
+            "stage3_flag": None,
+            "qa_flag": None,
+            "repair_flag": None,
+            "qa_test_edit_result": None,
+            "repair_test_edit_result": None,
+        }
+        stage_state = {"qa_entered": False}
+
+        def fake_call_gemini(self_agent, client, contents, tool_config):
+            if self_agent.role == "Senior Developer":
+                if not stage_state["qa_entered"]:
+                    # Stage 3 iterate developer pass
+                    if observed["stage3_flag"] is None:
+                        observed["stage3_flag"] = tools._get_allow_existing_test_edits()
+                        observed["stage3_prompt"] = str(contents[0])
+                        return _mock_fn_response(
+                            "edit_file",
+                            {
+                                "file_path": "test_calc.py",
+                                "old_str": "        self.assertEqual(add(2, 3), 5)",
+                                "new_str": (
+                                    "        self.assertEqual(add(2, 3), 6)\n"
+                                    "    def test_zero(self):\n"
+                                    "        self.assertEqual(add(0, 5), 0)"
+                                ),
+                            },
+                        )
+                    # Leave a bug in calc.py so Stage 4 QA fails and triggers repair pass
+                    if "def add(a, b):\n    return a - b" not in (ws / "calc.py").read_text(encoding="utf-8"):
+                        return _mock_fn_response(
+                            "edit_file",
+                            {
+                                "file_path": "calc.py",
+                                "old_str": "return a + b",
+                                "new_str": "return a - b",
+                            },
+                        )
+                    return _mock_text_response("Updated tests and implementation.")
+                else:
+                    # Stage 4 bounded Developer repair pass: test editing MUST be denied
+                    if observed["repair_flag"] is None:
+                        observed["repair_flag"] = tools._get_allow_existing_test_edits()
+                        return _mock_fn_response(
+                            "edit_file",
+                            {
+                                "file_path": "test_calc.py",
+                                "old_str": "self.assertEqual(add(2, 3), 6)",
+                                "new_str": "self.assertEqual(add(2, 3), -1)",
+                            },
+                        )
+                    if observed["repair_test_edit_result"] is None:
+                        # Capture the tool response sent back to Gemini in contents
+                        observed["repair_test_edit_result"] = str(contents[-1])
+                        return _mock_fn_response(
+                            "edit_file",
+                            {
+                                "file_path": "calc.py",
+                                "old_str": "return a - b",
+                                "new_str": "return a * b",
+                            },
+                        )
+                    return _mock_text_response("Fixed calc.py in repair pass.")
+
+            if self_agent.role == "QA & Debugger":
+                stage_state["qa_entered"] = True
+                if observed["qa_flag"] is None:
+                    observed["qa_flag"] = tools._get_allow_existing_test_edits()
+                    return _mock_fn_response(
+                        "edit_file",
+                        {
+                            "file_path": "test_calc.py",
+                            "old_str": "self.assertEqual(add(2, 3), 6)",
+                            "new_str": "self.assertEqual(add(2, 3), -1)",
+                        },
+                    )
+                if observed["qa_test_edit_result"] is None:
+                    observed["qa_test_edit_result"] = str(contents[-1])
+                return _mock_fn_response("list_files", {})
+
+            return _mock_text_response("Documentation complete.")
+
+        with patch.dict("os.environ", {"GEMINI_API_KEY": "test-dummy-key"}), patch(
+            "agents.base_agent.SpecializedAgent._call_gemini", new=fake_call_gemini
+        ):
+            result = run_software_factory(
+                "Change add to multiply",
+                auto_approve_tests=True,
+                iterate=True,
+            )
+
+        self.assertTrue(result.success)
+        self.assertFalse(tools._get_allow_existing_test_edits())
+        self.assertIn(
+            "If an existing test contradicts the new request, update it; also add tests for new behavior.",
+            observed["stage3_prompt"],
+        )
+        self.assertTrue(observed["stage3_flag"])
+        self.assertFalse(observed["qa_flag"])
+        self.assertFalse(observed["repair_flag"])
+        self.assertIn("[PERMISSION DENIED]", observed["qa_test_edit_result"])
+        self.assertIn("[PERMISSION DENIED]", observed["repair_test_edit_result"])
+        test_text = (ws / "test_calc.py").read_text(encoding="utf-8")
+        self.assertIn("self.assertEqual(add(2, 3), 6)", test_text)
+        self.assertIn("def test_zero", test_text)
+
+    def test_iterate_stage3_warns_on_removed_tests_and_no_warning_on_added_tests(self):
+        """Iterate Stage 3 emits a visible warning and updates summary when tests/assertions drop, not when added."""
+        ws = tools.WORKSPACE_DIR
+        tools.write_file(".factory/01_requirements.md", "# Req\nFR-1: add(a, b)\n")
+        tools.write_file(".factory/02_architecture.md", "# Arch\ncalc.py\n")
+        tools.write_file(".factory/03_tasks.md", "- [ ] Task 1\n")
+        tools.write_file("calc.py", "def add(a, b):\n    return a + b\n")
+        tools.write_file(
+            "test_calc.py",
+            "import unittest\n"
+            "from calc import add\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_add(self):\n"
+            "        self.assertEqual(add(2, 3), 5)\n"
+            "    def test_neg(self):\n"
+            "        self.assertEqual(add(-1, 1), 0)\n",
+        )
+
+        # Case 1: Developer deletes an existing test in iterate Stage 3 -> warning emitted, run still succeeds
+        events_del = []
+        dev_called = {"done": False}
+
+        def fake_gemini_delete(self_agent, client, contents, tool_config):
+            if self_agent.role == "Senior Developer":
+                if not dev_called["done"]:
+                    dev_called["done"] = True
+                    return _mock_fn_response(
+                        "edit_file",
+                        {
+                            "file_path": "test_calc.py",
+                            "old_str": "    def test_neg(self):\n        self.assertEqual(add(-1, 1), 0)\n",
+                            "new_str": "",
+                        },
+                    )
+                return _mock_text_response("Removed obsolete test.")
+            return _mock_text_response("Documentation complete.")
+
+        with patch.dict("os.environ", {"GEMINI_API_KEY": "test-dummy-key"}), patch(
+            "agents.base_agent.SpecializedAgent._call_gemini", new=fake_gemini_delete
+        ):
+            res_del = run_software_factory(
+                "Remove neg behavior",
+                on_event=events_del.append,
+                auto_approve_tests=True,
+                iterate=True,
+            )
+
+        self.assertTrue(res_del.success)
+        expected_warn = "[ITERATE] Developer removed 1 tests / 1 assertions"
+        self.assertTrue(
+            any(expected_warn in json.dumps(ev) for ev in events_del),
+            f"Expected warning event containing {expected_warn!r} in {events_del}",
+        )
+        dev_stage_res = [s for s in res_del.stages if s.role == "Senior Developer"][0]
+        self.assertIn(expected_warn, dev_stage_res.summary)
+
+        # Case 2: Developer adds tests in iterate Stage 3 -> no warning
+        events_add = []
+        dev_add_called = {"done": False}
+
+        def fake_gemini_add(self_agent, client, contents, tool_config):
+            if self_agent.role == "Senior Developer":
+                if not dev_add_called["done"]:
+                    dev_add_called["done"] = True
+                    return _mock_fn_response(
+                        "edit_file",
+                        {
+                            "file_path": "test_calc.py",
+                            "old_str": "        self.assertEqual(add(2, 3), 5)\n",
+                            "new_str": (
+                                "        self.assertEqual(add(2, 3), 5)\n"
+                                "    def test_zero(self):\n"
+                                "        self.assertEqual(add(0, 0), 0)\n"
+                            ),
+                        },
+                    )
+                return _mock_text_response("Added new test.")
+            return _mock_text_response("Documentation complete.")
+
+        with patch.dict("os.environ", {"GEMINI_API_KEY": "test-dummy-key"}), patch(
+            "agents.base_agent.SpecializedAgent._call_gemini", new=fake_gemini_add
+        ):
+            res_add = run_software_factory(
+                "Add zero test",
+                on_event=events_add.append,
+                auto_approve_tests=True,
+                iterate=True,
+            )
+
+        self.assertTrue(res_add.success)
+        self.assertFalse(any("[ITERATE] Developer removed" in json.dumps(ev) for ev in events_add))
+        dev_add_res = [s for s in res_add.stages if s.role == "Senior Developer"][0]
+        self.assertNotIn("[ITERATE] Developer removed", dev_add_res.summary)
+
+    def test_static_ui_tool_result_prefix_terminal_hints_and_prompt_clear(self):
+        """Verify prefix-based DENIED/ERROR/DONE logic, terminal exit/non-package hints, and prompt-clear behavior."""
+        root = Path(__file__).resolve().parent.parent
+        js = (root / "static" / "app.js").read_text(encoding="utf-8")
+
+        # 1) Prefix-based DENIED / ERROR / DONE classification (no global /Error/i scan)
+        self.assertNotIn("/\\[PERMISSION DENIED\\]|Access denied|Error/i.test(outText)", js)
+        self.assertIn("outText.startsWith('[PERMISSION DENIED]')", js)
+        self.assertIn("outText.startsWith('Access denied')", js)
+        self.assertIn("outText.startsWith('Security Error')", js)
+        self.assertIn("badgeText = 'DENIED';", js)
+        self.assertIn("outText.startsWith('Error')", js)
+        self.assertIn("badgeText = 'ERROR';", js)
+        self.assertIn("badgeCls = 'warn';", js)
+        self.assertIn("let badgeText = 'DONE';", js)
+
+        # 2) Terminal empty-output, python no-output tip, and non-package hints
+        self.assertIn("[process exited with code ${msg.code} \u2014 no output]", js)
+        self.assertIn(
+            "Tip: this file may only define functions; add an if __name__ == '__main__': block to make it runnable.",
+            js,
+        )
+        self.assertIn(
+            "Static HTML/Python workspace: use Live Preview (HTML) or Run App (Python).",
+            js,
+        )
+        self.assertIn("workspaceFiles.includes('package.json')", js)
+
+        # 3) Clear #promptInput, render user card in #feed on start success, and restore on failure
+        self.assertIn("renderUserPromptCard(prompt);", js)
+        self.assertIn("promptEl.value = '';", js)
+        self.assertIn("promptEl.value = rawPrompt;", js)
+        self.assertIn("user-prompt-card", js)
+
 
 if __name__ == "__main__":
     unittest.main()

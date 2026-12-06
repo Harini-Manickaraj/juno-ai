@@ -36,7 +36,7 @@ flowchart LR
 | :--- | :--- | :--- | :--- | :--- |
 | **1. Requirements** | Product Analyst | 6 | `write_file`, `todo_write` | `.factory/01_*` only |
 | **2. Design** | System Architect | 8 | `read_file`, `write_file` | `.factory/02_*`, `.factory/03_tasks*` |
-| **3. Implementation** | Senior Developer | 20 | `read_file`, `write_file`, `edit_file`, `list_files` | Workspace source & initial `test_*.py` (blocks `.factory/` & overwriting existing `test_*`) |
+| **3. Implementation** | Senior Developer | 20 | `read_file`, `write_file`, `edit_file`, `list_files` | Workspace source & initial `test_*.py` (blocks `.factory/`; blocks overwriting existing `test_*` except during iterate Stage 3) |
 | **4. QA & Self-Healing** | QA & Debugger | 10 | `list_files`, `read_file`, `write_file`, `edit_file`, `grep_search` | Non-test source fixes & `.factory/04_*` (no shell `run_command`; blocked from creating/modifying/deleting `test_*`) |
 | **5. Documentation** | Technical Writer | 10 | `list_files`, `read_file`, `write_file` | `README.md`, `docs/` only |
 
@@ -54,8 +54,9 @@ flowchart LR
   * Web requests on `/api/*` and `WS /ws/terminal` are protected by `TrustedHostMiddleware` (`127.0.0.1`, `localhost`, `[::1]`, `testserver`), port-agnostic `Origin` validation (matching `http://127.0.0.1:<port>`, `http://localhost:<port>`, or `http://[::1]:<port>` against the request `Host` header), and a per-process `SESSION_TOKEN` injected via `<meta name="aivar-session-token">` (`X-AIVAR-Token` on state-mutating `POST` routes and `?token=` on SSE/WebSocket endpoints), alongside baseline response headers (`X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`).
   * **Honest Security Scope:** `COMMAND_DENYLIST` + `shell=True` subprocess execution in `tools.run_command()` and `WS /ws/terminal` provides local single-user guardrails against accidental hazards, **not** an OS-level or container sandbox. Do not expose this server to untrusted networks or execute untrusted prompts without container isolation.
 * **Wrong-Test Handling (Explicit Design Trade-Off / Known Limitation):**
-  * Because `test_*.py` files are locked during Stage 4 (`check_write_permission()` + AST-hash anti-cheat) to prevent reward-hacking, if an LLM generates a buggy assertion in Stage 3, Stage 4 cannot rewrite the test file itself.
-  * **Workaround & Roadmap:** In the workbench UI, you can manually click **Unlock Test File** in the Explorer editor toolbar to edit and save (`Ctrl+S`) or **Reset** / **Iterate** to regenerate. Interactive user-approved test-unlock prompts during Stage 4 are planned on the roadmap.
+  * In iterate mode, the `Senior Developer` may edit existing `test_*.py` during Stage 3 only (the anti-cheat baseline is captured at Stage 4 start); `QA & Debugger` and the Stage 4 Developer repair pass remain blocked from modifying `test_*.py`.
+  * Users can also click **Unlock Test File** in the Explorer editor toolbar to edit and save (`Ctrl+S`), which uses `check_user_write_permission()` and creates checkpoints so **Undo** restores prior versions.
+  * **Limitation:** Tests weakened in iterate Stage 3 become the new Stage 4 baseline; the orchestrator emits a warning when test or assertion counts drop during iterate Stage 3.
 * **Preview CSP Trade-Off & Isolation Roadmap:**
   * `/workspace-preview/{path}` validates paths before existence checks and serves generated web artifacts with `Content-Security-Policy: sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'`.
   * **Trade-offs:** `connect-src 'none'` blocks generated previews from calling `fetch()`/XHR against external APIs or localhost backends. Likewise, `default-src 'none'` with `script-src 'unsafe-inline'` and `style-src 'unsafe-inline'` blocks external local `<script src="app.js">` and `<link href="style.css">` references in `/workspace-preview/` — single-file inline HTML/CSS/JS previews work out of the box, while multi-file relative asset previews require bundling or relaxing CSP.

@@ -440,7 +440,7 @@ async def reset_workspace() -> Dict[str, Any]:
 
 @app.post("/api/workspace/save")
 def save_workspace_file(req: WorkspaceSaveRequest) -> Dict[str, Any]:
-    """Save a workspace file safely with extension allowlist, .factory protection, and checkpointing."""
+    """Save a workspace file safely with extension allowlist, .factory/.git/.env* protection, and checkpointing."""
     _require_factory_idle()
     raw_path = req.path.strip()
     if not raw_path or raw_path.endswith(("/", "\\")):
@@ -451,11 +451,11 @@ def save_workspace_file(req: WorkspaceSaveRequest) -> Dict[str, Any]:
     except ValueError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
 
-    rel_path = safe.relative_to(tools.WORKSPACE_DIR).as_posix()
+    rel_path = safe.relative_to(tools.WORKSPACE_DIR.resolve()).as_posix()
 
     try:
-        tools.check_write_permission("Senior Developer", rel_path, operation="write")
-    except PermissionError as exc:
+        tools.check_user_write_permission(rel_path)
+    except (PermissionError, ValueError) as exc:
         raise HTTPException(status_code=403, detail=str(exc))
 
     if safe.suffix.lower() not in ALLOWED_SAVE_EXTENSIONS:

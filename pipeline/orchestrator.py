@@ -400,7 +400,8 @@ def _build_stage_prompt(
                 f"Follow-up Modification Request:\n{user_request}\n\n"
                 "You are modifying/extending an existing project inside `workspace/`.\n"
                 "Review the existing specs and current project files below, then use `edit_file` / `write_file` "
-                "to apply the requested changes cleanly and update `test_*.py` (`unittest`) to verify new/changed behavior.\n\n"
+                "to apply the requested changes cleanly and update `test_*.py` (`unittest`). "
+                "If an existing test contradicts the new request, update it; also add tests for new behavior.\n\n"
                 f"Existing Specs & Workspace Files:\n{context}"
             )
         tasks_md = _read_workspace_text(".factory/03_tasks.md")
@@ -699,15 +700,51 @@ def run_software_factory(
                 error="command_approval_cancelled",
             )
         else:
-            res = agent.run(
-                task_prompt=stage_prompt,
-                on_event=on_event,
-                confirm_fn=confirm_fn,
-                cancel_event=cancel_event,
+            allow_test_edits = stage_key == "developer" and is_iterate
+            pre_iter_tests, pre_iter_asserts = (
+                _count_tests_and_assertions() if allow_test_edits else (0, 0)
             )
+            if allow_test_edits:
+                tools.set_allow_existing_test_edits(True)
+            try:
+                res = agent.run(
+                    task_prompt=stage_prompt,
+                    on_event=on_event,
+                    confirm_fn=confirm_fn,
+                    cancel_event=cancel_event,
+                )
+            finally:
+                if allow_test_edits:
+                    tools.set_allow_existing_test_edits(False)
 
         if _is_cancelled() or res.error == "cancelled":
             return _finish_cancelled(stage_title)
+
+        if stage_key == "developer" and is_iterate:
+            post_iter_tests, post_iter_asserts = _count_tests_and_assertions()
+            removed_tests = max(0, pre_iter_tests - post_iter_tests)
+            removed_asserts = max(0, pre_iter_asserts - post_iter_asserts)
+            if removed_tests > 0 or removed_asserts > 0:
+                warn_msg = (
+                    f"[ITERATE] Developer removed {removed_tests} tests / "
+                    f"{removed_asserts} assertions"
+                )
+                note = (
+                    f"{warn_msg} "
+                    f"(tests: {pre_iter_tests} -> {post_iter_tests}, "
+                    f"assertions: {pre_iter_asserts} -> {post_iter_asserts})"
+                )
+                emit({
+                    "type": "tool_result",
+                    "stage_key": stage_key,
+                    "role": agent.role,
+                    "tool": warn_msg,
+                    "output": note,
+                    "detail": warn_msg,
+                    "tests_removed": removed_tests,
+                    "assertions_removed": removed_asserts,
+                })
+                res.summary = f"{res.summary}\n{note}" if res.summary else note
 
         # ── QA post-processing: anti-cheat + bounded Dev feedback loop ────
         if stage_key == "qa_debugger" and not qa_command_denied:
@@ -1049,6 +1086,8 @@ def _cli_event_printer(event: Dict[str, Any]) -> None:
         print(f"\n{'='*65}\n[{event['stage_index']}/5] {event['stage_title']}\n{'='*65}")
     elif etype == "tool_call":
         print(f"  -> ({event.get('role', '?')}) {event['tool']}({list(event.get('args', {}).keys())})")
+    elif etype == "tool_result" and str(event.get("tool", "")).startswith("[ITERATE]"):
+        print(f"  [WARN] {event.get('output') or event['tool']}")
     elif etype == "stage_end":
         status = "PASS" if event["success"] else "FAIL"
         print(

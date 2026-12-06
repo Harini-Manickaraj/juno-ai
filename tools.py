@@ -163,7 +163,7 @@ def check_write_permission(role: str, file_path: str, operation: str = "write") 
             raise PermissionError(
                 f"[PERMISSION DENIED] Role '{role}' cannot write to '.factory/' paths."
             )
-        if cf_name.startswith("test_"):
+        if cf_name.startswith("test_") and not _get_allow_existing_test_edits():
             norm_target = WORKSPACE_DIR.resolve() / norm_rel
             if resolved.exists() or norm_target.exists():
                 raise PermissionError(
@@ -207,8 +207,41 @@ def check_write_permission(role: str, file_path: str, operation: str = "write") 
     )
 
 
+def check_user_write_permission(rel: str) -> None:
+    """Raise PermissionError (or ValueError from _safe_path) if a human save to `rel` is denied.
+
+    Denies only `.factory/`, `.git`, and `.env*` paths; allows all other workspace files,
+    including existing `test_*.py` files.
+    """
+    _safe_path(rel)
+    norm_rel = _normalize_workspace_rel_path(rel)
+    cf_rel = norm_rel.casefold()
+    cf_parts = cf_rel.split("/")
+    if cf_rel == ".factory" or cf_rel.startswith(".factory/"):
+        raise PermissionError(
+            f"[PERMISSION DENIED] Cannot write to '.factory/' path '{rel}'."
+        )
+    if cf_rel == ".git" or cf_rel.startswith(".git/") or ".git" in cf_parts:
+        raise PermissionError(
+            f"[PERMISSION DENIED] Cannot write to '.git' path '{rel}'."
+        )
+    if any(part.startswith(".env") for part in cf_parts):
+        raise PermissionError(
+            f"[PERMISSION DENIED] Cannot write to '.env*' path '{rel}'."
+        )
+
+
 # Thread-local execution context for the active role, plan, and cancel event
 _TOOL_CONTEXT = threading.local()
+
+
+def _get_allow_existing_test_edits() -> bool:
+    return bool(getattr(_TOOL_CONTEXT, "allow_existing_test_edits", False))
+
+
+def set_allow_existing_test_edits(allowed: bool) -> None:
+    """Enable or disable existing test_*.py edits for Senior Developer (iterate Stage 3 only)."""
+    _TOOL_CONTEXT.allow_existing_test_edits = bool(allowed)
 
 
 def _get_current_role() -> str | None:
