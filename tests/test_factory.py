@@ -1795,10 +1795,9 @@ class TestAgenticSoftwareFactory(unittest.TestCase):
         from agents.base_agent import MODEL_CHAIN, SpecializedAgent
 
         expected_defaults = [
-            "gemini-3.8-flash",
-            "gemini-3.7-pro",
-            "gemini-3.6-flash",
-            "gemini-3.5-flash-lite",
+            "gemini-2.5-flash",
+            "gemini-2.5-pro",
+            "gemini-2.5-flash-lite",
         ]
         for model_id in expected_defaults:
             self.assertIn(model_id, MODEL_CHAIN)
