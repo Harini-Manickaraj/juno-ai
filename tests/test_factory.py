@@ -1413,6 +1413,21 @@ class TestAgenticSoftwareFactory(unittest.TestCase):
         for forbidden in ("AWS_SECRET_ACCESS_KEY", "DATABASE_URL", "GEMINI_API_KEY", "RANDOM_VAR"):
             self.assertNotIn(forbidden, safe)
 
+    def test_run_command_never_reuses_stale_pyc_for_same_size_rewrite(self):
+        """Regression: rewriting a file with the SAME size within one second must not run old cached bytecode."""
+        tools.write_file("calc.py", "def f():\n    return 1 + 2\n")
+        first = tools.run_command('python -c "import calc; print(calc.f())"', auto_approve=True)
+        self.assertIn("3", first)
+
+        # Same length ("1 + 2" vs "1 * 2"), rewritten immediately -> same size and same mtime second.
+        tools.write_file("calc.py", "def f():\n    return 1 * 2\n")
+        second = tools.run_command('python -c "import calc; print(calc.f())"', auto_approve=True)
+        self.assertIn("2", second)
+        self.assertNotIn("3", second)
+
+        safe = tools._make_safe_env()
+        self.assertEqual(safe.get("PYTHONDONTWRITEBYTECODE"), "1")
+
     def test_sse_event_replay_buffer_and_active_session_reconnect(self):
         """event_history is bounded to 500 and ?last_index= replays missed events."""
         with TestClient(web_server.app) as client:

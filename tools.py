@@ -55,6 +55,9 @@ def _make_safe_env() -> dict[str, str]:
         norm_py_dir = os.path.normcase(py_dir)
         filtered = [p for p in parts if os.path.normcase(p) != norm_py_dir]
         safe["PATH"] = os.pathsep.join([py_dir, *filtered]) if filtered else py_dir
+    # Never reuse/write stale .pyc files: agents often rewrite a file with the same size within one second,
+    # and Python (mtime + size check) would then run the OLD cached bytecode.
+    safe["PYTHONDONTWRITEBYTECODE"] = "1"
     return safe
 
 BASE_DIR = Path(__file__).resolve().parent
