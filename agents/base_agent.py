@@ -186,6 +186,9 @@ class SpecializedAgent:
                                 disable=True
                             ),
                             temperature=0.2,
+                            http_options=types.HttpOptions(
+                                retry_options=types.HttpRetryOptions(attempts=1)
+                            ),
                         ),
                     )
                 except Exception as exc:
@@ -197,6 +200,7 @@ class SpecializedAgent:
                         or getattr(exc, "status_code", None)
                         or getattr(getattr(exc, "response", None), "status_code", None)
                     )
+                    err_status = str(getattr(exc, "status", "") or "").upper()
                     is_model_not_found = (
                         http_status == 404
                         or bool(re.search(r"(?:^|\s|\[)404(?:\s|:|\.|\]|$)", msg))
@@ -210,10 +214,21 @@ class SpecializedAgent:
                         or "timed out" in lower_msg
                         or "readtimeout" in lower_msg
                     )
-                    is_transient_status = any(code in msg for code in ("429", "500", "502", "503", "504"))
+                    is_unavailable = (
+                        http_status == 503
+                        or "503" in msg
+                        or err_status == "UNAVAILABLE"
+                        or "unavailable" in lower_msg
+                        or "high demand" in lower_msg
+                    )
+                    is_transient_status = (
+                        is_unavailable
+                        or http_status in (429, 500, 502, 504)
+                        or any(code in msg for code in ("429", "500", "502", "503", "504"))
+                    )
                     if is_timeout or is_transient_status:
                         if attempt < max_attempts - 1:
-                            time.sleep(min(2.0, 1.0 * (attempt + 1)))
+                            time.sleep(2.0 if is_unavailable else min(2.0, 1.0 * (attempt + 1)))
                             continue
                         break
                     raise

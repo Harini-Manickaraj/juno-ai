@@ -1859,6 +1859,50 @@ class TestAgenticSoftwareFactory(unittest.TestCase):
         self.assertTrue(res_404.success)
         self.assertEqual(len(models_tried_404), 2)
 
+    def test_503_unavailable_fast_failover_with_single_2s_retry(self):
+        """503 UNAVAILABLE retries at most once with a 2s wait before failing over to fallback model."""
+        from google.genai import errors as genai_errors
+        from agents.base_agent import MODEL_CHAIN, SpecializedAgent
+
+        agent = SpecializedAgent(role="Tester", allowed_tools=[], system_prompt="Be concise.")
+        calls = []
+        sleeps = []
+        captured_http_opts = {}
+
+        class UnavailablePrimaryModels:
+            def generate_content(self, model, contents, config):
+                calls.append((model, config))
+                if model == MODEL_CHAIN[0]:
+                    raise genai_errors.ServerError(
+                        503,
+                        {
+                            "error": {
+                                "code": 503,
+                                "message": "This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.",
+                                "status": "UNAVAILABLE",
+                            }
+                        },
+                    )
+                return _mock_text_response("Recovered on fallback after 503")
+
+        class FakeClient503:
+            def __init__(self, api_key=None, http_options=None):
+                captured_http_opts["client"] = http_options
+                self.models = UnavailablePrimaryModels()
+
+        with patch("agents.base_agent.genai.Client", FakeClient503), \
+             patch("agents.base_agent.time.sleep", side_effect=sleeps.append), \
+             patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}):
+            res = agent.run("Hello")
+
+        self.assertTrue(res.success)
+        self.assertEqual(res.summary, "Recovered on fallback after 503")
+        self.assertEqual([m for m, _ in calls], [MODEL_CHAIN[0], MODEL_CHAIN[0], MODEL_CHAIN[1]])
+        self.assertEqual(sleeps, [2.0])
+        self.assertEqual(res.model_used, MODEL_CHAIN[1])
+        self.assertEqual(captured_http_opts["client"].retry_options.attempts, 1)
+        self.assertEqual(calls[0][1].http_options.retry_options.attempts, 1)
+
     # -------------------------------------------------------------------------
     # Tier 2 & 3 Watchdog, Thread-Local Context, Branding & UI Checks
     # -------------------------------------------------------------------------
