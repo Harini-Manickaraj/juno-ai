@@ -4,13 +4,15 @@
 
 An autonomous multi-agent Software Development Lifecycle (SDLC) workbench that turns a natural-language feature prompt into a tested, documented Python codebase across five specialized agent stages.
 
+> **Demo Video:** _[Add Project 2 Demo Video link here]_
+
 > **Desktop UI Requirement:** The Juno AI web IDE workbench is designed for **desktop viewports (`>= 900px`)**; viewports below `900px` display a responsive notice instead of a cramped layout.
 
 ---
 
 ## Evolution: Project 1 -> Project 2
 
-* **Project 1 (`aivar-coding-agent`):** Built a single autonomous ReAct execution loop (`plan -> tool call -> observe -> decide -> stop`) capable of reading/editing files and running shell commands inside a workspace directory.
+* **Project 1 ([`aivar-coding-agent`](https://github.com/Harini-Manickaraj/aivar-coding-agent)):** Built a single autonomous ReAct execution loop (`plan -> tool call -> observe -> decide -> stop`) capable of reading/editing files and running shell commands inside a workspace directory.
 * **Project 2 (`juno-ai` — Juno AI — Agentic SDLC Workbench):** Extracts Project 1's core ReAct loop into `agents/base_agent.py` and scales it into a **5-stage collaborative SDLC ecosystem** (`pipeline/orchestrator.py`), adding role-based least-privilege tool scoping (`agents/roles.py`), path-resolve-first write ACLs (`tools.py`), structured `.factory/` artifact handoffs, deterministic pre-flight `unittest` verification, AST-hash anti-cheat rollbacks, and a FastAPI + VS Code-style dark web workbench (`web_server.py`, `static/index.html`, `static/app.css`, `static/app.js`).
 
 ---
@@ -50,7 +52,7 @@ flowchart LR
   * `QA & Debugger` cannot create, modify, or delete `test_*.py` files; if a test failure requires test-side or deeper fixes, QA writes `.factory/04_qa_report.md` and hands off to the bounded Stage 4 Developer repair pass (`max_steps=6`).
 * **Local Single-User Guardrails (Not a Container or OS Sandbox):**
   * `_safe_path()` confines file operations to `workspace/`, blocking symlinks, `.git/` metadata, and `.env` / `.env.*` files.
-  * `_make_safe_env()` filters subprocess environments down to a strict 13-variable cross-platform allowlist (`PATH`, `SYSTEMROOT`, `COMSPEC`, `PATHEXT`, `WINDIR`, `TEMP`, `TMP`, `LANG`, `LC_ALL`, `PYTHONPATH`, `PYTHONIOENCODING`, `PYTHONUTF8`, `VIRTUAL_ENV`) — explicitly stripping `HOME` and `USERPROFILE` so child processes cannot expand `~` to read `~/.juno/.env` or `~/.aivar/.env` — and prepends `os.path.dirname(sys.executable)` to `PATH`.
+  * `_make_safe_env()` filters subprocess environments down to a strict 13-variable cross-platform allowlist (`PATH`, `SYSTEMROOT`, `COMSPEC`, `PATHEXT`, `WINDIR`, `TEMP`, `TMP`, `LANG`, `LC_ALL`, `PYTHONPATH`, `PYTHONIOENCODING`, `PYTHONUTF8`, `VIRTUAL_ENV`), plus `PYTHONDONTWRITEBYTECODE=1` forced — explicitly stripping `HOME` and `USERPROFILE` so child processes cannot expand `~` to read `~/.juno/.env` or `~/.aivar/.env` — and prepends `os.path.dirname(sys.executable)` to `PATH`.
   * Web requests on `/api/*` and `WS /ws/terminal` are protected by `TrustedHostMiddleware` (`127.0.0.1`, `localhost`, `[::1]`, `testserver`), port-agnostic `Origin` validation (matching `http://127.0.0.1:<port>`, `http://localhost:<port>`, or `http://[::1]:<port>` against the request `Host` header), and a per-process `SESSION_TOKEN` injected via `<meta name="aivar-session-token">` (`X-AIVAR-Token` on state-mutating `POST` routes and `?token=` on SSE/WebSocket endpoints), alongside baseline response headers (`X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`).
   * **Honest Security Scope:** `COMMAND_DENYLIST` + `shell=True` subprocess execution in `tools.run_command()` and `WS /ws/terminal` provides local single-user guardrails against accidental hazards, **not** an OS-level or container sandbox. Do not expose this server to untrusted networks or execute untrusted prompts without container isolation.
 * **Wrong-Test Handling (Explicit Design Trade-Off / Known Limitation):**

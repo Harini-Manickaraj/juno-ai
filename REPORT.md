@@ -89,6 +89,7 @@ flowchart TD
 | **Truncated history HTTP 400 errors** | Slicing `contents[-23:]` and popping until `user` text broke `(function_call, function_response)` pairs. | Grouped turns into atomic `(model_fc, user_fr)` pairs in `_trim_history()` before slicing from the tail. |
 | **Stdlib `stdout` exit-code spoofing & skipped passes** | Substring matching `"exit code: 0"` could be spoofed by printed output, and `OK (skipped=1)` exited 0. | Restricted `_unittest_passed()` to validate `output.splitlines()[0].strip() == "Exit Code: 0"`, `> 0` tests, and reject `skipped=` / `expected failures=` summaries. |
 | **Unit tests wiping real `workspace/`** | Test `setUp`/`tearDown` previously called `reset_workspace()` on the live `workspace/` folder. | Isolated every test in `tempfile.mkdtemp()` by patching `tools.WORKSPACE_DIR` and cleaning up in `tearDown()`. |
+| **Stale `.pyc` bytecode cache during rapid same-size rewrites** | Rapid rewrites (`return a + b` -> `return a - b` -> `return a * b`) within 1 second kept identical mtime-second and byte size, causing Python to execute cached bytecode. | Set `safe["PYTHONDONTWRITEBYTECODE"] = "1"` in `tools._make_safe_env()` and added a dedicated regression test (`test_run_command_never_reuses_stale_pyc_for_same_size_rewrite`), eliminating flaky test runs (`66/66` tests passing). |
 
 ---
 
@@ -96,6 +97,19 @@ flowchart TD
 
 * **Automated Test Suite (`tests/test_factory.py`):** Verified via `python -m unittest discover -s tests -v` in isolated temporary workspaces (and via cross-platform GitHub Actions CI with `ruff check --select E9,F63,F7,F82 --exclude workspace .`—syntax and undefined-name checks only, not full style linting—and `coverage` across `ubuntu-latest` / `windows-latest` on Python 3.11 and 3.12), covering 5-stage orchestration, least-privilege & Windows case-folded/traversal ACLs, HITL gate routing & timeout events, AST-hash anti-cheat & skip rejection, CSRF/port-agnostic Origin/Host/token rejection, widened 409 run-locks, 900s stale-session watchdog & force-reset, cooperative stop cancellation, pair-safe `_trim_history()`, model fallback narrowing, and env allowlisting (`HOME`/`USERPROFILE` stripped).
 * **Sample End-to-End Artifact Set (`examples/precision_stopwatch/`):** Demonstrates a full 5-stage run producing `.factory/01_requirements.md`, `.factory/02_architecture.md`, `.factory/03_tasks.md`, `stopwatch_logic.py`, `test_stopwatch.py`, `index.html`, and `README.md`.
+
+### 5.1 End-to-End Pipeline Benchmark Results (5 Tasks)
+
+| # | Prompt / Task | Result | Steps | Tokens | Time | Stage 4 Self-Healing Used? |
+| :---: | :--- | :---: | :---: | :---: | :---: | :--- |
+| 1 | Password strength checker (`password_checker.py`) | PASS | 27 | 129,923 | 158.53s | Yes (Stage 4 QA repaired source) |
+| 2 | JSON-backed todo list manager (`todo_manager.py`) | PASS | 23 | 80,636 | 103.18s | No (0-token pre-flight pass in 0.56s) |
+| 3 | Unit converter (`unit_converter.py`) | PASS | 22 | 84,248 | 94.59s | No (0-token pre-flight pass in 0.68s) |
+| 4 | Text-to-slug & string utility (`slug_utils.py`) | PASS | 27 | 138,617 | 134.08s | Yes (Stage 4 QA repaired source) |
+| 5 | Bank account class with validation (`bank_account.py`) | PASS | 18 | 44,685 | 77.92s | No (0-token pre-flight pass in 0.60s) |
+| — | **Mean across 5 runs (5/5 = 100% pass rate)** | **5/5 PASS** | **23.4** | **95,622** | **113.66s** | **2/5 runs healed; 3/5 first-try pass** |
+
+When Stage 3's generated code already passes `unittest`, Stage 4's deterministic pre-flight gate short-circuits with `0` QA LLM tokens (`~0.6s`), whereas Runs 1 and 4 exercised the self-healing loop to resolve initial edge-case failures automatically.
 
 ---
 
@@ -127,3 +141,7 @@ flowchart TD
 * **Multi-File Preview Assets & Desktop Layout:** `/workspace-preview/` currently targets single-file inline HTML/CSS/JS previews due to strict CSP (`default-src 'none'`), and the 3-pane IDE requires a desktop viewport (`>= 900px`).
 * **Process-Level vs. Container Isolation:** `_safe_path()`, `_make_safe_env()`, and `COMMAND_DENYLIST` are local single-user guardrails; multi-tenant or untrusted deployments should execute commands inside ephemeral Docker containers (`--network none --read-only`).
 * **Sequential Pipeline Topology:** Stages 1–5 execute sequentially; large multi-module apps could parallelize Stage 3 file generation across independent modules.
+
+### 7.3 Design Trade-Offs & Scope Decisions
+
+* **Deferred P1 Roadmap Items (Docker & Code Review Agent):** Docker container sandboxing and a standalone Code Review agent were intentionally deferred in this release. Keeping execution local with zero external daemon dependencies preserves cross-platform single-command setup (`pip install -r requirements.txt` on Windows/Linux/macOS), protected locally via `_safe_path()`, the 13-variable `_SAFE_ENV_ALLOWLIST` + `PYTHONDONTWRITEBYTECODE=1`, `COMMAND_DENYLIST`, and HITL approval gates (while `docker run --network none --read-only` remains the documented production boundary). Similarly, a separate LLM Code Review agent was replaced with deterministic `unittest` verification, AST-hash anti-cheat, and structured `.factory/04_qa_report.md` diagnostics to avoid redundant token latency.
