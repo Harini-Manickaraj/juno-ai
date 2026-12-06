@@ -2,6 +2,7 @@
 
 ![CI](https://github.com/Harini-Manickaraj/juno-ai/actions/workflows/ci.yml/badge.svg)
 
+
 An autonomous multi-agent Software Development Lifecycle (SDLC) workbench that turns a natural-language feature prompt into a tested, documented Python codebase across five specialized agent stages.
 
 > **Desktop UI Requirement:** The Juno AI web IDE workbench is designed for **desktop viewports (`>= 900px`)**; viewports below `900px` display a responsive notice instead of a cramped layout.
@@ -94,45 +95,36 @@ For architectural diagrams, design trade-offs, and evaluation reflections, see [
 ```powershell
 # 1. Clone the repository
 
-![CI](https://github.com/Harini-Manickaraj/juno-ai/actions/workflows/ci.yml/badge.svg)
 git clone https://github.com/Harini-Manickaraj/juno-ai.git
 cd juno-ai
 
 # 2. Create and activate a virtual environment, then install dependencies
 
-![CI](https://github.com/Harini-Manickaraj/juno-ai/actions/workflows/ci.yml/badge.svg)
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 
 # 3. Configure your Gemini API key (recommended: ~/.juno/.env outside workspace;
 
-![CI](https://github.com/Harini-Manickaraj/juno-ai/actions/workflows/ci.yml/badge.svg)
 #    also supports JUNO_ENV_FILE, AIVAR_ENV_FILE, ~/.aivar/.env, or repo .env)
 
-![CI](https://github.com/Harini-Manickaraj/juno-ai/actions/workflows/ci.yml/badge.svg)
 New-Item -ItemType Directory -Force "$HOME\.juno" | Out-Null
 Copy-Item .env.example "$HOME\.juno\.env"
 # Edit $HOME\.juno\.env -> GEMINI_API_KEY=your_api_key_here
 
-![CI](https://github.com/Harini-Manickaraj/juno-ai/actions/workflows/ci.yml/badge.svg)
 
 # 4. Run the 5-Stage SDLC CLI
 
-![CI](https://github.com/Harini-Manickaraj/juno-ai/actions/workflows/ci.yml/badge.svg)
 python -m pipeline.orchestrator --auto-approve "Build a Python password strength checker module password_checker.py with unit tests."
 
 # 5. Launch the Juno AI Web Workbench UI (desktop browser >= 900px)
 
-![CI](https://github.com/Harini-Manickaraj/juno-ai/actions/workflows/ci.yml/badge.svg)
 python -m uvicorn web_server:app --port 8000
 # Open http://127.0.0.1:8000 in your browser
 
-![CI](https://github.com/Harini-Manickaraj/juno-ai/actions/workflows/ci.yml/badge.svg)
 
 # 6. Run the automated unit & integration test suite
 
-![CI](https://github.com/Harini-Manickaraj/juno-ai/actions/workflows/ci.yml/badge.svg)
 python -m unittest discover -s tests -v
 ```
 
@@ -141,45 +133,36 @@ python -m unittest discover -s tests -v
 ```bash
 # 1. Clone the repository
 
-![CI](https://github.com/Harini-Manickaraj/juno-ai/actions/workflows/ci.yml/badge.svg)
 git clone https://github.com/Harini-Manickaraj/juno-ai.git
 cd juno-ai
 
 # 2. Create and activate a virtual environment, then install dependencies
 
-![CI](https://github.com/Harini-Manickaraj/juno-ai/actions/workflows/ci.yml/badge.svg)
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 
 # 3. Configure your Gemini API key (recommended: ~/.juno/.env outside workspace;
 
-![CI](https://github.com/Harini-Manickaraj/juno-ai/actions/workflows/ci.yml/badge.svg)
 #    also supports JUNO_ENV_FILE, AIVAR_ENV_FILE, ~/.aivar/.env, or repo .env)
 
-![CI](https://github.com/Harini-Manickaraj/juno-ai/actions/workflows/ci.yml/badge.svg)
 mkdir -p ~/.juno
 cp .env.example ~/.juno/.env
 # Edit ~/.juno/.env -> GEMINI_API_KEY=your_api_key_here
 
-![CI](https://github.com/Harini-Manickaraj/juno-ai/actions/workflows/ci.yml/badge.svg)
 
 # 4. Run the 5-Stage SDLC CLI
 
-![CI](https://github.com/Harini-Manickaraj/juno-ai/actions/workflows/ci.yml/badge.svg)
 python -m pipeline.orchestrator --auto-approve "Build a Python password strength checker module password_checker.py with unit tests."
 
 # 5. Launch the Juno AI Web Workbench UI (desktop browser >= 900px)
 
-![CI](https://github.com/Harini-Manickaraj/juno-ai/actions/workflows/ci.yml/badge.svg)
 python -m uvicorn web_server:app --port 8000
 # Open http://127.0.0.1:8000 in your browser
 
-![CI](https://github.com/Harini-Manickaraj/juno-ai/actions/workflows/ci.yml/badge.svg)
 
 # 6. Run the automated unit & integration test suite
 
-![CI](https://github.com/Harini-Manickaraj/juno-ai/actions/workflows/ci.yml/badge.svg)
 python -m unittest discover -s tests -v
 ```
 
