@@ -554,15 +554,16 @@ async def terminal_websocket(websocket: WebSocket) -> None:
             while True:
                 await asyncio.sleep(0.5)
                 proc = state["proc"]
+                timeout_sec = tools.get_command_timeout(TERMINAL_TIMEOUT_SEC)
                 if proc is not None and proc.poll() is None and not state["timed_out"]:
                     now = time.monotonic()
-                    if (now - state["started_at"] >= TERMINAL_TIMEOUT_SEC) or (
-                        now - state["last_activity"] >= TERMINAL_TIMEOUT_SEC
+                    if (now - state["started_at"] >= timeout_sec) or (
+                        now - state["last_activity"] >= timeout_sec
                     ):
                         state["timed_out"] = True
                         await out_queue.put({
                             "type": "output",
-                            "data": f"\n[Process timed out after {TERMINAL_TIMEOUT_SEC}s]\n",
+                            "data": f"\n[Process timed out after {timeout_sec}s]\n",
                         })
                         await asyncio.to_thread(tools._kill_process_tree, proc)
         except asyncio.CancelledError:

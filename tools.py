@@ -658,9 +658,36 @@ def todo_write(tasks: list[str] | None = None, completed: list[str] | None = Non
     return f"Plan updated ({len(completed_set)}/{len(active_tasks)} completed)."
 
 
+def get_exec_mode() -> str:
+    """Return configured execution mode: 'docker' or 'local'."""
+    mode = os.getenv("JUNO_EXEC_MODE", "").strip().lower()
+    if mode:
+        return "docker" if mode == "docker" else "local"
+    if os.getenv("JUNO_DOCKER_SANDBOX", "").strip().lower() in {"1", "true", "yes", "on"}:
+        return "docker"
+    return "local"
+
+
 def is_docker_sandbox_enabled() -> bool:
-    """Return True when JUNO_DOCKER_SANDBOX requests container-isolated execution."""
-    return os.getenv("JUNO_DOCKER_SANDBOX", "").strip().lower() in {"1", "true", "yes", "on"}
+    """Return True when JUNO_EXEC_MODE=docker (or legacy JUNO_DOCKER_SANDBOX) requests container isolation."""
+    return get_exec_mode() == "docker"
+
+
+def get_command_timeout(default: int = 60) -> int:
+    """Return command execution timeout in seconds from JUNO_DOCKER_TIMEOUT/JUNO_COMMAND_TIMEOUT."""
+    raw = (os.getenv("JUNO_DOCKER_TIMEOUT") or os.getenv("JUNO_COMMAND_TIMEOUT") or "").strip()
+    if raw:
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            pass
+    return max(1, int(default))
+
+
+def _docker_host_mount_path(workspace_dir: Path | None = None) -> str:
+    """Return a Windows-safe POSIX bind-mount host path (forward slashes, resolved)."""
+    resolved = (workspace_dir or WORKSPACE_DIR).resolve()
+    return resolved.as_posix()
 
 
 def build_docker_command(
@@ -673,11 +700,11 @@ def build_docker_command(
     if not docker_bin:
         return (
             [],
-            "Docker sandbox requested (JUNO_DOCKER_SANDBOX=1) but `docker` was not found on PATH; "
+            "Docker sandbox requested (JUNO_EXEC_MODE=docker) but `docker` was not found on PATH; "
             "falling back to local execution.",
         )
 
-    ws = str((workspace_dir or WORKSPACE_DIR).resolve())
+    ws_mount = _docker_host_mount_path(workspace_dir)
     image = os.getenv("JUNO_DOCKER_IMAGE", "python:3.12-slim").strip() or "python:3.12-slim"
     memory = os.getenv("JUNO_DOCKER_MEMORY", "512m").strip() or "512m"
     cpus = os.getenv("JUNO_DOCKER_CPUS", "1.0").strip() or "1.0"
@@ -702,7 +729,7 @@ def build_docker_command(
         "-e",
         "PYTHONUNBUFFERED=1",
         "-v",
-        f"{ws}:/workspace:rw",
+        f"{ws_mount}:/workspace:rw",
         "-w",
         "/workspace",
     ]
@@ -740,6 +767,7 @@ def run_command(command: str, auto_approve: bool = False) -> str:
             logging.getLogger("juno.tools").warning(fallback_msg)
             fallback_note = f"{fallback_msg}\n"
 
+    timeout_sec = get_command_timeout(60)
     try:
         safe_env = _make_safe_env()
         if cancel_ev is None:
@@ -750,7 +778,7 @@ def run_command(command: str, auto_approve: bool = False) -> str:
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
-                timeout=60,
+                timeout=timeout_sec,
                 env=safe_env,
             )
             returncode = result.returncode
@@ -785,7 +813,7 @@ def run_command(command: str, auto_approve: bool = False) -> str:
                     comm_done.set()
 
             threading.Thread(target=_reader, daemon=True).start()
-            deadline = time.monotonic() + 60.0
+            deadline = time.monotonic() + float(timeout_sec)
             while not comm_done.wait(timeout=0.05):
                 if cancel_ev.is_set():
                     _kill_process_tree(proc)
@@ -794,7 +822,7 @@ def run_command(command: str, auto_approve: bool = False) -> str:
                 if time.monotonic() >= deadline:
                     _kill_process_tree(proc)
                     comm_done.wait(timeout=1.0)
-                    return "Error: Command timed out after 60 seconds."
+                    return f"Error: Command timed out after {timeout_sec} seconds."
             returncode = proc.returncode if proc.returncode is not None else -1
             stdout = comm_result.get("stdout", "")
             stderr = comm_result.get("stderr", "")
@@ -808,6 +836,6 @@ def run_command(command: str, auto_approve: bool = False) -> str:
             output += f"STDERR:\n{stderr}\n"
         return _truncate(output)
     except subprocess.TimeoutExpired:
-        return "Error: Command timed out after 60 seconds."
+        return f"Error: Command timed out after {timeout_sec} seconds."
     except Exception as e:
         return f"Error running command: {e}"

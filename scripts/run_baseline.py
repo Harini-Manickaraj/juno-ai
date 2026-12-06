@@ -28,6 +28,7 @@ from agents.roles import create_sdlc_agents  # noqa: E402
 from scripts.run_benchmarks import (  # noqa: E402
     BENCHMARK_TASKS,
     _seed_workspace,
+    parse_task_selection,
     summarize_overall,
     summarize_task_runs,
 )
@@ -136,6 +137,16 @@ def run_baseline_suite(
     return payload
 
 
+def _format_metric_with_range(median_val: Any, rng: Any, unit: str = "") -> str:
+    """Format a median value alongside its [min, max] range when available."""
+    if median_val is None or median_val == "—":
+        return "—"
+    suffix = unit
+    if isinstance(rng, (list, tuple)) and len(rng) == 2:
+        return f"{median_val}{suffix} [{rng[0]}{suffix}, {rng[1]}{suffix}]"
+    return f"{median_val}{suffix}"
+
+
 def generate_comparison_table(
     factory_data: Dict[str, Any],
     baseline_data: Dict[str, Any],
@@ -146,33 +157,41 @@ def generate_comparison_table(
     task_ids = sorted(set(f_by_id) | set(b_by_id))
 
     lines = [
-        "| # | Task | Factory Pass Rate | Baseline Pass Rate | Factory Median Tokens | Baseline Median Tokens | Factory Median Time | Baseline Median Time |",
+        "| # | Task | Factory Pass Rate | Baseline Pass Rate | Factory Tokens (med [min,max]) | Baseline Tokens (med [min,max]) | Factory Seconds (med [min,max]) | Baseline Seconds (med [min,max]) |",
         "| :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
     for tid in task_ids:
         f_row = f_by_id.get(tid, {})
         b_row = b_by_id.get(tid, {})
         name = f_row.get("name") or b_row.get("name") or f"Task {tid}"
+        f_tok = _format_metric_with_range(f_row.get("tokens_median", "—"), f_row.get("tokens_range"))
+        b_tok = _format_metric_with_range(b_row.get("tokens_median", "—"), b_row.get("tokens_range"))
+        f_sec = _format_metric_with_range(f_row.get("elapsed_sec_median", "—"), f_row.get("elapsed_sec_range"), "s")
+        b_sec = _format_metric_with_range(b_row.get("elapsed_sec_median", "—"), b_row.get("elapsed_sec_range"), "s")
         lines.append(
             f"| {tid} | {name} "
             f"| {f_row.get('pass_rate', '—')} "
             f"| {b_row.get('pass_rate', '—')} "
-            f"| {f_row.get('tokens_median', '—')} "
-            f"| {b_row.get('tokens_median', '—')} "
-            f"| {f_row.get('elapsed_sec_median', '—')}s "
-            f"| {b_row.get('elapsed_sec_median', '—')}s |"
+            f"| {f_tok} "
+            f"| {b_tok} "
+            f"| {f_sec} "
+            f"| {b_sec} |"
         )
 
     f_sum = factory_data.get("summary", {})
     b_sum = baseline_data.get("summary", {})
+    f_sum_tok = _format_metric_with_range(f_sum.get("median_tokens", "—"), f_sum.get("tokens_range"))
+    b_sum_tok = _format_metric_with_range(b_sum.get("median_tokens", "—"), b_sum.get("tokens_range"))
+    f_sum_sec = _format_metric_with_range(f_sum.get("median_elapsed_sec", "—"), f_sum.get("elapsed_sec_range"), "s")
+    b_sum_sec = _format_metric_with_range(b_sum.get("median_elapsed_sec", "—"), b_sum.get("elapsed_sec_range"), "s")
     lines.append(
         f"| **All** | **Overall Median / Pass Rate** "
         f"| **{f_sum.get('pass_rate', '—')}** "
         f"| **{b_sum.get('pass_rate', '—')}** "
-        f"| **{f_sum.get('median_tokens', '—')}** "
-        f"| **{b_sum.get('median_tokens', '—')}** "
-        f"| **{f_sum.get('median_elapsed_sec', '—')}s** "
-        f"| **{b_sum.get('median_elapsed_sec', '—')}s** |"
+        f"| **{f_sum_tok}** "
+        f"| **{b_sum_tok}** "
+        f"| **{f_sum_sec}** "
+        f"| **{b_sum_sec}** |"
     )
     return "\n".join(lines)
 
@@ -180,6 +199,12 @@ def generate_comparison_table(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run single-agent baseline or compare results.")
     parser.add_argument("--runs", type=int, default=3, help="Runs per task (default: 3).")
+    parser.add_argument(
+        "--tasks",
+        nargs="+",
+        default=None,
+        help="Optional subset of task IDs, ranges (e.g. 1-3), modules, or categories.",
+    )
     parser.add_argument("--output", default="", help="Optional output JSON path.")
     parser.add_argument(
         "--compare",
@@ -195,9 +220,10 @@ def main() -> None:
         print(generate_comparison_table(f_data, b_data))
         return
 
+    selected_tasks = parse_task_selection(args.tasks)
     tools.load_app_env()
     out_path = Path(args.output) if args.output.strip() else None
-    run_baseline_suite(runs_per_task=args.runs, output_path=out_path)
+    run_baseline_suite(runs_per_task=args.runs, output_path=out_path, tasks=selected_tasks)
 
 
 if __name__ == "__main__":

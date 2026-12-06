@@ -1,16 +1,7 @@
 # Technical Project Report: Juno AI — Agentic SDLC Workbench
 
-**Project:** Project 2 — Juno AI — Agentic SDLC Workbench (Multi-Agent SDLC Ecosystem)  
-**Repository:** [Harini-Manickaraj/juno-ai](https://github.com/Harini-Manickaraj/juno-ai)  
-**Author:** Harini Manickaraj  
-**Date:** December 2026  
-
----
-
-## 1. Executive Summary
-
-Juno AI splits a single-agent ReAct coding loop (`aivar-coding-agent`) into six role-scoped SDLC agents coordinated via `.factory/` artifacts.
-Least-privilege tool lists, path-resolve-first write ACLs, and optional Docker sandboxing prevent over-privileged file writes and secret leaks.
+Juno AI splits a single-agent ReAct coding loop (`juno-coding-agent`) into six role-scoped SDLC agents coordinated via `.factory/` artifacts.
+Least-privilege tool lists, path-resolve-first write ACLs, and optional `JUNO_EXEC_MODE=docker` sandboxing prevent over-privileged file writes and secret leaks.
 Stage 4 enforces deterministic `unittest` execution, AST-hash anti-cheat test protection, and automatic `FR-*` requirement traceability (`05_traceability.md`).
 Stage 5 generates repository documentation, and Stage 6 (`Code Reviewer`) audits the workspace in `06_review.md` with a bounded fix loop on `BLOCKING:` findings.
 A FastAPI workbench streams telemetry over SSE/WebSocket behind localhost origin checks and `X-Juno-Token` authentication.
@@ -27,6 +18,15 @@ flowchart LR
     S6 -->|"Blocking"| S3
     S6 -->|"Clean"| Output([Verified Codebase])
 ```
+
+**Project:** Project 2 — Juno AI — Agentic SDLC Workbench (Multi-Agent SDLC Ecosystem)  
+**Repository:** [Harini-Manickaraj/juno-ai](https://github.com/Harini-Manickaraj/juno-ai)  
+**Author:** Harini Manickaraj  
+**Date:** December 2026  
+
+---
+
+## 1. Executive Summary
 
 **Why split from Project 1:** A single prompt suffers context dilution across planning/coding/docs, over-privileged shell access during planning, and unbounded debugging loops after tests already pass.
 
@@ -58,10 +58,10 @@ flowchart TD
 | :--- | :--- |
 | `pipeline/orchestrator.py` | Coordinates sequential SDLC execution, artifact handoffs, deterministic pre-flight testing, `stage_start_commit` AST-hash anti-cheat rollbacks (`_compute_test_ast_hashes()` covering module statements, classes, decorators, fixtures, and `test_*` functions), cooperative `cancel_event` checks, and `run_quick_fix()`. |
 | `agents/base_agent.py` | Implements the ReAct tool-calling loop, Gemini model failover (`MODEL_CHAIN`: `gemini-2.5-flash`, `gemini-2.5-pro`, `gemini-2.5-flash-lite`; narrowed 404 model-not-found detection), pair-safe `_trim_history(max_messages=24)`, line-1 `_unittest_passed()` (rejecting `skipped=` / `expected failures=`), and post-edit `unittest` early-exit triggers. |
-| `agents/roles.py` | Configures the 5 SDLC roles with least-privilege tool allowlists (`QA & Debugger` has no `run_command`) and per-stage step caps (`Analyst: 6`, `Architect: 8`, `Developer: 20`, `QA & Debugger: 10`, `Technical Writer: 10`). |
-| `tools.py` | Provides path-resolve-first sandboxed filesystem operations (`_safe_path`, `check_write_permission` with Windows `.casefold()` and trailing dot/space normalization), 13-variable allowlisted `_make_safe_env()` (stripping `HOME` and `USERPROFILE`), thread-local role/plan/cancel context, `workspace/.git` checkpointing/atomic rollback, and cooperatively cancellable `run_command()`. |
-| `web_server.py` | FastAPI backend with `TrustedHostMiddleware` (`127.0.0.1`, `localhost`, `[::1]`, `testserver`), port-agnostic `Origin`/`Host` + `SESSION_TOKEN` (`<meta name="juno-session-token">`) CSRF guards, global `_is_factory_busy()` run-lock with 900s stale-session watchdog + `/api/factory/force-reset`, HITL `pending_gate` routing + timeout events, bounded `event_history` SSE replay (`?last_index=`), `WS /ws/terminal`, and sandboxed `/workspace-preview/`. |
-| `static/index.html`, `static/app.css`, `static/app.js` | Modular VS Code-style 3-pane dark IDE frontend (desktop `>= 900px` guardrail, center welcome state, in-app confirmation modal, `apiFetch` with `X-Juno-Token`, `?token=` SSE/WebSocket auth, line-numbered editor, tabbed bottom terminal/activity/diff panel, and prompt drawer). |
+| `agents/roles.py` | Configures the 6 SDLC roles with least-privilege tool allowlists (`QA & Debugger` has no `run_command`) and per-stage step caps (`Analyst: 6`, `Architect: 8`, `Developer: 20`, `QA & Debugger: 10`, `Technical Writer: 10`, `Code Reviewer: 8`). |
+| `tools.py` | Provides path-resolve-first sandboxed filesystem operations (`_safe_path`, `check_write_permission` with Windows `.casefold()` and trailing dot/space normalization), 13-variable allowlisted `_make_safe_env()` (stripping `HOME` and `USERPROFILE`), optional `JUNO_EXEC_MODE=docker` container sandboxing with Windows-safe POSIX bind mounts, thread-local role/plan/cancel context, `workspace/.git` checkpointing/atomic rollback, and cooperatively cancellable `run_command()`. |
+| `web_server.py` | FastAPI backend with `TrustedHostMiddleware` (`127.0.0.1`, `localhost`, `[::1]`, `testserver`), port-agnostic `Origin`/`Host` + `SESSION_TOKEN` (`<meta name="juno-session-token">`) CSRF guards, global `_is_factory_busy()` run-lock with 900s stale-session watchdog + `/api/factory/force-reset`, HITL `pending_gate` routing + timeout events, bounded `event_history` SSE replay (`?last_index=`), `WS /ws/terminal` (respecting `JUNO_EXEC_MODE=docker`), and sandboxed `/workspace-preview/`. |
+| `static/index.html`, `static/app.css`, `static/app.js`, `static/js/` | Modular ES-module VS Code-style 3-pane dark IDE frontend (`api.js`, `stages.js`, `render.js`, `terminal.js`, `highlight.js`, `tool_meta.js`, `unittest_parser.js`) with 6-stage tracker + per-stage tokens/elapsed time, escaped HTML table rendering for `.factory/05_traceability.md`, `BLOCKING:` line highlighting for `.factory/06_review.md`, and dark confirmation modals. |
 | `tests/test_factory.py` | Isolated temporary-workspace unit & integration test suite verifying orchestration, ACLs, HITL routing, AST-hash anti-cheat & skip rejection, CSRF/Origin/Host/token guards, watchdog/force-reset, cooperative stop, history trimming, model fallback narrowing, and env allowlisting. |
 
 ---
@@ -91,10 +91,32 @@ flowchart TD
 
 ## 5. Verification & Benchmark Results
 
-* **Automated Test Suite (`tests/test_factory.py`):** Verified via `python -m unittest discover -s tests -v` in isolated temporary workspaces (and via cross-platform GitHub Actions CI with `ruff check .` configured via `pyproject.toml` for `E`, `F`, `W`, `B` rules ignoring `E501`, plus `coverage` across `ubuntu-latest` / `windows-latest` on Python 3.11 and 3.12), covering 6-stage orchestration, `FR-*` requirement traceability (`05_traceability.md`), Stage 6 Code Reviewer (`06_review.md` & blocking fix loop), optional Docker sandbox flags/fallback (`JUNO_DOCKER_SANDBOX=1`), least-privilege & Windows case-folded/traversal ACLs, HITL gate routing & timeout events, AST-hash anti-cheat & skip rejection, CSRF/port-agnostic Origin/Host/`X-Juno-Token` rejection, widened 409 run-locks, 900s stale-session watchdog & force-reset, cooperative stop cancellation, pair-safe `_trim_history()`, model fallback narrowing, and env allowlisting (`HOME`/`USERPROFILE` stripped), plus opt-in live Gemini verification (`RUN_LIVE=1`).
-* **Reproducible Multi-Run & Baseline Harness (`scripts/run_benchmarks.py`, `scripts/run_baseline.py`):** Supports running the 8 benchmark tasks (`--runs`, default `3`) in isolated temp workspaces, computing per-task medians and `[min, max]` ranges into `benchmarks/results/<timestamp>.json`, running the single-agent baseline comparator, and generating factory-vs-baseline Markdown tables (`--compare`). Live multi-run benchmark tables are populated only from real `GEMINI_API_KEY` runs.
+* **Automated Test Suite (`tests/test_factory.py`):** Verified via `python -m unittest discover -s tests -v` in isolated temporary workspaces (and via cross-platform GitHub Actions CI with `ruff check .` configured via `pyproject.toml` for `E`, `F`, `W`, `B` rules ignoring `E501`, plus `coverage` across `ubuntu-latest` / `windows-latest` on Python 3.11 and 3.12), covering 6-stage orchestration, `FR-*` requirement traceability (`05_traceability.md`), Stage 6 Code Reviewer (`06_review.md` & blocking fix loop), optional Docker sandbox flags/timeout/fallback/Windows paths (`JUNO_EXEC_MODE=docker`), frontend ES module split (`api`, `stages`, `render`, `terminal`) & XSS escaping, least-privilege & Windows case-folded/traversal ACLs, HITL gate routing & timeout events, AST-hash anti-cheat & skip rejection, CSRF/port-agnostic Origin/Host/`X-Juno-Token` rejection, widened 409 run-locks, 900s stale-session watchdog & force-reset, cooperative stop cancellation, pair-safe `_trim_history()`, model fallback narrowing, and env allowlisting (`HOME`/`USERPROFILE` stripped), plus opt-in live Gemini verification (`RUN_LIVE=1`).
+* **Reproducible Multi-Run & Baseline Harness (`scripts/run_benchmarks.py`, `scripts/run_baseline.py`):** Supports running all 8 benchmark tasks or a subset (`--runs`, `--tasks`) in isolated temp workspaces, computing per-task and overall medians and `[min, max]` ranges into `benchmarks/results/<timestamp>.json`, running the single-agent baseline comparator into `benchmarks/results/baseline_<timestamp>.json`, and generating factory-vs-baseline Markdown tables (`--compare`). Live multi-run benchmark tables are populated only from real `GEMINI_API_KEY` runs.
 
-### 5.1 Legacy Single-Run Benchmark Archive (Historical Manual Data)
+### 5.1 Factory vs single-agent baseline
+
+> **[PLACEHOLDER — DO NOT FABRICATE METRICS]**  
+> Populate the table below **only** from real `benchmarks/results/*.json` outputs generated with a live `GEMINI_API_KEY` using:
+> ```bash
+> python scripts/run_benchmarks.py --runs 3 --tasks 1-8
+> python scripts/run_baseline.py --runs 3 --tasks 1-8
+> python scripts/run_baseline.py --compare benchmarks/results/<factory_timestamp>.json benchmarks/results/baseline_<timestamp>.json
+> ```
+
+| # | Task | Factory Pass Rate | Baseline Pass Rate | Factory Tokens (med [min,max]) | Baseline Tokens (med [min,max]) | Factory Seconds (med [min,max]) | Baseline Seconds (med [min,max]) |
+| :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| 1 | Password strength checker | _pending real `results/*.json`_ | _pending real `results/*.json`_ | _pending_ | _pending_ | _pending_ | _pending_ |
+| 2 | JSON-backed todo list manager | _pending real `results/*.json`_ | _pending real `results/*.json`_ | _pending_ | _pending_ | _pending_ | _pending_ |
+| 3 | Unit converter | _pending real `results/*.json`_ | _pending real `results/*.json`_ | _pending_ | _pending_ | _pending_ | _pending_ |
+| 4 | Text-to-slug & string utility | _pending real `results/*.json`_ | _pending real `results/*.json`_ | _pending_ | _pending_ | _pending_ | _pending_ |
+| 5 | Bank account class with validation | _pending real `results/*.json`_ | _pending real `results/*.json`_ | _pending_ | _pending_ | _pending_ | _pending_ |
+| 6 | Multi-file inventory package | _pending real `results/*.json`_ | _pending real `results/*.json`_ | _pending_ | _pending_ | _pending_ | _pending_ |
+| 7 | Modify existing codebase with planted bug | _pending real `results/*.json`_ | _pending real `results/*.json`_ | _pending_ | _pending_ | _pending_ | _pending_ |
+| 8 | FastAPI REST API with tests | _pending real `results/*.json`_ | _pending real `results/*.json`_ | _pending_ | _pending_ | _pending_ | _pending_ |
+| **All** | **Overall Median / Pass Rate** | **_pending_** | **_pending_** | **_pending_** | **_pending_** | **_pending_** | **_pending_** |
+
+### 5.2 Legacy Single-Run Benchmark Archive (Historical Manual Data)
 
 The table below preserves the initial single-run (`N=1`) prototype measurements recorded in Project 2's earlier 5-task pass (`benchmarks/results.json`, marked `legacy_manual_data: true`). Re-run `python scripts/run_benchmarks.py --runs 3` and `python scripts/run_baseline.py --runs 3 --compare` with a live `GEMINI_API_KEY` to replace this archive with multi-run median/range and baseline comparison data:
 
@@ -135,9 +157,9 @@ The table below preserves the initial single-run (`N=1`) prototype measurements 
 * **Single-Language Execution Focus:** Stage 4's deterministic test runner currently targets Python (`unittest`); supporting Node.js/Go/Rust requires pluggable language test adapters.
 * **Wrong-Test Handling:** In iterate mode, the `Senior Developer` may edit existing `test_*.py` during Stage 3 only (the anti-cheat baseline is taken at Stage 4 start); `QA & Debugger` and the Stage 4 Developer repair pass cannot. Users can also **Unlock Test File** in the Explorer and save (via `check_user_write_permission()`, checkpointed so **Undo** restores). Limitation: tests weakened in iterate Stage 3 become the new baseline; a warning is emitted when test or assertion counts drop.
 * **Multi-File Preview Assets & Desktop Layout:** `/workspace-preview/` currently targets single-file inline HTML/CSS/JS previews due to strict CSP (`default-src 'none'`), and the 3-pane IDE requires a desktop viewport (`>= 900px`).
-* **Process-Level vs. Optional Container Isolation:** `_safe_path()`, `_make_safe_env()`, and `COMMAND_DENYLIST` remain zero-dependency defaults, while setting `JUNO_DOCKER_SANDBOX=1` executes both agent `run_command` calls and `WS /ws/terminal` commands inside ephemeral Docker containers (`--rm --network none --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m --pids-limit 128`, workspace mounted at `/workspace`), falling back with an explicit warning if Docker is unavailable.
+* **Process-Level vs. Optional Container Isolation:** `_safe_path()`, `_make_safe_env()`, and `COMMAND_DENYLIST` remain zero-dependency defaults, while setting `JUNO_EXEC_MODE=docker` (or legacy `JUNO_DOCKER_SANDBOX=1`) executes both agent `run_command` calls and `WS /ws/terminal` commands inside ephemeral Docker containers (`--rm --network none --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m --pids-limit 128`, Windows-safe POSIX workspace mount at `/workspace`, configurable timeout), falling back with an explicit warning if Docker is unavailable.
 * **Sequential Pipeline Topology:** Stages 1–6 execute sequentially; large multi-module apps could parallelize Stage 3 file generation across independent modules.
 
 ### 7.3 Design Trade-Offs & Scope Decisions
 
-* **Zero-Daemon Default + Opt-In Containerization & 6th Review Stage:** Keeping `JUNO_DOCKER_SANDBOX=0` by default preserves zero-daemon single-command setup (`pip install -r requirements.txt`) across Windows/Linux/macOS, while opt-in `JUNO_DOCKER_SANDBOX=1` enables full OS-level container isolation when Docker is present. Stage 6 (`Code Reviewer`) is scoped to `.factory/06_review.md` only and triggers a bounded Developer fix pass + anti-cheat + `unittest` re-run only when `BLOCKING:` findings appear.
+* **Zero-Daemon Default + Opt-In Containerization & 6th Review Stage:** Keeping `JUNO_EXEC_MODE=local` by default preserves zero-daemon single-command setup (`pip install -r requirements.txt`) across Windows/Linux/macOS, while opt-in `JUNO_EXEC_MODE=docker` enables full OS-level container isolation when Docker is present. Stage 6 (`Code Reviewer`) is scoped to `.factory/06_review.md` only and triggers a bounded Developer fix pass + anti-cheat + `unittest` re-run only when `BLOCKING:` findings appear.

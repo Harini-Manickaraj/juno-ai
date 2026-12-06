@@ -1568,8 +1568,9 @@ class TestAgenticSoftwareFactory(unittest.TestCase):
         self.assertEqual(captured["http_options"].timeout, 90000)
 
         app_js = Path("static/app.js").read_text(encoding="utf-8")
+        api_js = Path("static/js/api.js").read_text(encoding="utf-8")
         self.assertIn("clearStaleSessionState", app_js)
-        self.assertIn("getSessionToken(true)", app_js)
+        self.assertIn("getSessionToken(true)", app_js + "\n" + api_js)
 
     # -------------------------------------------------------------------------
     # Tier 1 Security, Reliability & Accuracy Tests
@@ -2346,7 +2347,8 @@ class TestAgenticSoftwareFactory(unittest.TestCase):
     def test_static_ui_tool_result_prefix_terminal_hints_and_prompt_clear(self):
         """Verify prefix-based DENIED/ERROR/DONE logic, terminal exit/non-package hints, and prompt-clear behavior."""
         root = Path(__file__).resolve().parent.parent
-        js = (root / "static" / "app.js").read_text(encoding="utf-8")
+        js_files = [root / "static" / "app.js"] + sorted((root / "static" / "js").glob("*.js"))
+        js = "\n".join(p.read_text(encoding="utf-8") for p in js_files)
 
         # 1) Prefix-based DENIED / ERROR / DONE classification (no global /Error/i scan)
         self.assertNotIn("/\\[PERMISSION DENIED\\]|Access denied|Error/i.test(outText)", js)
@@ -2496,14 +2498,22 @@ class TestAgenticSoftwareFactory(unittest.TestCase):
         self.assertEqual(base_payload["summary"]["passed_runs"], 1)
 
         factory_mock = {
-            "summary": {"pass_rate": "1/1 (100%)", "median_tokens": 1200, "median_elapsed_sec": 3.5},
+            "summary": {
+                "pass_rate": "1/1 (100%)",
+                "median_tokens": 1200,
+                "tokens_range": [1000, 1400],
+                "median_elapsed_sec": 3.5,
+                "elapsed_sec_range": [2.0, 5.0],
+            },
             "per_task_summary": [
                 {
                     "id": 1,
                     "name": "Password strength checker",
                     "pass_rate": "1/1",
                     "tokens_median": 1200,
+                    "tokens_range": [1000, 1400],
                     "elapsed_sec_median": 3.5,
+                    "elapsed_sec_range": [2.0, 5.0],
                 }
             ],
         }
@@ -2512,6 +2522,97 @@ class TestAgenticSoftwareFactory(unittest.TestCase):
         self.assertIn("Baseline Pass Rate", table)
         self.assertIn("Password strength checker", table)
         self.assertIn("1/1 (100%)", table)
+        self.assertIn("1200 [1000, 1400]", table)
+        self.assertIn("3.5s [2.0s, 5.0s]", table)
+
+    def test_benchmark_tasks_subset_compare_cli_and_gitignore(self):
+        """run_benchmarks.py and run_baseline.py accept --tasks/--runs/--compare and benchmarks/results is not ignored."""
+        import subprocess as _sp
+        from scripts import run_benchmarks
+
+        root = Path(__file__).resolve().parent.parent
+        gitignore = (root / ".gitignore").read_text(encoding="utf-8")
+        self.assertNotIn("benchmarks/results", gitignore)
+
+        sub1 = run_benchmarks.parse_task_selection(["1,6", "8"])
+        self.assertEqual([t["id"] for t in sub1], [1, 6, 8])
+        sub2 = run_benchmarks.parse_task_selection(["2-4"])
+        self.assertEqual([t["id"] for t in sub2], [2, 3, 4])
+
+        dry = _sp.run(
+            [sys.executable, "scripts/run_benchmarks.py", "--dry-run", "--runs", "2", "--tasks", "1,7"],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        dry_json = json.loads(dry.stdout)
+        self.assertEqual(dry_json["runs_per_task"], 2)
+        self.assertEqual([t["id"] for t in dry_json["tasks"]], [1, 7])
+
+        with tempfile.TemporaryDirectory(prefix="juno_cmp_") as tmp:
+            f_path = Path(tmp) / "factory.json"
+            b_path = Path(tmp) / "baseline.json"
+            f_path.write_text(
+                json.dumps({
+                    "summary": {
+                        "pass_rate": "3/3 (100%)",
+                        "median_tokens": 5000,
+                        "tokens_range": [4500, 5500],
+                        "median_elapsed_sec": 12.0,
+                        "elapsed_sec_range": [10.0, 14.0],
+                    },
+                    "per_task_summary": [
+                        {
+                            "id": 1,
+                            "name": "Password strength checker",
+                            "pass_rate": "3/3",
+                            "tokens_median": 5000,
+                            "tokens_range": [4500, 5500],
+                            "elapsed_sec_median": 12.0,
+                            "elapsed_sec_range": [10.0, 14.0],
+                        }
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            b_path.write_text(
+                json.dumps({
+                    "summary": {
+                        "pass_rate": "2/3 (67%)",
+                        "median_tokens": 7000,
+                        "tokens_range": [6000, 8000],
+                        "median_elapsed_sec": 18.0,
+                        "elapsed_sec_range": [15.0, 21.0],
+                    },
+                    "per_task_summary": [
+                        {
+                            "id": 1,
+                            "name": "Password strength checker",
+                            "pass_rate": "2/3",
+                            "tokens_median": 7000,
+                            "tokens_range": [6000, 8000],
+                            "elapsed_sec_median": 18.0,
+                            "elapsed_sec_range": [15.0, 21.0],
+                        }
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            for script in ("scripts/run_baseline.py", "scripts/run_benchmarks.py"):
+                cmp_res = _sp.run(
+                    [sys.executable, script, "--compare", str(f_path), str(b_path)],
+                    cwd=str(root),
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertEqual(cmp_res.returncode, 0, cmp_res.stderr)
+                self.assertIn("5000 [4500, 5500]", cmp_res.stdout)
+                self.assertIn("12.0s [10.0s, 14.0s]", cmp_res.stdout)
+                self.assertIn("3/3 (100%)", cmp_res.stdout)
+                self.assertIn("2/3 (67%)", cmp_res.stdout)
 
     def test_requirement_traceability_matrix_coverage_and_gap_warnings(self):
         """check_requirement_traceability must verify FR-* in tasks and test names/docstrings/comments and warn on gaps."""
@@ -2770,6 +2871,97 @@ class TestAgenticSoftwareFactory(unittest.TestCase):
         self.assertIn("-i", ws_target)
         self.assertFalse(ws_kwargs["shell"])
 
+    def test_exec_mode_docker_flags_timeout_fallback_and_windows_paths(self):
+        """JUNO_EXEC_MODE=docker enforces sandbox flags, timeout, fallback, and Windows-safe mount paths."""
+        import subprocess as _sp
+        from pathlib import PureWindowsPath
+
+        captured = {}
+
+        def fake_run(cmd, **kwargs):
+            captured["cmd"] = cmd
+            captured["shell"] = kwargs.get("shell")
+            captured["timeout"] = kwargs.get("timeout")
+            return _sp.CompletedProcess(args=cmd, returncode=0, stdout="EXEC_MODE_DOCKER_OK\n", stderr="")
+
+        with patch.dict(
+            "os.environ",
+            {
+                "JUNO_EXEC_MODE": "docker",
+                "JUNO_DOCKER_MEMORY": "384m",
+                "JUNO_DOCKER_CPUS": "0.75",
+                "JUNO_DOCKER_TIMEOUT": "15",
+            },
+        ), patch("shutil.which", return_value="docker"), patch("subprocess.run", side_effect=fake_run):
+            out = tools.run_command("python -c \"print(1)\"", auto_approve=True)
+
+        self.assertIn("Exit Code: 0", out)
+        self.assertIn("EXEC_MODE_DOCKER_OK", out)
+        self.assertFalse(captured["shell"])
+        self.assertEqual(captured["timeout"], 15)
+        cmd_list = captured["cmd"]
+        self.assertIn("--network", cmd_list)
+        self.assertEqual(cmd_list[cmd_list.index("--network") + 1], "none")
+        self.assertIn("--read-only", cmd_list)
+        self.assertIn("--tmpfs", cmd_list)
+        self.assertTrue(cmd_list[cmd_list.index("--tmpfs") + 1].startswith("/tmp"))
+        self.assertEqual(cmd_list[cmd_list.index("--memory") + 1], "384m")
+        self.assertEqual(cmd_list[cmd_list.index("--cpus") + 1], "0.75")
+
+        # Timeout enforcement under JUNO_EXEC_MODE=docker
+        with patch.dict(
+            "os.environ",
+            {"JUNO_EXEC_MODE": "docker", "JUNO_DOCKER_TIMEOUT": "7"},
+        ), patch("shutil.which", return_value="docker"), patch(
+            "subprocess.run", side_effect=_sp.TimeoutExpired(cmd=["docker"], timeout=7)
+        ):
+            timeout_out = tools.run_command("python -c \"import time; time.sleep(20)\"", auto_approve=True)
+        self.assertIn("timed out after 7 seconds", timeout_out)
+
+        # Missing docker falls back to local execution cleanly
+        with patch.dict("os.environ", {"JUNO_EXEC_MODE": "docker"}), patch("shutil.which", return_value=None):
+            fallback_out = tools.run_command("python -c \"print('FALLBACK_LOCAL_OK')\"", auto_approve=True)
+        self.assertIn("JUNO_EXEC_MODE=docker", fallback_out)
+        self.assertIn("falling back to local execution", fallback_out)
+        self.assertIn("FALLBACK_LOCAL_OK", fallback_out)
+
+        # Explicit JUNO_EXEC_MODE=local overrides legacy JUNO_DOCKER_SANDBOX=1
+        with patch.dict("os.environ", {"JUNO_EXEC_MODE": "local", "JUNO_DOCKER_SANDBOX": "1"}):
+            self.assertFalse(tools.is_docker_sandbox_enabled())
+
+        # Windows path safety: forward-slash POSIX mount path with spaces preserved in argv list
+        win_dir = PureWindowsPath(r"C:\Users\Test User\My Workspace")
+        win_mount = win_dir.as_posix()
+        self.assertEqual(win_mount, "C:/Users/Test User/My Workspace")
+        self.assertNotIn("\\", win_mount)
+        with tempfile.TemporaryDirectory(prefix="juno win space ") as spaced_tmp:
+            spaced_path = Path(spaced_tmp)
+            with patch("shutil.which", return_value="docker"):
+                docker_args, err = tools.build_docker_command("python -V", workspace_dir=spaced_path, interactive=True)
+            self.assertIsNone(err)
+            v_arg = docker_args[docker_args.index("-v") + 1]
+            self.assertTrue(v_arg.endswith(":/workspace:rw"))
+            self.assertNotIn("\\", v_arg.split(":/workspace")[0])
+
+        # Terminal WS fallback when JUNO_EXEC_MODE=docker and docker is missing
+        client = TestClient(web_server.app)
+        with patch.dict("os.environ", {"JUNO_EXEC_MODE": "docker"}), patch("shutil.which", return_value=None):
+            with client.websocket_connect(
+                f"/ws/terminal?token={web_server.SESSION_TOKEN}",
+                headers={"Origin": "http://127.0.0.1:8000"},
+            ) as ws:
+                ws.send_json({"type": "start", "command": "python -c \"print('TERM_FALLBACK_OK')\""})
+                term_out = []
+                while True:
+                    m = ws.receive_json()
+                    if m["type"] == "output":
+                        term_out.append(m["data"])
+                    elif m["type"] == "exit":
+                        break
+        joined_term = "".join(term_out)
+        self.assertIn("JUNO_EXEC_MODE=docker", joined_term)
+        self.assertIn("TERM_FALLBACK_OK", joined_term)
+
     @unittest.skipUnless(
         bool(os.environ.get("GEMINI_API_KEY", "").strip()) and os.environ.get("RUN_LIVE") == "1",
         "Opt-in live Gemini test requires GEMINI_API_KEY and RUN_LIVE=1",
@@ -2795,7 +2987,15 @@ class TestAgenticSoftwareFactory(unittest.TestCase):
         self.assertIn('<script type="module" src="/static/app.js?v=2"></script>', html)
 
         app_js = (root / "static" / "app.js").read_text(encoding="utf-8")
-        for mod_path in ("./js/highlight.js", "./js/tool_meta.js", "./js/unittest_parser.js"):
+        for mod_path in (
+            "./js/highlight.js",
+            "./js/tool_meta.js",
+            "./js/unittest_parser.js",
+            "./js/api.js",
+            "./js/stages.js",
+            "./js/render.js",
+            "./js/terminal.js",
+        ):
             self.assertIn(mod_path, app_js)
 
         from fastapi.testclient import TestClient
@@ -2806,6 +3006,10 @@ class TestAgenticSoftwareFactory(unittest.TestCase):
             ("/static/js/highlight.js", "highlightCode"),
             ("/static/js/tool_meta.js", "getToolDisplayMeta"),
             ("/static/js/unittest_parser.js", "parseUnittestSummary"),
+            ("/static/js/api.js", "readMetaToken"),
+            ("/static/js/stages.js", "formatStageMeta"),
+            ("/static/js/render.js", "renderTraceabilityHtml"),
+            ("/static/js/terminal.js", "createTerminalController"),
         ):
             resp = client.get(route)
             self.assertEqual(resp.status_code, 200, f"Expected 200 for {route}")
@@ -2818,6 +3022,66 @@ class TestAgenticSoftwareFactory(unittest.TestCase):
 
         ci_yml = (root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         self.assertIn("ruff check .", ci_yml)
+
+    def test_frontend_stage_tracker_traceability_review_and_xss_escaping(self):
+        """Frontend shows all 6 stages, renders traceability table and BLOCKING review lines safely, and escapes XSS."""
+        root = Path(__file__).resolve().parent.parent
+        html = (root / "static" / "index.html").read_text(encoding="utf-8")
+        for stage_id in (
+            'id="pill-analyst"',
+            'id="pill-architect"',
+            'id="pill-developer"',
+            'id="pill-qa_debugger"',
+            'id="pill-writer"',
+            'id="pill-reviewer"',
+        ):
+            self.assertIn(stage_id, html)
+        self.assertIn("6. Code Reviewer", html)
+        self.assertIn('id="artifactPreview"', html)
+
+        render_js = (root / "static" / "js" / "render.js").read_text(encoding="utf-8")
+        stages_js = (root / "static" / "js" / "stages.js").read_text(encoding="utf-8")
+        self.assertIn("renderReviewFindingsHtml", render_js)
+        self.assertIn("review-blocking", render_js)
+        self.assertIn("BLOCKING:", render_js)
+        self.assertIn("traceability-table", render_js)
+        self.assertIn("total_tokens", stages_js)
+        self.assertIn("elapsed_sec", stages_js)
+
+        node_bin = shutil.which("node")
+        if node_bin:
+            import subprocess as _sp
+
+            script = (
+                "import assert from 'node:assert/strict';\n"
+                "import { renderTraceabilityHtml, renderReviewFindingsHtml, escapeHtml } from './static/js/render.js';\n"
+                "import { STAGE_KEYS, formatStageMeta } from './static/js/stages.js';\n"
+                "assert.equal(STAGE_KEYS.length, 6);\n"
+                "assert.equal(STAGE_KEYS[5], 'reviewer');\n"
+                "const meta = formatStageMeta({ steps_used: 4, total_tokens: 1520, elapsed_sec: 3.4 });\n"
+                "assert.ok(meta.includes('4 steps') && meta.includes('1,520 tok') && meta.includes('3.4s'), meta);\n"
+                "const traceMd = '# Matrix\\n| FR | Tasks | Tests | Status |\\n| :--- | :---: | :---: | :---: |\\n| FR-1 <script>alert(1)</script> | Yes | Yes | COVERED |\\n| FR-2 \"quote\" | No | No | GAP |\\n';\n"
+                "const traceHtml = renderTraceabilityHtml(traceMd);\n"
+                "assert.ok(traceHtml.includes('<table class=\"traceability-table\">'));\n"
+                "assert.ok(traceHtml.includes('<th>FR</th>'));\n"
+                "assert.ok(!traceHtml.includes('<script>'), 'XSS script tag must be escaped');\n"
+                "assert.ok(traceHtml.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));\n"
+                "assert.ok(traceHtml.includes('&quot;quote&quot;'));\n"
+                "const revMd = '# Code Review\\nBLOCKING: <img src=x onerror=alert(1)> missing check\\nSuggestion: ok\\n';\n"
+                "const revHtml = renderReviewFindingsHtml(revMd);\n"
+                "assert.ok(revHtml.includes('review-blocking'));\n"
+                "assert.ok(!revHtml.includes('<img'), 'XSS img tag must be escaped');\n"
+                "assert.ok(revHtml.includes('&lt;img src=x onerror=alert(1)&gt;'));\n"
+                "assert.equal(escapeHtml(`'\"<>&`), '&#39;&quot;&lt;&gt;&amp;');\n"
+            )
+            proc = _sp.run(
+                [node_bin, "--input-type=module", "-e", script],
+                cwd=str(root),
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(proc.returncode, 0, f"Node ESM check failed:\n{proc.stderr}")
 
 
 if __name__ == "__main__":

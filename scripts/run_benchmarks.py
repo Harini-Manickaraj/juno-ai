@@ -295,18 +295,56 @@ def summarize_task_runs(runs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return summaries
 
 
+def parse_task_selection(task_specs: List[str] | None) -> List[Dict[str, Any]]:
+    """Filter BENCHMARK_TASKS by numeric ID, range (e.g. 1-3), module, name, or category."""
+    if not task_specs:
+        return list(BENCHMARK_TASKS)
+    tokens = [tok.strip() for spec in task_specs for tok in str(spec).split(",") if tok.strip()]
+    if not tokens:
+        return list(BENCHMARK_TASKS)
+
+    selected_ids: set[int] = set()
+    for tok in tokens:
+        if "-" in tok and all(part.isdigit() for part in tok.split("-", 1)):
+            lo, hi = (int(p) for p in tok.split("-", 1))
+            for tid in range(min(lo, hi), max(lo, hi) + 1):
+                selected_ids.add(tid)
+        elif tok.isdigit():
+            selected_ids.add(int(tok))
+        else:
+            low = tok.lower()
+            for task in BENCHMARK_TASKS:
+                if (
+                    low in str(task["name"]).lower()
+                    or low in str(task["module"]).lower()
+                    or low == str(task.get("category", "")).lower()
+                ):
+                    selected_ids.add(int(task["id"]))
+
+    selected = [t for t in BENCHMARK_TASKS if int(t["id"]) in selected_ids]
+    if not selected:
+        raise ValueError(f"No benchmark tasks matched --tasks {tokens!r}")
+    return selected
+
+
 def summarize_overall(runs: List[Dict[str, Any]], task_summaries: List[Dict[str, Any]]) -> Dict[str, Any]:
     """Compute overall benchmark statistics across all recorded runs."""
     n = len(runs)
     passed = sum(1 for r in runs if r["success"])
+    steps_stats = _median_and_range([float(r["steps"]) for r in runs])
+    tokens_stats = _median_and_range([float(r["tokens"]) for r in runs])
+    time_stats = _median_and_range([float(r["elapsed_sec"]) for r in runs])
     return {
         "total_tasks": len(task_summaries),
         "total_runs": n,
         "passed_runs": passed,
         "pass_rate": f"{passed}/{n} ({round((passed / n) * 100) if n else 0}%)",
-        "median_steps": _median_and_range([float(r["steps"]) for r in runs])["median"],
-        "median_tokens": round(_median_and_range([float(r["tokens"]) for r in runs])["median"]),
-        "median_elapsed_sec": _median_and_range([float(r["elapsed_sec"]) for r in runs])["median"],
+        "median_steps": steps_stats["median"],
+        "steps_range": [steps_stats["min"], steps_stats["max"]],
+        "median_tokens": round(tokens_stats["median"]),
+        "tokens_range": [round(tokens_stats["min"]), round(tokens_stats["max"])],
+        "median_elapsed_sec": time_stats["median"],
+        "elapsed_sec_range": [time_stats["min"], time_stats["max"]],
         "self_healed_runs": sum(1 for r in runs if r["stage4_self_healing_used"]),
     }
 
@@ -363,6 +401,12 @@ def main() -> None:
         help="Number of isolated runs per task (default: 3).",
     )
     parser.add_argument(
+        "--tasks",
+        nargs="+",
+        default=None,
+        help="Optional subset of task IDs, ranges (e.g. 1-3), modules, or categories.",
+    )
+    parser.add_argument(
         "--output",
         default="",
         help="Optional explicit output JSON path (default: benchmarks/results/<timestamp>.json).",
@@ -372,19 +416,35 @@ def main() -> None:
         action="store_true",
         help="List benchmark tasks without calling the Gemini API or writing output.",
     )
+    parser.add_argument(
+        "--compare",
+        nargs=2,
+        metavar=("FACTORY_JSON", "BASELINE_JSON"),
+        help="Print Markdown comparison table (factory vs baseline) from two result JSON files.",
+    )
     args = parser.parse_args()
+
+    if args.compare:
+        from scripts.run_baseline import generate_comparison_table
+
+        f_data = json.loads(Path(args.compare[0]).read_text(encoding="utf-8"))
+        b_data = json.loads(Path(args.compare[1]).read_text(encoding="utf-8"))
+        print(generate_comparison_table(f_data, b_data))
+        return
+
+    selected_tasks = parse_task_selection(args.tasks)
 
     if args.dry_run:
         preview = [
             {"id": t["id"], "category": t.get("category"), "name": t["name"], "module": t["module"]}
-            for t in BENCHMARK_TASKS
+            for t in selected_tasks
         ]
         print(json.dumps({"runs_per_task": args.runs, "tasks": preview}, indent=2))
         return
 
     tools.load_app_env()
     out_path = Path(args.output) if args.output.strip() else None
-    run_benchmark_suite(runs_per_task=args.runs, output_path=out_path)
+    run_benchmark_suite(runs_per_task=args.runs, output_path=out_path, tasks=selected_tasks)
 
 
 if __name__ == "__main__":

@@ -27,7 +27,7 @@ flowchart LR
 
 ## Evolution: Project 1 -> Project 2
 
-* **Project 1 ([`aivar-coding-agent`](https://github.com/Harini-Manickaraj/aivar-coding-agent)):** Single ReAct execution loop (`plan -> tool call -> observe -> decide -> stop`) editing files and running commands in a workspace.
+* **Project 1 (`juno-coding-agent`):** Single ReAct execution loop (`plan -> tool call -> observe -> decide -> stop`) editing files and running commands in a workspace.
 * **Project 2 (`juno-ai`):** Scales that ReAct loop (`agents/base_agent.py`) into a **6-stage SDLC pipeline** (`pipeline/orchestrator.py`) with strict ACLs (`tools.py`), traceability & review gates, and a FastAPI workbench (`web_server.py`, `static/app.js`).
 
 ### Stage Roles & Least-Privilege Permissions
@@ -66,8 +66,8 @@ flowchart LR
   * Stage 4 creates a `stage_start_commit` checkpoint and snapshots normalized `ast.dump` SHA-256 hashes covering module-level statements/imports, class definitions/bases/decorators, fixture/helper methods (`setUp`, `tearDown`), and `test_*` functions plus their decorators (`@unittest.skip`, `@unittest.expectedFailure`).
   * `_unittest_passed()` validates `Exit Code: 0` strictly on line 1, requires `> 0` tests run, and rejects `OK (skipped=...)` / `OK (expected failures=...)` summaries.
   * If pre-existing tests, classes, fixtures, or module statements are deleted, skipped, monkeypatched, or weakened, the orchestrator atomically rolls back all multi-file Stage 4 edits via `git reset --hard <stage_start_commit>` and `git clean -fd -e .factory/`.
-* **Modular VS Code 3-Pane Dark IDE Workbench (`web_server.py`, `static/index.html`, `static/app.css`, `static/app.js`):**
-  * **3-Pane IDE Layout:** Top title bar with `/api/health` (`API Key`, `Git`) and stage badges, 46px Activity Bar, resizable Explorer sidebar (`+ New File`, read-only `.factory/` lock, dirty dots, `"Unlock Test File"` toggle, no tab-yanking on background writes), center welcome empty state + tabbed code editor with synchronized line-number gutter (`Ctrl+S` save, `Tab` = 4 spaces), resizable bottom panel (`TERMINAL`, `PIPELINE ACTIVITY`, color-coded `DIFF`), collapsible right AI Prompt drawer, in-app confirmation modals, and bottom status bar.
+* **Modular VS Code 3-Pane Dark IDE Workbench (`web_server.py`, `static/index.html`, `static/app.css`, `static/app.js`, `static/js/`):**
+  * **3-Pane IDE Layout:** Top title bar with `/api/health` (`API Key`, `Git`) and 6-stage badges (`Analyst` through `Code Reviewer` with per-stage tokens and elapsed time), 46px Activity Bar, resizable Explorer sidebar (`+ New File`, read-only `.factory/` lock, dirty dots, `"Unlock Test File"` toggle, no tab-yanking on background writes), center welcome empty state + tabbed code editor with synchronized line-number gutter (`Ctrl+S` save, `Tab` = 4 spaces), rendered `.factory/05_traceability.md` HTML table and `.factory/06_review.md` `BLOCKING:` highlighter (all file-derived text HTML-escaped), resizable bottom panel (`TERMINAL`, color-coded `DIFF`), collapsible right AI Prompt drawer, in-app confirmation modals, and bottom status bar.
   * **HITL Approval Gates, Watchdog & Cooperative `Stop`:** `auto_approve_tests` defaults to `False`. Explicit `pending_gate` tracking (`"spec"` vs `"command"`) routes approvals unambiguously and emits `approval_timeout` on timeout (300s command / 3600s spec). Clicking **Stop** calls `POST /api/factory/stop/{session_id}` to trigger `cancel_event`, while a 15-minute (`900s`) stale-session watchdog in `_is_factory_busy()` (plus `POST /api/factory/force-reset`) prevents hung workers from leaving HTTP `409` locks stuck.
   * **Global Run-Lock & SSE Replay:** `_is_factory_busy()` returns HTTP `409 Conflict` on concurrent workspace mutations, while `GET /api/factory/active` and `?last_index=` on `GET /api/factory/stream/{session_id}` replay missed events (up to 500 buffered events) on browser refresh.
   * **Interactive Terminal (`WS /ws/terminal`) & `"Ask AI to Fix"` (`/api/workspace/fix`):** Streams live output, supports interactive `stdin` with history, enforces a 60s timeout, and launches bounded quick-fix passes with AST-hash anti-cheat protection.
@@ -106,7 +106,7 @@ pip install -r requirements.txt
 New-Item -ItemType Directory -Force "$HOME\.juno" | Out-Null
 Copy-Item .env.example "$HOME\.juno\.env"
 # Edit $HOME\.juno\.env -> GEMINI_API_KEY=your_api_key_here
-# 4. Run the 5-Stage SDLC CLI
+# 4. Run the 6-Stage SDLC CLI
 python -m pipeline.orchestrator --auto-approve "Build a Python password strength checker module password_checker.py with unit tests."
 # 5. Launch the Juno AI Web Workbench UI (desktop browser >= 900px)
 python -m uvicorn web_server:app --port 8000
@@ -130,7 +130,7 @@ pip install -r requirements.txt
 mkdir -p ~/.juno
 cp .env.example ~/.juno/.env
 # Edit ~/.juno/.env -> GEMINI_API_KEY=your_api_key_here
-# 4. Run the 5-Stage SDLC CLI
+# 4. Run the 6-Stage SDLC CLI
 python -m pipeline.orchestrator --auto-approve "Build a Python password strength checker module password_checker.py with unit tests."
 # 5. Launch the Juno AI Web Workbench UI (desktop browser >= 900px)
 python -m uvicorn web_server:app --port 8000
@@ -139,4 +139,4 @@ python -m uvicorn web_server:app --port 8000
 python -m unittest discover -s tests -v
 ```
 
-Automated CI runs `ruff check --select E9,F63,F7,F82 --exclude workspace .` (syntax and undefined-name checks only, not full style linting) and `coverage` + `unittest` on both `ubuntu-latest` and `windows-latest` across Python 3.11 and 3.12 via [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+Automated CI runs `ruff check .` (configured via [`pyproject.toml`](pyproject.toml)) and `coverage` + `unittest` on both `ubuntu-latest` and `windows-latest` across Python 3.11 and 3.12 via [`.github/workflows/ci.yml`](.github/workflows/ci.yml).

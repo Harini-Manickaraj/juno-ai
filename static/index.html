@@ -116,6 +116,7 @@
           <div id="editorBreadcrumb" class="editor-breadcrumb"><span class="crumb-muted">workspace</span></div>
           <div class="editor-actions">
             <span id="specReadOnlyBadge" class="spec-badge" hidden>Spec (Read-Only)</span>
+            <button type="button" id="toggleRenderedViewBtn" class="btn-xs ghost-btn" hidden>Raw Markdown</button>
             <button type="button" id="unlockTestBtn" class="btn-xs ghost-btn" hidden>Unlock Test File</button>
             <span id="saveStatus" class="save-status"></span>
             <button type="button" id="saveFileBtn" class="btn-xs ghost-btn" disabled>Save (Ctrl+S)</button>
@@ -165,6 +166,7 @@
             <pre id="highlightLayer" class="highlight-layer" aria-hidden="true"><code id="highlightCode"></code></pre>
             <textarea id="viewer" spellcheck="false" readonly aria-label="Code Editor" hidden></textarea>
           </div>
+          <div id="artifactPreview" class="artifact-preview" hidden></div>
         </div>
       </div>
 
