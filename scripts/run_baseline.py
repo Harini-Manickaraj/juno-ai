@@ -109,6 +109,8 @@ def run_baseline_suite(
     all_runs: List[Dict[str, Any]] = []
     for task in selected_tasks:
         for run_idx in range(1, runs_per_task + 1):
+            if run_idx > 1:
+                time.sleep(8)
             print(
                 f"[Baseline Task {task['id']}/{len(selected_tasks)} | Run {run_idx}/{runs_per_task}] "
                 f"{task['name']}..."

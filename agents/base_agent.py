@@ -14,9 +14,9 @@ import tools
 tools.load_app_env()
 
 _DEFAULT_MODEL_CHAIN = (
-    "gemini-2.5-flash",
-    "gemini-2.5-pro",
-    "gemini-2.5-flash-lite",
+    "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-3.5-flash",
 )
 _env_model = os.environ.get("GEMINI_MODEL", "").strip()
 MODEL_CHAIN = (

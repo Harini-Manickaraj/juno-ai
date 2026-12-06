@@ -1808,9 +1808,9 @@ class TestAgenticSoftwareFactory(unittest.TestCase):
         from agents.base_agent import MODEL_CHAIN, SpecializedAgent
 
         expected_defaults = [
-            "gemini-2.5-flash",
-            "gemini-2.5-pro",
-            "gemini-2.5-flash-lite",
+            "gemini-3.5-flash-lite",
+            "gemini-3.8-flash",
+            "gemini-3.5-flash",
         ]
         for model_id in expected_defaults:
             self.assertIn(model_id, MODEL_CHAIN)
@@ -2415,7 +2415,7 @@ class TestAgenticSoftwareFactory(unittest.TestCase):
                         steps_used=2 if call_counts["n"] % 3 == 0 else 1,
                         total_tokens=200 if call_counts["n"] % 3 == 0 else 0,
                         elapsed_sec=0.5,
-                        model_used="gemini-2.5-flash",
+                        model_used="gemini-3.8-flash",
                     )
                 ],
                 total_steps=steps,
@@ -2423,9 +2423,12 @@ class TestAgenticSoftwareFactory(unittest.TestCase):
                 total_elapsed_sec=1.25 * call_counts["n"],
             )
 
+        sleep_calls = []
         with tempfile.TemporaryDirectory(prefix="juno_bench_out_") as out_tmp:
             out_file = Path(out_tmp) / "results" / "20261206T000000Z.json"
-            with patch.object(run_benchmarks, "run_software_factory", side_effect=fake_factory):
+            with patch.object(run_benchmarks, "run_software_factory", side_effect=fake_factory), patch.object(
+                run_benchmarks.time, "sleep", side_effect=sleep_calls.append
+            ):
                 payload = run_benchmarks.run_benchmark_suite(
                     runs_per_task=3,
                     output_path=out_file,
@@ -2433,11 +2436,12 @@ class TestAgenticSoftwareFactory(unittest.TestCase):
                 )
             self.assertTrue(out_file.exists())
             saved = json.loads(out_file.read_text(encoding="utf-8"))
+        self.assertEqual(sleep_calls, [8, 8])
 
         self.assertTrue(seen_seed["ok"])
         self.assertEqual(payload["runs_per_task"], 3)
         self.assertEqual(len(saved["runs"]), 3)
-        self.assertEqual(saved["runs"][0]["model_used"], "gemini-2.5-flash")
+        self.assertEqual(saved["runs"][0]["model_used"], "gemini-3.8-flash")
         task_sum = saved["per_task_summary"][0]
         self.assertEqual(task_sum["steps_median"], 14.0)
         self.assertEqual(task_sum["steps_range"], [10.0, 20.0])
