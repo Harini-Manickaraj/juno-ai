@@ -1,0 +1,580 @@
+{
+  "benchmark": "Juno AI End-to-End SDLC Benchmark Suite",
+  "mode": "factory",
+  "generated_at_utc": "2026-12-06T14:15:43.488662+00:00",
+  "runs_per_task": 3,
+  "summary": {
+    "total_tasks": 3,
+    "total_runs": 9,
+    "passed_runs": 0,
+    "pass_rate": "0/9 (0%)",
+    "median_steps": 3.0,
+    "steps_range": [
+      1.0,
+      19.0
+    ],
+    "median_tokens": 2285,
+    "tokens_range": [
+      0,
+      62492
+    ],
+    "median_elapsed_sec": 9.2,
+    "elapsed_sec_range": [
+      3.9,
+      50.27
+    ],
+    "self_healed_runs": 1
+  },
+  "per_task_summary": [
+    {
+      "id": 1,
+      "category": "single_module",
+      "name": "Password strength checker",
+      "module": "password_checker.py",
+      "runs": 3,
+      "passed": 0,
+      "pass_rate": "0/3",
+      "steps_median": 16.0,
+      "steps_range": [
+        1.0,
+        19.0
+      ],
+      "tokens_median": 41487,
+      "tokens_range": [
+        0,
+        62492
+      ],
+      "elapsed_sec_median": 33.74,
+      "elapsed_sec_range": [
+        4.41,
+        50.27
+      ],
+      "self_healed_runs": 1
+    },
+    {
+      "id": 6,
+      "category": "multi_file_package",
+      "name": "Multi-file inventory package (3+ modules)",
+      "module": "inventory_pkg/",
+      "runs": 3,
+      "passed": 0,
+      "pass_rate": "0/3",
+      "steps_median": 3.0,
+      "steps_range": [
+        2.0,
+        18.0
+      ],
+      "tokens_median": 2285,
+      "tokens_range": [
+        508,
+        51507
+      ],
+      "elapsed_sec_median": 9.2,
+      "elapsed_sec_range": [
+        4.63,
+        40.19
+      ],
+      "self_healed_runs": 0
+    },
+    {
+      "id": 7,
+      "category": "modify_planted_bug",
+      "name": "Modify existing codebase with planted bug",
+      "module": "invoice_calc.py",
+      "runs": 3,
+      "passed": 0,
+      "pass_rate": "0/3",
+      "steps_median": 1.0,
+      "steps_range": [
+        1.0,
+        18.0
+      ],
+      "tokens_median": 0,
+      "tokens_range": [
+        0,
+        27182
+      ],
+      "elapsed_sec_median": 4.24,
+      "elapsed_sec_range": [
+        3.9,
+        28.34
+      ],
+      "self_healed_runs": 0
+    }
+  ],
+  "runs": [
+    {
+      "id": 1,
+      "run_index": 1,
+      "timestamp_utc": "2026-12-06T14:11:52.949910+00:00",
+      "category": "single_module",
+      "name": "Password strength checker",
+      "module": "password_checker.py",
+      "result": "FAIL",
+      "success": false,
+      "steps": 1,
+      "tokens": 0,
+      "elapsed_sec": 4.41,
+      "model_used": "gemini-3.5-flash-lite",
+      "stage4_self_healing_used": false,
+      "stage4_qa_tokens": 0,
+      "stage4_qa_elapsed_sec": 0.0,
+      "failed_stage": "Stage 1: Requirements Analysis",
+      "stages": [
+        {
+          "role": "Product Analyst",
+          "success": false,
+          "steps_used": 1,
+          "total_tokens": 0,
+          "elapsed_sec": 4.32,
+          "model_used": null,
+          "artifacts_touched": [],
+          "error": "[Product Analyst] All models failed: 429 RESOURCE_EXHAUSTED. {'error': {'code': 429, 'message': 'You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://aistudio.google.com/docs/rate-limits. To monitor your current usage, head to: https://ai.dev/rate-limit. \\n* Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 20, model: gemini-3.6-flash, description: Generate content requests per day limit exceeded on Free Tier. See https://aistudio.google.com/docs/rate-limits.\\nPlease retry in 17h48m3.757289592s.', 'status': 'RESOURCE_EXHAUSTED', 'details': [{'@type': 'type.googleapis.com/google.rpc.Help', 'links': [{'description': 'Learn more about Gemini API quotas', 'url': 'https://aistudio.google.com/docs/rate-limits'}]}, {'@type': 'type.googleapis.com/google.rpc.QuotaFailure', 'violations': [{'description': 'Generate content requests per day limit exceeded on Free Tier. See https://aistudio.google.com/docs/rate-limits.', 'quotaMetric': 'generativelanguage.googleapis.com/generate_content_free_tier_requests', 'quotaId': 'GenerateRequestsPerDayPerProjectPerModel-FreeTier', 'quotaDimensions': {'location': 'global', 'model': 'gemini-3.6-flash'}, 'quotaValue': '20'}]}, {'@type': 'type.googleapis.com/google.rpc.RetryInfo', 'retryDelay': '64083s'}]}}"
+        }
+      ]
+    },
+    {
+      "id": 1,
+      "run_index": 2,
+      "timestamp_utc": "2026-12-06T14:12:05.364406+00:00",
+      "category": "single_module",
+      "name": "Password strength checker",
+      "module": "password_checker.py",
+      "result": "FAIL",
+      "success": false,
+      "steps": 19,
+      "tokens": 62492,
+      "elapsed_sec": 50.27,
+      "model_used": "gemini-3.5-flash-lite",
+      "stage4_self_healing_used": true,
+      "stage4_qa_tokens": 22038,
+      "stage4_qa_elapsed_sec": 19.81,
+      "failed_stage": "Stage 4: QA Testing & Self-Healing",
+      "stages": [
+        {
+          "role": "Product Analyst",
+          "success": true,
+          "steps_used": 3,
+          "total_tokens": 3701,
+          "elapsed_sec": 7.04,
+          "model_used": "gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            ".factory/01_requirements.md"
+          ],
+          "error": null
+        },
+        {
+          "role": "System Architect",
+          "success": true,
+          "steps_used": 4,
+          "total_tokens": 7377,
+          "elapsed_sec": 6.92,
+          "model_used": "gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            ".factory/02_architecture.md",
+            ".factory/03_tasks.md"
+          ],
+          "error": null
+        },
+        {
+          "role": "Senior Developer",
+          "success": true,
+          "steps_used": 8,
+          "total_tokens": 29376,
+          "elapsed_sec": 16.42,
+          "model_used": "gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            "password_checker.py",
+            "test_password_checker.py"
+          ],
+          "error": null
+        },
+        {
+          "role": "QA & Debugger",
+          "success": false,
+          "steps_used": 4,
+          "total_tokens": 22038,
+          "elapsed_sec": 19.81,
+          "model_used": "gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            "password_checker.py",
+            "password_checker.py",
+            "password_checker.py"
+          ],
+          "error": "qa_tests_still_failing_after_repair"
+        }
+      ]
+    },
+    {
+      "id": 1,
+      "run_index": 3,
+      "timestamp_utc": "2026-12-06T14:13:03.686936+00:00",
+      "category": "single_module",
+      "name": "Password strength checker",
+      "module": "password_checker.py",
+      "result": "FAIL",
+      "success": false,
+      "steps": 16,
+      "tokens": 41487,
+      "elapsed_sec": 33.74,
+      "model_used": "gemini-3.5-flash-lite",
+      "stage4_self_healing_used": false,
+      "stage4_qa_tokens": 0,
+      "stage4_qa_elapsed_sec": 0.0,
+      "failed_stage": "Stage 3: Core Implementation",
+      "stages": [
+        {
+          "role": "Product Analyst",
+          "success": true,
+          "steps_used": 4,
+          "total_tokens": 5175,
+          "elapsed_sec": 7.03,
+          "model_used": "gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            ".factory/01_requirements.md"
+          ],
+          "error": null
+        },
+        {
+          "role": "System Architect",
+          "success": true,
+          "steps_used": 4,
+          "total_tokens": 9476,
+          "elapsed_sec": 8.38,
+          "model_used": "gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            ".factory/02_architecture.md",
+            ".factory/03_tasks.md"
+          ],
+          "error": null
+        },
+        {
+          "role": "Senior Developer",
+          "success": false,
+          "steps_used": 8,
+          "total_tokens": 26836,
+          "elapsed_sec": 18.27,
+          "model_used": "gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            "password_checker.py",
+            "test_password_checker.py"
+          ],
+          "error": "[Senior Developer] All models failed: 429 RESOURCE_EXHAUSTED. {'error': {'code': 429, 'message': 'You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://aistudio.google.com/docs/rate-limits. To monitor your current usage, head to: https://ai.dev/rate-limit. \\n* Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 20, model: gemini-3.6-flash, description: Generate content requests per day limit exceeded on Free Tier. See https://aistudio.google.com/docs/rate-limits.\\nPlease retry in 17h46m23.694994506s.', 'status': 'RESOURCE_EXHAUSTED', 'details': [{'@type': 'type.googleapis.com/google.rpc.Help', 'links': [{'description': 'Learn more about Gemini API quotas', 'url': 'https://aistudio.google.com/docs/rate-limits'}]}, {'@type': 'type.googleapis.com/google.rpc.QuotaFailure', 'violations': [{'description': 'Generate content requests per day limit exceeded on Free Tier. See https://aistudio.google.com/docs/rate-limits.', 'quotaMetric': 'generativelanguage.googleapis.com/generate_content_free_tier_requests', 'quotaId': 'GenerateRequestsPerDayPerProjectPerModel-FreeTier', 'quotaDimensions': {'model': 'gemini-3.6-flash', 'location': 'global'}, 'quotaValue': '20'}]}, {'@type': 'type.googleapis.com/google.rpc.RetryInfo', 'retryDelay': '63983s'}]}}"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "run_index": 1,
+      "timestamp_utc": "2026-12-06T14:13:37.457550+00:00",
+      "category": "multi_file_package",
+      "name": "Multi-file inventory package (3+ modules)",
+      "module": "inventory_pkg/",
+      "result": "FAIL",
+      "success": false,
+      "steps": 3,
+      "tokens": 2285,
+      "elapsed_sec": 9.2,
+      "model_used": "gemini-3.5-flash-lite",
+      "stage4_self_healing_used": false,
+      "stage4_qa_tokens": 0,
+      "stage4_qa_elapsed_sec": 0.0,
+      "failed_stage": "Stage 1: Requirements Analysis",
+      "stages": [
+        {
+          "role": "Product Analyst",
+          "success": false,
+          "steps_used": 3,
+          "total_tokens": 2285,
+          "elapsed_sec": 9.17,
+          "model_used": "gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            ".factory/01_requirements.md"
+          ],
+          "error": "[Product Analyst] All models failed: 429 RESOURCE_EXHAUSTED. {'error': {'code': 429, 'message': 'You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://aistudio.google.com/docs/rate-limits. To monitor your current usage, head to: https://ai.dev/rate-limit. \\n* Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 20, model: gemini-3.6-flash, description: Generate content requests per day limit exceeded on Free Tier. See https://aistudio.google.com/docs/rate-limits.\\nPlease retry in 17h46m14.475089975s.', 'status': 'RESOURCE_EXHAUSTED', 'details': [{'@type': 'type.googleapis.com/google.rpc.Help', 'links': [{'description': 'Learn more about Gemini API quotas', 'url': 'https://aistudio.google.com/docs/rate-limits'}]}, {'@type': 'type.googleapis.com/google.rpc.QuotaFailure', 'violations': [{'description': 'Generate content requests per day limit exceeded on Free Tier. See https://aistudio.google.com/docs/rate-limits.', 'quotaMetric': 'generativelanguage.googleapis.com/generate_content_free_tier_requests', 'quotaId': 'GenerateRequestsPerDayPerProjectPerModel-FreeTier', 'quotaDimensions': {'model': 'gemini-3.6-flash', 'location': 'global'}, 'quotaValue': '20'}]}, {'@type': 'type.googleapis.com/google.rpc.RetryInfo', 'retryDelay': '63974s'}]}}"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "run_index": 2,
+      "timestamp_utc": "2026-12-06T14:13:54.674883+00:00",
+      "category": "multi_file_package",
+      "name": "Multi-file inventory package (3+ modules)",
+      "module": "inventory_pkg/",
+      "result": "FAIL",
+      "success": false,
+      "steps": 2,
+      "tokens": 508,
+      "elapsed_sec": 4.63,
+      "model_used": "gemini-3.5-flash-lite",
+      "stage4_self_healing_used": false,
+      "stage4_qa_tokens": 0,
+      "stage4_qa_elapsed_sec": 0.0,
+      "failed_stage": "Stage 1: Requirements Analysis",
+      "stages": [
+        {
+          "role": "Product Analyst",
+          "success": false,
+          "steps_used": 2,
+          "total_tokens": 508,
+          "elapsed_sec": 4.61,
+          "model_used": "gemini-3.5-flash-lite",
+          "artifacts_touched": [],
+          "error": "[Product Analyst] All models failed: 429 RESOURCE_EXHAUSTED. {'error': {'code': 429, 'message': 'You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://aistudio.google.com/docs/rate-limits. To monitor your current usage, head to: https://ai.dev/rate-limit. \\n* Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 20, model: gemini-3.6-flash, description: Generate content requests per day limit exceeded on Free Tier. See https://aistudio.google.com/docs/rate-limits.\\nPlease retry in 17h46m1.824832654s.', 'status': 'RESOURCE_EXHAUSTED', 'details': [{'@type': 'type.googleapis.com/google.rpc.Help', 'links': [{'description': 'Learn more about Gemini API quotas', 'url': 'https://aistudio.google.com/docs/rate-limits'}]}, {'@type': 'type.googleapis.com/google.rpc.QuotaFailure', 'violations': [{'description': 'Generate content requests per day limit exceeded on Free Tier. See https://aistudio.google.com/docs/rate-limits.', 'quotaMetric': 'generativelanguage.googleapis.com/generate_content_free_tier_requests', 'quotaId': 'GenerateRequestsPerDayPerProjectPerModel-FreeTier', 'quotaDimensions': {'location': 'global', 'model': 'gemini-3.6-flash'}, 'quotaValue': '20'}]}, {'@type': 'type.googleapis.com/google.rpc.RetryInfo', 'retryDelay': '63961s'}]}}"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "run_index": 3,
+      "timestamp_utc": "2026-12-06T14:14:07.307760+00:00",
+      "category": "multi_file_package",
+      "name": "Multi-file inventory package (3+ modules)",
+      "module": "inventory_pkg/",
+      "result": "FAIL",
+      "success": false,
+      "steps": 18,
+      "tokens": 51507,
+      "elapsed_sec": 40.19,
+      "model_used": "gemini-3.5-flash-lite",
+      "stage4_self_healing_used": false,
+      "stage4_qa_tokens": 0,
+      "stage4_qa_elapsed_sec": 0.0,
+      "failed_stage": "Stage 3: Core Implementation",
+      "stages": [
+        {
+          "role": "Product Analyst",
+          "success": true,
+          "steps_used": 4,
+          "total_tokens": 5614,
+          "elapsed_sec": 6.52,
+          "model_used": "gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            ".factory/01_requirements.md"
+          ],
+          "error": null
+        },
+        {
+          "role": "System Architect",
+          "success": true,
+          "steps_used": 4,
+          "total_tokens": 9798,
+          "elapsed_sec": 7.89,
+          "model_used": "gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            ".factory/02_architecture.md",
+            ".factory/03_tasks.md"
+          ],
+          "error": null
+        },
+        {
+          "role": "Senior Developer",
+          "success": false,
+          "steps_used": 10,
+          "total_tokens": 36095,
+          "elapsed_sec": 25.71,
+          "model_used": "gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            "inventory_pkg/models.py",
+            "inventory_pkg/storage.py",
+            "inventory_pkg/service.py",
+            "inventory_pkg/__init__.py",
+            "test_inventory_pkg.py"
+          ],
+          "error": "[Senior Developer] All models failed: 429 RESOURCE_EXHAUSTED. {'error': {'code': 429, 'message': 'You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://aistudio.google.com/docs/rate-limits. To monitor your current usage, head to: https://ai.dev/rate-limit. \\n* Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 20, model: gemini-3.6-flash, description: Generate content requests per day limit exceeded on Free Tier. See https://aistudio.google.com/docs/rate-limits.\\nPlease retry in 17h45m13.659026119s.', 'status': 'RESOURCE_EXHAUSTED', 'details': [{'@type': 'type.googleapis.com/google.rpc.Help', 'links': [{'description': 'Learn more about Gemini API quotas', 'url': 'https://aistudio.google.com/docs/rate-limits'}]}, {'@type': 'type.googleapis.com/google.rpc.QuotaFailure', 'violations': [{'description': 'Generate content requests per day limit exceeded on Free Tier. See https://aistudio.google.com/docs/rate-limits.', 'quotaMetric': 'generativelanguage.googleapis.com/generate_content_free_tier_requests', 'quotaId': 'GenerateRequestsPerDayPerProjectPerModel-FreeTier', 'quotaDimensions': {'location': 'global', 'model': 'gemini-3.6-flash'}, 'quotaValue': '20'}]}, {'@type': 'type.googleapis.com/google.rpc.RetryInfo', 'retryDelay': '63913s'}]}}"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "run_index": 1,
+      "timestamp_utc": "2026-12-06T14:14:47.539868+00:00",
+      "category": "modify_planted_bug",
+      "name": "Modify existing codebase with planted bug",
+      "module": "invoice_calc.py",
+      "result": "FAIL",
+      "success": false,
+      "steps": 1,
+      "tokens": 0,
+      "elapsed_sec": 4.24,
+      "model_used": "gemini-3.5-flash-lite",
+      "stage4_self_healing_used": false,
+      "stage4_qa_tokens": 0,
+      "stage4_qa_elapsed_sec": 0.0,
+      "failed_stage": "Stage 3: Core Implementation",
+      "stages": [
+        {
+          "role": "Product Analyst",
+          "success": true,
+          "steps_used": 0,
+          "total_tokens": 0,
+          "elapsed_sec": 0.0,
+          "model_used": null,
+          "artifacts_touched": [],
+          "error": null
+        },
+        {
+          "role": "System Architect",
+          "success": true,
+          "steps_used": 0,
+          "total_tokens": 0,
+          "elapsed_sec": 0.0,
+          "model_used": null,
+          "artifacts_touched": [],
+          "error": null
+        },
+        {
+          "role": "Senior Developer",
+          "success": false,
+          "steps_used": 1,
+          "total_tokens": 0,
+          "elapsed_sec": 4.2,
+          "model_used": null,
+          "artifacts_touched": [],
+          "error": "[Senior Developer] All models failed: 429 RESOURCE_EXHAUSTED. {'error': {'code': 429, 'message': 'You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://aistudio.google.com/docs/rate-limits. To monitor your current usage, head to: https://ai.dev/rate-limit. \\n* Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 20, model: gemini-3.6-flash, description: Generate content requests per day limit exceeded on Free Tier. See https://aistudio.google.com/docs/rate-limits.\\nPlease retry in 17h45m8.365895609s.', 'status': 'RESOURCE_EXHAUSTED', 'details': [{'@type': 'type.googleapis.com/google.rpc.Help', 'links': [{'description': 'Learn more about Gemini API quotas', 'url': 'https://aistudio.google.com/docs/rate-limits'}]}, {'@type': 'type.googleapis.com/google.rpc.QuotaFailure', 'violations': [{'description': 'Generate content requests per day limit exceeded on Free Tier. See https://aistudio.google.com/docs/rate-limits.', 'quotaMetric': 'generativelanguage.googleapis.com/generate_content_free_tier_requests', 'quotaId': 'GenerateRequestsPerDayPerProjectPerModel-FreeTier', 'quotaDimensions': {'model': 'gemini-3.6-flash', 'location': 'global'}, 'quotaValue': '20'}]}, {'@type': 'type.googleapis.com/google.rpc.RetryInfo', 'retryDelay': '63908s'}]}}"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "run_index": 2,
+      "timestamp_utc": "2026-12-06T14:15:00.808739+00:00",
+      "category": "modify_planted_bug",
+      "name": "Modify existing codebase with planted bug",
+      "module": "invoice_calc.py",
+      "result": "FAIL",
+      "success": false,
+      "steps": 18,
+      "tokens": 27182,
+      "elapsed_sec": 28.34,
+      "model_used": "gemini-3.5-flash-lite",
+      "stage4_self_healing_used": false,
+      "stage4_qa_tokens": 0,
+      "stage4_qa_elapsed_sec": 1.45,
+      "failed_stage": "Stage 6: Code Review",
+      "stages": [
+        {
+          "role": "Product Analyst",
+          "success": true,
+          "steps_used": 0,
+          "total_tokens": 0,
+          "elapsed_sec": 0.0,
+          "model_used": null,
+          "artifacts_touched": [],
+          "error": null
+        },
+        {
+          "role": "System Architect",
+          "success": true,
+          "steps_used": 0,
+          "total_tokens": 0,
+          "elapsed_sec": 0.0,
+          "model_used": null,
+          "artifacts_touched": [],
+          "error": null
+        },
+        {
+          "role": "Senior Developer",
+          "success": true,
+          "steps_used": 8,
+          "total_tokens": 14864,
+          "elapsed_sec": 9.14,
+          "model_used": "gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            ".factory/01_requirements.md",
+            "invoice_calc.py",
+            "test_invoice_calc.py"
+          ],
+          "error": null
+        },
+        {
+          "role": "QA & Debugger",
+          "success": true,
+          "steps_used": 1,
+          "total_tokens": 0,
+          "elapsed_sec": 1.45,
+          "model_used": null,
+          "artifacts_touched": [
+            ".factory/05_traceability.md"
+          ],
+          "error": null
+        },
+        {
+          "role": "Technical Writer",
+          "success": true,
+          "steps_used": 7,
+          "total_tokens": 11561,
+          "elapsed_sec": 10.37,
+          "model_used": "gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            "README.md"
+          ],
+          "error": null
+        },
+        {
+          "role": "Code Reviewer",
+          "success": false,
+          "steps_used": 2,
+          "total_tokens": 757,
+          "elapsed_sec": 7.24,
+          "model_used": "gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            ".factory/06_review.md"
+          ],
+          "error": "[Code Reviewer] All models failed: 429 RESOURCE_EXHAUSTED. {'error': {'code': 429, 'message': 'You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://aistudio.google.com/docs/rate-limits. To monitor your current usage, head to: https://ai.dev/rate-limit. \\n* Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 20, model: gemini-3.6-flash, description: Generate content requests per day limit exceeded on Free Tier. See https://aistudio.google.com/docs/rate-limits.\\nPlease retry in 17h44m31.044698722s.', 'status': 'RESOURCE_EXHAUSTED', 'details': [{'@type': 'type.googleapis.com/google.rpc.Help', 'links': [{'description': 'Learn more about Gemini API quotas', 'url': 'https://aistudio.google.com/docs/rate-limits'}]}, {'@type': 'type.googleapis.com/google.rpc.QuotaFailure', 'violations': [{'description': 'Generate content requests per day limit exceeded on Free Tier. See https://aistudio.google.com/docs/rate-limits.', 'quotaMetric': 'generativelanguage.googleapis.com/generate_content_free_tier_requests', 'quotaId': 'GenerateRequestsPerDayPerProjectPerModel-FreeTier', 'quotaDimensions': {'location': 'global', 'model': 'gemini-3.6-flash'}, 'quotaValue': '20'}]}, {'@type': 'type.googleapis.com/google.rpc.RetryInfo', 'retryDelay': '63871s'}]}}"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "run_index": 3,
+      "timestamp_utc": "2026-12-06T14:15:38.147249+00:00",
+      "category": "modify_planted_bug",
+      "name": "Modify existing codebase with planted bug",
+      "module": "invoice_calc.py",
+      "result": "FAIL",
+      "success": false,
+      "steps": 1,
+      "tokens": 0,
+      "elapsed_sec": 3.9,
+      "model_used": "gemini-3.5-flash-lite",
+      "stage4_self_healing_used": false,
+      "stage4_qa_tokens": 0,
+      "stage4_qa_elapsed_sec": 0.0,
+      "failed_stage": "Stage 3: Core Implementation",
+      "stages": [
+        {
+          "role": "Product Analyst",
+          "success": true,
+          "steps_used": 0,
+          "total_tokens": 0,
+          "elapsed_sec": 0.0,
+          "model_used": null,
+          "artifacts_touched": [],
+          "error": null
+        },
+        {
+          "role": "System Architect",
+          "success": true,
+          "steps_used": 0,
+          "total_tokens": 0,
+          "elapsed_sec": 0.0,
+          "model_used": null,
+          "artifacts_touched": [],
+          "error": null
+        },
+        {
+          "role": "Senior Developer",
+          "success": false,
+          "steps_used": 1,
+          "total_tokens": 0,
+          "elapsed_sec": 3.84,
+          "model_used": null,
+          "artifacts_touched": [],
+          "error": "[Senior Developer] All models failed: 429 RESOURCE_EXHAUSTED. {'error': {'code': 429, 'message': 'You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://aistudio.google.com/docs/rate-limits. To monitor your current usage, head to: https://ai.dev/rate-limit. \\n* Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 20, model: gemini-3.6-flash, description: Generate content requests per day limit exceeded on Free Tier. See https://aistudio.google.com/docs/rate-limits.\\nPlease retry in 17h44m17.681528749s.', 'status': 'RESOURCE_EXHAUSTED', 'details': [{'@type': 'type.googleapis.com/google.rpc.Help', 'links': [{'description': 'Learn more about Gemini API quotas', 'url': 'https://aistudio.google.com/docs/rate-limits'}]}, {'@type': 'type.googleapis.com/google.rpc.QuotaFailure', 'violations': [{'description': 'Generate content requests per day limit exceeded on Free Tier. See https://aistudio.google.com/docs/rate-limits.', 'quotaMetric': 'generativelanguage.googleapis.com/generate_content_free_tier_requests', 'quotaId': 'GenerateRequestsPerDayPerProjectPerModel-FreeTier', 'quotaDimensions': {'model': 'gemini-3.6-flash', 'location': 'global'}, 'quotaValue': '20'}]}, {'@type': 'type.googleapis.com/google.rpc.RetryInfo', 'retryDelay': '63857s'}]}}"
+        }
+      ]
+    }
+  ]
+}
