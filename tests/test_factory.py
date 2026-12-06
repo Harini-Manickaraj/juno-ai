@@ -139,7 +139,6 @@ class TestAgenticSoftwareFactory(unittest.TestCase):
 
         import subprocess as _sp
 
-        original_run = _sp.run
 
         def mock_run(*args, **kwargs):
             captured_env.update(kwargs.get("env") or {})
@@ -412,7 +411,7 @@ class TestAgenticSoftwareFactory(unittest.TestCase):
 
         events_seen = []
         spec_approval_called = threading.Event()
-        approval_given = threading.Event()
+        threading.Event()
 
         def capture_event(evt):
             events_seen.append(evt["type"])
@@ -574,7 +573,7 @@ class TestAgenticSoftwareFactory(unittest.TestCase):
             # We set up iterate=True so Stages 1-2 are skipped, and use a custom
             # run that starts from Stage 3 implicitly via the existing workspace.
             # Simplest approach: run the full pipeline with iterate=True (skips analyst+architect)
-            result = run_software_factory(
+            run_software_factory(
                 "Build calc.py",
                 on_event=capture_event,
                 auto_approve_tests=True,
@@ -2253,7 +2252,6 @@ class TestAgenticSoftwareFactory(unittest.TestCase):
 
     def test_iterate_stage3_warns_on_removed_tests_and_no_warning_on_added_tests(self):
         """Iterate Stage 3 emits a visible warning and updates summary when tests/assertions drop, not when added."""
-        ws = tools.WORKSPACE_DIR
         tools.write_file(".factory/01_requirements.md", "# Req\nFR-1: add(a, b)\n")
         tools.write_file(".factory/02_architecture.md", "# Arch\ncalc.py\n")
         tools.write_file(".factory/03_tasks.md", "- [ ] Task 1\n")

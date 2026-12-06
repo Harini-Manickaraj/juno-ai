@@ -396,7 +396,7 @@ def get_file(path: str) -> Dict[str, Any]:
             raise HTTPException(status_code=404, detail="File not found")
         return {"path": path, "content": safe.read_text(encoding="utf-8", errors="replace")}
     except ValueError as exc:
-        raise HTTPException(status_code=403, detail=str(exc))
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
 
 
 @app.get("/api/diff")
@@ -449,14 +449,14 @@ def save_workspace_file(req: WorkspaceSaveRequest) -> Dict[str, Any]:
     try:
         safe = tools._safe_path(raw_path)
     except ValueError as exc:
-        raise HTTPException(status_code=403, detail=str(exc))
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
 
     rel_path = safe.relative_to(tools.WORKSPACE_DIR.resolve()).as_posix()
 
     try:
         tools.check_user_write_permission(rel_path)
     except (PermissionError, ValueError) as exc:
-        raise HTTPException(status_code=403, detail=str(exc))
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
 
     if safe.suffix.lower() not in ALLOWED_SAVE_EXTENSIONS:
         raise HTTPException(
