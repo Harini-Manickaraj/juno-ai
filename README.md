@@ -140,3 +140,8 @@ python -m unittest discover -s tests -v
 ```
 
 Automated CI runs `ruff check .` (configured via [`pyproject.toml`](pyproject.toml)) and `coverage` + `unittest` on both `ubuntu-latest` and `windows-latest` across Python 3.11 and 3.12 via [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+
+## Live Demo & Video Walkthrough
+
+* **Live Web Application:** [https://juno-ai-mw7a.onrender.com/](https://juno-ai-mw7a.onrender.com/)
+* **Video Demonstration:** [Watch Full Demo Video on Google Drive](https://drive.google.com/file/d/1k24Pmb7R5rhFM6EtIa4FC3bxytnrvPNn/view?usp=drive_link)
