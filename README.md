@@ -8,6 +8,11 @@ Deterministic pre-flight `unittest` execution, AST-hash anti-cheat checks, and `
 When QA or Stage 6 Code Review finds blocking issues, bounded repair loops fix source files without weakening tests.
 A FastAPI + dark web IDE workbench provides live tool telemetry, checkpoints/undo, and session-token + optional Docker isolation.
 
+## Demo Video
+
+- Live Web Workbench: [https://juno-ai-mw7a.onrender.com/](https://juno-ai-mw7a.onrender.com/)
+- Full Walkthrough & Web Workbench Demo: [Watch Video](https://drive.google.com/file/d/1k24Pmb7R5rhFM6EtIa4FC3bxytnrvPNn/view?usp=drive_link)
+
 ```mermaid
 flowchart LR
     Prompt([Prompt]) --> S1["1. Analyst<br/>01_requirements.md"]
@@ -21,7 +26,7 @@ flowchart LR
     S6 -->|"Clean"| Output([Verified Codebase])
 ```
 
-> **Demo Video:** _[Add Project 2 Demo Video link here]_ · **Desktop UI:** Designed for viewports `>= 900px`.
+> **Desktop UI:** Designed for viewports `>= 900px`.
 
 ---
 
@@ -140,8 +145,3 @@ python -m unittest discover -s tests -v
 ```
 
 Automated CI runs `ruff check .` (configured via [`pyproject.toml`](pyproject.toml)) and `coverage` + `unittest` on both `ubuntu-latest` and `windows-latest` across Python 3.11 and 3.12 via [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
-
-## Live Demo & Video Walkthrough
-
-* **Live Web Application:** [https://juno-ai-mw7a.onrender.com/](https://juno-ai-mw7a.onrender.com/)
-* **Video Demonstration:** [Watch Full Demo Video on Google Drive](https://drive.google.com/file/d/1k24Pmb7R5rhFM6EtIa4FC3bxytnrvPNn/view?usp=drive_link)
