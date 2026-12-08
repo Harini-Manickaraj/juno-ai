@@ -30,9 +30,11 @@ tools.load_app_env()
 
 import pipeline.orchestrator  # noqa: E402
 from pipeline.orchestrator import STAGE_ORDER, run_software_factory  # noqa: E402
-
 ALLOWED_LOCAL_HOSTNAMES = {"127.0.0.1", "localhost", "::1"}
+RENDER_HOST = os.getenv("RENDER_EXTERNAL_HOSTNAME", "").strip().lower()
 ALLOWED_HOST_NAMES = {"127.0.0.1", "localhost", "[::1]", "testserver"}
+if RENDER_HOST:
+    ALLOWED_HOST_NAMES.add(RENDER_HOST)
 ALLOWED_SAVE_EXTENSIONS = {".py", ".html", ".css", ".js", ".md", ".json", ".csv", ".txt"}
 TERMINAL_TIMEOUT_SEC = 60
 COMMAND_APPROVAL_TIMEOUT_SEC = 300
@@ -62,6 +64,7 @@ async def _lifespan(_app: FastAPI):
 
 app = FastAPI(title="Juno AI — Agentic SDLC Workbench", lifespan=_lifespan)
 
+
 def _parse_host_header(host_header: Optional[str]) -> Optional[tuple[str, Optional[int]]]:
     """Parse an HTTP Host header into (normalized_hostname, port) or None if invalid."""
     raw = (host_header or "").strip()
@@ -89,16 +92,18 @@ def _parse_host_header(host_header: Optional[str]) -> Optional[tuple[str, Option
 
 
 def _is_allowed_host(host_header: Optional[str]) -> bool:
-    """Return True if the Host header targets localhost/loopback or Starlette testserver."""
+    """Return True if the Host header targets localhost/loopback, Starlette testserver, or Render."""
     parsed = _parse_host_header(host_header)
     if parsed is None:
         return False
     hostname, _ = parsed
-    return hostname in ALLOWED_LOCAL_HOSTNAMES or hostname == "testserver"
+    if hostname in ALLOWED_LOCAL_HOSTNAMES or hostname == "testserver":
+        return True
+    return bool(RENDER_HOST and hostname == RENDER_HOST)
 
 
 def _is_allowed_origin(origin: Optional[str], host_header: Optional[str]) -> bool:
-    """Accept localhost/loopback HTTP origins only when hostname and port match the Host header."""
+    """Accept localhost/loopback HTTP origins or matching Render HTTPS origin."""
     if origin is None:
         return True
     raw_origin = origin.strip()
@@ -110,8 +115,7 @@ def _is_allowed_origin(origin: Optional[str], host_header: Optional[str]) -> boo
     except ValueError:
         return False
     if (
-        parsed_origin.scheme.lower() != "http"
-        or not parsed_origin.hostname
+        not parsed_origin.hostname
         or parsed_origin.path not in ("", "/")
         or parsed_origin.params
         or parsed_origin.query
@@ -121,14 +125,19 @@ def _is_allowed_origin(origin: Optional[str], host_header: Optional[str]) -> boo
     ):
         return False
 
+    origin_scheme = parsed_origin.scheme.lower()
     origin_host = parsed_origin.hostname.lower()
-    if origin_host not in ALLOWED_LOCAL_HOSTNAMES:
-        return False
 
     parsed_host = _parse_host_header(host_header)
     if parsed_host is None:
         return False
     req_hostname, req_port = parsed_host
+
+    if RENDER_HOST and req_hostname == RENDER_HOST:
+        return origin_scheme == "https" and origin_host == RENDER_HOST and origin_port in (None, 443)
+
+    if origin_scheme != "http" or origin_host not in ALLOWED_LOCAL_HOSTNAMES:
+        return False
 
     if req_hostname == "testserver":
         return origin_host in {"127.0.0.1", "localhost"} and (origin_port or 80) == 8000
@@ -136,9 +145,12 @@ def _is_allowed_origin(origin: Optional[str], host_header: Optional[str]) -> boo
     return origin_host == req_hostname and (origin_port or 80) == (req_port or 80)
 
 
-# Restrict CORS to localhost origins only — no wildcard
+_cors_origins = [f"https://{RENDER_HOST}"] if RENDER_HOST else []
+
+# Restrict CORS to localhost origins (plus Render external hostname when deployed)
 app.add_middleware(
     CORSMiddleware,
+    allow_origins=_cors_origins,
     allow_origin_regex=r"^http://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$",
     allow_credentials=False,
     allow_methods=["GET", "POST"],
@@ -148,9 +160,8 @@ app.add_middleware(
 # Restrict Host header across HTTP and WebSocket connections
 app.add_middleware(
     TrustedHostMiddleware,
-    allowed_hosts=["127.0.0.1", "localhost", "[::1]", "testserver"],
+    allowed_hosts=list(ALLOWED_HOST_NAMES),
 )
-
 
 @app.middleware("http")
 async def security_headers_middleware(request: Request, call_next):
