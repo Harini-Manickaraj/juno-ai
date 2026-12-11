@@ -3165,5 +3165,202 @@ class TestBenchmarkInfraErrors(unittest.TestCase):
         self.assertIn("n/a", summarize_task_runs([rec])[0]["pass_rate"])
 
 
+class TestWorkspaceBranchExport(unittest.TestCase):
+    """Tests for Phase 1 Git branch export in tools.export_workspace_to_branch."""
+
+    def setUp(self):
+        self._orig_workspace_dir = tools.WORKSPACE_DIR
+        self._temp_ws = Path(tempfile.mkdtemp(prefix="juno_export_ws_")).resolve()
+        self._temp_repo = Path(tempfile.mkdtemp(prefix="juno_export_repo_")).resolve()
+        tools.WORKSPACE_DIR = self._temp_ws
+
+        # Initialize a real target Git repo with an initial commit on 'main'
+        self._git(self._temp_repo, "init", "-b", "main")
+        self._git(self._temp_repo, "config", "user.name", "Repo Owner")
+        self._git(self._temp_repo, "config", "user.email", "owner@example.com")
+        (self._temp_repo / "base.txt").write_text("base\n", encoding="utf-8")
+        self._git(self._temp_repo, "add", "base.txt")
+        self._git(self._temp_repo, "commit", "-m", "chore: initial commit")
+
+    def tearDown(self):
+        tools.WORKSPACE_DIR = self._orig_workspace_dir
+        shutil.rmtree(self._temp_ws, onerror=tools._rm_readonly)
+        shutil.rmtree(self._temp_repo, onerror=tools._rm_readonly)
+
+    @staticmethod
+    def _git(repo: Path, *args: str):
+        import subprocess as _sp
+        return _sp.run(
+            ["git", *args],
+            cwd=str(repo),
+            stdin=_sp.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+
+    def _populate_workspace(self, review_content: str | None = None) -> None:
+        tools.write_file("calc.py", "def add(a, b):\n    return a + b\n")
+        tools.write_file("sub/helper.py", "VALUE = 42\n")
+        (self._temp_ws / "__pycache__").mkdir(exist_ok=True)
+        (self._temp_ws / "__pycache__" / "calc.cpython-312.pyc").write_bytes(b"\x00\x01")
+        (self._temp_ws / ".env").write_text("SECRET=do_not_export\n", encoding="utf-8")
+        factory_dir = self._temp_ws / ".factory"
+        factory_dir.mkdir(exist_ok=True)
+        (factory_dir / "01_requirements.md").write_text("# Requirements\nFR-1\n", encoding="utf-8")
+        (factory_dir / "02_architecture.md").write_text("# Architecture\n", encoding="utf-8")
+        (factory_dir / "05_traceability.md").write_text("# Traceability\n", encoding="utf-8")
+        if review_content is not None:
+            (factory_dir / "06_review.md").write_text(review_content, encoding="utf-8")
+
+    def test_branch_name_validation(self):
+        self._populate_workspace()
+        for bad in ("", "   ", "-leading", "feat..bad", "has space", "/lead", "trail/", "a//b", "a.lock", "HEAD"):
+            res = tools.export_workspace_to_branch(bad, target_repo_dir=self._temp_repo)
+            self.assertFalse(res["ok"], f"Expected invalid branch name {bad!r} to fail")
+            self.assertIn("error", res)
+
+    def test_review_gate_blocks_changes_requested_unless_forced(self):
+        self._populate_workspace("## Blocking Findings\n- [BLOCKING] Bug\n\n## Verdict\nCHANGES_REQUESTED\n")
+        blocked = tools.export_workspace_to_branch("feat/blocked", target_repo_dir=self._temp_repo)
+        self.assertFalse(blocked["ok"])
+        self.assertIn("CHANGES_REQUESTED", blocked["error"])
+
+        # Force override succeeds
+        forced = tools.export_workspace_to_branch(
+            "feat/forced",
+            target_repo_dir=self._temp_repo,
+            force=True,
+        )
+        self.assertTrue(forced["ok"], forced)
+        self.assertEqual(forced["branch"], "feat/forced")
+
+    def test_dirty_target_repo_aborts(self):
+        self._populate_workspace("## Blocking Findings\nNone.\n\n## Verdict\nAPPROVE\n")
+        (self._temp_repo / "dirty.txt").write_text("uncommitted", encoding="utf-8")
+        res = tools.export_workspace_to_branch("feat/dirty-check", target_repo_dir=self._temp_repo)
+        self.assertFalse(res["ok"])
+        self.assertIn("not clean", res["error"].lower())
+
+    def test_non_git_target_repo_aborts(self):
+        self._populate_workspace()
+        non_git = Path(tempfile.mkdtemp(prefix="juno_nongit_")).resolve()
+        try:
+            res = tools.export_workspace_to_branch("feat/non-git", target_repo_dir=non_git)
+            self.assertFalse(res["ok"])
+            self.assertIn("not a git repository", res["error"].lower())
+        finally:
+            shutil.rmtree(non_git, onerror=tools._rm_readonly)
+
+    def test_export_commit_governance_and_checkout_restoration(self):
+        self._populate_workspace("## Blocking Findings\nNone.\n\n## Verdict\nAPPROVE\n")
+        ws_head_before = tools.get_head_commit()
+        self.assertIsNotNone(ws_head_before)
+
+        res = tools.export_workspace_to_branch(
+            "feat/juno_v1.0",
+            target_repo_dir=self._temp_repo,
+            include_governance=True,
+        )
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["branch"], "feat/juno_v1.0")
+        self.assertFalse(res["pushed"])
+        self.assertIsNone(res["pr_url"])
+        self.assertEqual(
+            res["files_exported"],
+            [
+                "calc.py",
+                "docs/juno-export/feat/juno_v1.0/01_requirements.md",
+                "docs/juno-export/feat/juno_v1.0/05_traceability.md",
+                "docs/juno-export/feat/juno_v1.0/06_review.md",
+                "sub/helper.py",
+            ],
+        )
+
+        # Target repo must be switched back to original branch ('main') with clean working tree
+        cur_branch = self._git(self._temp_repo, "symbolic-ref", "--short", "HEAD").stdout.strip()
+        self.assertEqual(cur_branch, "main")
+        self.assertEqual(self._git(self._temp_repo, "status", "--porcelain").stdout.strip(), "")
+        self.assertFalse((self._temp_repo / "calc.py").exists())
+
+        # Verify commit exists on feat/juno_v1.0 with default message and excluded files absent
+        branch_sha = self._git(self._temp_repo, "rev-parse", "feat/juno_v1.0").stdout.strip()
+        self.assertEqual(res["commit_sha"], branch_sha)
+        msg = self._git(self._temp_repo, "log", "-1", "--pretty=%s", "feat/juno_v1.0").stdout.strip()
+        self.assertEqual(msg, "feat(juno-ai): export verified workspace build")
+        tree_files = set(
+            self._git(self._temp_repo, "ls-tree", "-r", "--name-only", "feat/juno_v1.0").stdout.splitlines()
+        )
+        self.assertIn("calc.py", tree_files)
+        self.assertIn("sub/helper.py", tree_files)
+        self.assertIn("docs/juno-export/feat/juno_v1.0/01_requirements.md", tree_files)
+        self.assertNotIn(".env", tree_files)
+        self.assertNotIn(".factory/02_architecture.md", tree_files)
+        self.assertFalse(any("__pycache__" in f or f.startswith(".git") for f in tree_files))
+
+        # Workspace isolated git remains untouched
+        self.assertEqual(tools.get_head_commit(), ws_head_before)
+
+        # Export with include_governance=False omits governance files
+        res_no_gov = tools.export_workspace_to_branch(
+            "feat/no-gov",
+            commit_message="custom export message",
+            target_repo_dir=self._temp_repo,
+            include_governance=False,
+        )
+        self.assertTrue(res_no_gov["ok"], res_no_gov)
+        self.assertEqual(res_no_gov["files_exported"], ["calc.py", "sub/helper.py"])
+        msg2 = self._git(self._temp_repo, "log", "-1", "--pretty=%s", "feat/no-gov").stdout.strip()
+        self.assertEqual(msg2, "custom export message")
+
+    def test_push_to_bare_remote_and_push_failure_restores_branch(self):
+        import subprocess as _sp
+
+        self._populate_workspace("## Blocking Findings\nNone.\n\n## Verdict\nAPPROVE\n")
+
+        # Missing origin remote fails push, but still restores original branch
+        fail_res = tools.export_workspace_to_branch(
+            "feat/push-fail",
+            target_repo_dir=self._temp_repo,
+            push=True,
+        )
+        self.assertFalse(fail_res["ok"])
+        self.assertIn("git push failed", fail_res["error"])
+        self.assertEqual(
+            self._git(self._temp_repo, "symbolic-ref", "--short", "HEAD").stdout.strip(),
+            "main",
+        )
+
+        # Intercept only the `push` invocation to avoid Windows sandbox MSYS sh.exe restrictions
+        # on local filesystem remotes while running all real git branch/commit/checkout steps.
+        real_target_git = tools._target_git
+        push_calls: list[tuple[Path, tuple[str, ...]]] = []
+
+        def fake_target_git(repo_dir: Path, *args: str):
+            if args and args[0] == "push":
+                push_calls.append((repo_dir, args))
+                return _sp.CompletedProcess(args=["git", *args], returncode=0, stdout="", stderr="")
+            return real_target_git(repo_dir, *args)
+
+        with patch("tools._target_git", side_effect=fake_target_git):
+            ok_res = tools.export_workspace_to_branch(
+                "feat/push-ok",
+                target_repo_dir=self._temp_repo,
+                push=True,
+            )
+        self.assertTrue(ok_res["ok"], ok_res)
+        self.assertTrue(ok_res["pushed"])
+        self.assertEqual(len(push_calls), 1)
+        self.assertEqual(push_calls[0][1], ("push", "-u", "origin", "feat/push-ok"))
+        self.assertEqual(
+            ok_res["commit_sha"],
+            self._git(self._temp_repo, "rev-parse", "feat/push-ok").stdout.strip(),
+        )
+        self.assertEqual(
+            self._git(self._temp_repo, "symbolic-ref", "--short", "HEAD").stdout.strip(),
+            "main",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from typing import Optional
 
 from dotenv import load_dotenv
 from rich.console import Console
@@ -503,6 +504,316 @@ def rollback_to_commit(commit_hash: str, exclude_factory: bool = True) -> str:
         clean_args.extend(["-e", ".factory/", "-e", ".factory"])
     _git(*clean_args)
     return f"Rolled back workspace to commit {commit_hash[:12]}"
+
+
+_SAFE_BRANCH_NAME_RE = re.compile(r"^[a-zA-Z0-9._/-]+$")
+_EXPORT_SKIP_DIRS = frozenset({".git", "__pycache__", ".pytest_cache"})
+_EXPORT_GOVERNANCE_FILES = (
+    ".factory/01_requirements.md",
+    ".factory/05_traceability.md",
+    ".factory/06_review.md",
+)
+_GIT_OVERRIDE_ENV_KEYS = frozenset({
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+})
+
+
+def _validate_export_branch_name(branch_name: str) -> str | None:
+    """Return an error message if `branch_name` is not a safe Git branch ref, else None."""
+    if not isinstance(branch_name, str) or not branch_name:
+        return "Invalid branch name: branch_name must be a non-empty string."
+    if any(ch.isspace() for ch in branch_name):
+        return f"Invalid branch name '{branch_name}': spaces/whitespace are not allowed."
+    if branch_name.startswith("-"):
+        return f"Invalid branch name '{branch_name}': leading '-' is not allowed."
+    if ".." in branch_name:
+        return f"Invalid branch name '{branch_name}': '..' is not allowed."
+    if not _SAFE_BRANCH_NAME_RE.fullmatch(branch_name):
+        return (
+            f"Invalid branch name '{branch_name}': only [a-zA-Z0-9._/-] characters are allowed."
+        )
+    if branch_name.startswith("/") or branch_name.endswith("/") or "//" in branch_name:
+        return f"Invalid branch name '{branch_name}': malformed '/' path segment."
+    if branch_name in {"HEAD", "@"}:
+        return f"Invalid branch name '{branch_name}': reserved ref name."
+    for segment in branch_name.split("/"):
+        if segment.startswith(".") or segment.endswith(".") or segment.endswith(".lock"):
+            return f"Invalid branch name '{branch_name}': invalid ref segment '{segment}'."
+    return None
+
+
+def _review_has_blocking_findings(review_text: str) -> bool:
+    """Return True if .factory/06_review.md reports blocking findings or requests changes."""
+    cleaned = (review_text or "").strip()
+    if not cleaned:
+        return False
+    if re.search(
+        r"^\s*[-*]?\s*(?:\[BLOCKING\]|BLOCKING\s*:|Severity\s*:\s*Blocking)\b",
+        cleaned,
+        re.IGNORECASE | re.MULTILINE,
+    ):
+        return True
+    if re.search(r"\bCHANGES_REQUESTED\b", cleaned):
+        return True
+    section_match = re.search(
+        r"^##\s+Blocking Findings\b(.*?)(?:^##\s+|\Z)",
+        cleaned,
+        re.IGNORECASE | re.MULTILINE | re.DOTALL,
+    )
+    if section_match:
+        body = section_match.group(1).strip()
+        stripped = re.sub(r"^[-*]\s*", "", body).strip().rstrip(".").lower()
+        if stripped and stripped not in {"none", "n/a", "(none)", "no blocking findings"}:
+            return True
+    return False
+
+
+def _target_git(repo_dir: Path, *args: str) -> subprocess.CompletedProcess:
+    """Run git against `repo_dir` without inheriting workspace GIT_DIR/GIT_WORK_TREE overrides."""
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k.upper() not in _GIT_OVERRIDE_ENV_KEYS
+    }
+    return subprocess.run(
+        ["git", *args],
+        cwd=str(repo_dir),
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+    )
+
+
+def _collect_workspace_export_files(
+    ws_root: Path,
+    branch_name: str,
+    include_governance: bool,
+) -> list[tuple[Path, str]]:
+    """Collect `(source_path, target_rel_posix)` pairs from `ws_root` for branch export."""
+    by_dest: dict[str, Path] = {}
+    for root, dirs, files in os.walk(ws_root):
+        root_path = Path(root)
+        dirs[:] = sorted(
+            d
+            for d in dirs
+            if d not in _EXPORT_SKIP_DIRS
+            and not (d == ".factory" and root_path == ws_root)
+            and not (root_path / d).is_symlink()
+        )
+        for fname in sorted(files):
+            src = root_path / fname
+            if src.is_symlink() or _is_env_name(fname) or fname.endswith((".pyc", ".pyo")):
+                continue
+            rel_posix = src.relative_to(ws_root).as_posix()
+            by_dest[rel_posix] = src
+
+    if include_governance:
+        gov_base = Path("docs") / "juno-export" / branch_name
+        for gov_rel in _EXPORT_GOVERNANCE_FILES:
+            src = ws_root / gov_rel
+            if src.is_file() and not src.is_symlink():
+                dest_rel = (gov_base / src.name).as_posix()
+                by_dest[dest_rel] = src
+
+    return [(by_dest[dest_rel], dest_rel) for dest_rel in sorted(by_dest)]
+
+
+def export_workspace_to_branch(
+    branch_name: str,
+    commit_message: str = "",
+    target_repo_dir: Optional[Path] = None,
+    include_governance: bool = True,
+    push: bool = False,
+    force: bool = False,
+) -> dict[str, object]:
+    """Export verified workspace files into a branch of `target_repo_dir` without disturbing workspace/.git."""
+    branch_err = _validate_export_branch_name(branch_name)
+    if branch_err:
+        return {"ok": False, "error": branch_err}
+
+    commit_msg = (commit_message or "").strip() or "feat(juno-ai): export verified workspace build"
+
+    ws_root = WORKSPACE_DIR.resolve()
+    if not ws_root.is_dir():
+        return {"ok": False, "error": f"Workspace directory does not exist: '{ws_root}'."}
+
+    review_path = ws_root / ".factory" / "06_review.md"
+    if not force and review_path.is_file():
+        review_text = review_path.read_text(encoding="utf-8", errors="replace")
+        if _review_has_blocking_findings(review_text):
+            return {
+                "ok": False,
+                "error": (
+                    "Export blocked: .factory/06_review.md contains CHANGES_REQUESTED or "
+                    "blocking findings. Resolve them or pass force=True to override."
+                ),
+            }
+
+    export_pairs = _collect_workspace_export_files(
+        ws_root=ws_root,
+        branch_name=branch_name,
+        include_governance=include_governance,
+    )
+    if not export_pairs:
+        return {"ok": False, "error": "No exportable files found in workspace."}
+
+    repo_dir = (Path(__file__).resolve().parent if target_repo_dir is None else Path(target_repo_dir)).resolve()
+    if not repo_dir.is_dir():
+        return {"ok": False, "error": f"Target repository directory does not exist: '{repo_dir}'."}
+    if repo_dir == ws_root or repo_dir.is_relative_to(ws_root):
+        return {
+            "ok": False,
+            "error": "Target repository directory cannot be inside the isolated workspace.",
+        }
+
+    inside_res = _target_git(repo_dir, "rev-parse", "--is-inside-work-tree")
+    if inside_res.returncode != 0 or inside_res.stdout.strip() != "true":
+        return {"ok": False, "error": f"Target directory is not a Git repository: '{repo_dir}'."}
+
+    top_res = _target_git(repo_dir, "rev-parse", "--show-toplevel")
+    if top_res.returncode != 0 or not top_res.stdout.strip():
+        return {"ok": False, "error": f"Unable to determine Git top-level for '{repo_dir}'."}
+    if os.path.normcase(str(Path(top_res.stdout.strip()).resolve())) != os.path.normcase(str(repo_dir)):
+        return {
+            "ok": False,
+            "error": f"Target path '{repo_dir}' must be the root of a Git repository.",
+        }
+
+    head_verify = _target_git(repo_dir, "rev-parse", "--verify", "HEAD")
+    if head_verify.returncode != 0:
+        return {
+            "ok": False,
+            "error": "Target repository has no commits yet (unborn HEAD); create an initial commit first.",
+        }
+
+    status_res = _target_git(repo_dir, "status", "--porcelain")
+    if status_res.returncode != 0:
+        return {
+            "ok": False,
+            "error": f"Failed to inspect target repository status: {status_res.stderr.strip()}",
+        }
+    if status_res.stdout.strip():
+        return {
+            "ok": False,
+            "error": (
+                "Target repository working tree is not clean. Commit or stash local changes "
+                "before exporting."
+            ),
+        }
+
+    orig_branch_res = _target_git(repo_dir, "symbolic-ref", "--short", "HEAD")
+    if orig_branch_res.returncode == 0 and orig_branch_res.stdout.strip():
+        original_ref = orig_branch_res.stdout.strip()
+    else:
+        original_ref = head_verify.stdout.strip()
+
+    branch_exists = (
+        _target_git(repo_dir, "show-ref", "--verify", "--quiet", f"refs/heads/{branch_name}").returncode
+        == 0
+    )
+    created_new_branch = False
+    switched_branch = False
+    copied_any = False
+    committed = False
+
+    try:
+        if branch_exists:
+            if original_ref != branch_name:
+                co_res = _target_git(repo_dir, "checkout", branch_name)
+                if co_res.returncode != 0:
+                    return {
+                        "ok": False,
+                        "error": f"Failed to checkout branch '{branch_name}': {co_res.stderr.strip()}",
+                    }
+                switched_branch = True
+        else:
+            co_res = _target_git(repo_dir, "checkout", "-b", branch_name)
+            if co_res.returncode != 0:
+                return {
+                    "ok": False,
+                    "error": f"Failed to create branch '{branch_name}': {co_res.stderr.strip()}",
+                }
+            created_new_branch = True
+            switched_branch = True
+
+        files_exported: list[str] = []
+        for src_path, dest_rel in export_pairs:
+            dest_path = (repo_dir / dest_rel).resolve()
+            if not dest_path.is_relative_to(repo_dir):
+                return {"ok": False, "error": f"Unsafe export destination path '{dest_rel}'."}
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src_path, dest_path)
+            copied_any = True
+            files_exported.append(dest_rel)
+
+        add_res = _target_git(repo_dir, "add", "-A")
+        if add_res.returncode != 0:
+            return {
+                "ok": False,
+                "error": f"Failed to stage exported files: {add_res.stderr.strip()}",
+            }
+
+        commit_args: list[str] = []
+        has_name = bool(_target_git(repo_dir, "config", "user.name").stdout.strip())
+        has_email = bool(_target_git(repo_dir, "config", "user.email").stdout.strip())
+        if not has_name:
+            commit_args.extend(["-c", "user.name=Juno Agent"])
+        if not has_email:
+            commit_args.extend(["-c", "user.email=agent@juno.local"])
+        commit_args.extend(["commit", "-m", commit_msg])
+
+        diff_cached = _target_git(repo_dir, "diff", "--cached", "--quiet")
+        if diff_cached.returncode == 0:
+            commit_args.append("--allow-empty")
+
+        commit_res = _target_git(repo_dir, *commit_args)
+        if commit_res.returncode != 0:
+            err_detail = commit_res.stderr.strip() or commit_res.stdout.strip()
+            return {"ok": False, "error": f"Failed to create export commit: {err_detail}"}
+        committed = True
+
+        sha_res = _target_git(repo_dir, "rev-parse", "HEAD")
+        if sha_res.returncode != 0 or not sha_res.stdout.strip():
+            return {"ok": False, "error": "Export commit succeeded but failed to resolve HEAD SHA."}
+        commit_sha = sha_res.stdout.strip()
+
+        pushed = False
+        if push:
+            push_res = _target_git(repo_dir, "push", "-u", "origin", branch_name)
+            if push_res.returncode != 0:
+                err_detail = push_res.stderr.strip() or push_res.stdout.strip()
+                return {
+                    "ok": False,
+                    "error": (
+                        f"Exported commit {commit_sha[:12]} to '{branch_name}', "
+                        f"but git push failed: {err_detail}"
+                    ),
+                }
+            pushed = True
+
+        return {
+            "ok": True,
+            "branch": branch_name,
+            "commit_sha": commit_sha,
+            "files_exported": files_exported,
+            "pushed": pushed,
+            "pr_url": None,
+        }
+    finally:
+        if copied_any and not committed:
+            _target_git(repo_dir, "reset", "--hard", "HEAD")
+            _target_git(repo_dir, "clean", "-fd")
+        if switched_branch and original_ref != branch_name:
+            _target_git(repo_dir, "checkout", original_ref)
+            if created_new_branch and not committed:
+                _target_git(repo_dir, "branch", "-D", branch_name)
 
 
 def list_files(directory: str = ".") -> str:
