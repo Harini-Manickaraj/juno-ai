@@ -1,0 +1,79 @@
+{
+  "benchmark": "Juno AI Single-Agent Baseline Suite",
+  "mode": "single_agent_baseline",
+  "generated_at_utc": "2026-12-14T06:29:48.074861+00:00",
+  "runs_per_task": 3,
+  "step_budget": 68,
+  "aborted_reason": "API quota/rate limit (429) - enable billing or wait for quota reset, then re-run",
+  "summary": {
+    "total_tasks": 1,
+    "total_runs": 0,
+    "infra_error_runs_excluded": 1,
+    "passed_runs": 0,
+    "pass_rate": "0/0 (0%)",
+    "median_steps": 0.0,
+    "steps_range": [
+      0.0,
+      0.0
+    ],
+    "median_tokens": 0,
+    "tokens_range": [
+      0,
+      0
+    ],
+    "median_elapsed_sec": 0.0,
+    "elapsed_sec_range": [
+      0.0,
+      0.0
+    ],
+    "self_healed_runs": 0
+  },
+  "per_task_summary": [
+    {
+      "id": 1,
+      "category": "single_module",
+      "name": "Password strength checker",
+      "module": "password_checker.py",
+      "runs": 0,
+      "infra_error_runs": 1,
+      "passed": 0,
+      "pass_rate": "n/a (API quota)",
+      "steps_median": 3.0,
+      "steps_range": [
+        3.0,
+        3.0
+      ],
+      "tokens_median": 1314,
+      "tokens_range": [
+        1314,
+        1314
+      ],
+      "elapsed_sec_median": 6.06,
+      "elapsed_sec_range": [
+        6.06,
+        6.06
+      ],
+      "self_healed_runs": 0
+    }
+  ],
+  "runs": [
+    {
+      "id": 1,
+      "run_index": 1,
+      "timestamp_utc": "2026-12-14T06:29:42.017365+00:00",
+      "category": "single_module",
+      "name": "Password strength checker",
+      "module": "password_checker.py",
+      "result": "FAIL",
+      "success": false,
+      "steps": 3,
+      "step_budget": 68,
+      "tokens": 1314,
+      "elapsed_sec": 6.06,
+      "model_used": "gemini-3.5-flash-lite",
+      "stage4_self_healing_used": false,
+      "error": "[Single-Agent Baseline] All models failed: 429 RESOURCE_EXHAUSTED. {'error': {'code': 429, 'message': 'You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://aistudio.google.com/docs/rate-limits. To monitor your current usage, head to: https://ai.dev/rate-limit. \\n* Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 20, model: gemini-3.6-flash, description: Generate content requests per day limit exceeded on Free Tier. See https://aistudio.google.com/docs/rate-limits.\\nPlease retry in 1h30m13.202941833s.', 'status': 'RESOURCE_EXHAUSTED', 'details': [{'@type': 'type.googleapis.com/google.rpc.Help', 'links': [{'description': 'Learn more about Gemini API quotas', 'url': 'https://aistudio.google.com/docs/rate-limits'}]}, {'@type': 'type.googleapis.com/google.rpc.QuotaFailure', 'violations': [{'description': 'Generate content requests per day limit exceeded on Free Tier. See https://aistudio.google.com/docs/rate-limits.', 'quotaMetric': 'generativelanguage.googleapis.com/generate_content_free_tier_requests', 'quotaId': 'GenerateRequestsPerDayPerProjectPerModel-FreeTier', 'quotaDimensions': {'model': 'gemini-3.6-flash', 'location': 'global'}, 'quotaValue': '20'}]}, {'@type': 'type.googleapis.com/google.rpc.RetryInfo', 'retryDelay': '5413s'}]}}",
+      "infra_error": true
+    }
+  ]
+}

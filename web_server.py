@@ -1,28 +1,26 @@
+"""FastAPI web workbench entrypoint, session manager, and HTTP/SSE/WebSocket routes."""
+
+from __future__ import annotations
+
 import asyncio
-import codecs
 from contextlib import asynccontextmanager
 import html as html_lib
 import json
 import logging
 import mimetypes
 import os
+from pathlib import Path
 import re
 import secrets
 import shutil
-import subprocess
 import threading
 import time
-import uuid
-from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
-from urllib.parse import urlparse
+import uuid
 
-from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.middleware.trustedhost import TrustedHostMiddleware
-from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
+from fastapi import FastAPI, HTTPException, Request, WebSocket
+from fastapi.responses import HTMLResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
 
 import tools
 
@@ -30,11 +28,38 @@ tools.load_app_env()
 
 import pipeline.orchestrator  # noqa: E402
 from pipeline.orchestrator import STAGE_ORDER, run_software_factory  # noqa: E402
-ALLOWED_LOCAL_HOSTNAMES = {"127.0.0.1", "localhost", "::1"}
-RENDER_HOST = os.getenv("RENDER_EXTERNAL_HOSTNAME", "").strip().lower()
-ALLOWED_HOST_NAMES = {"127.0.0.1", "localhost", "[::1]", "testserver"}
-if RENDER_HOST:
-    ALLOWED_HOST_NAMES.add(RENDER_HOST)
+from server.security import (  # noqa: E402
+    ALLOWED_HOST_NAMES,
+    ALLOWED_LOCAL_HOSTNAMES,
+    APP_PASSWORD_MIN_LEN,
+    AUTH_COOKIE_MAX_AGE_SEC,
+    AUTH_COOKIE_NAME,
+    AUTH_REALM,
+    HOSTED_MISCONFIG_MSG,
+    PREVIEW_CSP,
+    RENDER_HOST,
+    _AUTH_COOKIE_SECRET,
+    ApprovalDecision,
+    ExportBranchRequest,
+    FactoryRunRequest,
+    StartFactoryRequest,
+    WorkspaceFixRequest,
+    WorkspaceSaveRequest,
+    _check_request_auth,
+    _get_app_password,
+    _is_allowed_host,
+    _is_allowed_origin,
+    _is_hosted_deployment,
+    _is_hosted_misconfigured,
+    _is_https_request,
+    _parse_host_header,
+    _sign_auth_cookie,
+    _verify_auth_cookie,
+    _verify_basic_auth,
+    register_security_middlewares,
+)
+from server.terminal_ws import _find_blocked_command_pattern, handle_terminal_websocket  # noqa: E402
+
 ALLOWED_SAVE_EXTENSIONS = {".py", ".html", ".css", ".js", ".md", ".json", ".csv", ".txt"}
 TERMINAL_TIMEOUT_SEC = 60
 COMMAND_APPROVAL_TIMEOUT_SEC = 300
@@ -44,11 +69,6 @@ MAX_COMPLETED_SESSIONS = 20
 MAX_EVENT_HISTORY = 500
 MAX_PROMPT_CHARS = 8000
 SESSION_TOKEN = secrets.token_urlsafe(24)
-PREVIEW_CSP = (
-    "sandbox allow-scripts; default-src 'none'; "
-    "script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
-    "img-src data:; connect-src 'none'"
-)
 
 mimetypes.add_type("text/markdown", ".md")
 mimetypes.add_type("image/svg+xml", ".svg")
@@ -57,142 +77,19 @@ logger = logging.getLogger("juno.web_server")
 
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
+    if _is_hosted_misconfigured():
+        logger.error(HOSTED_MISCONFIG_MSG)
     if not shutil.which("git"):
         logger.warning("git executable not found on PATH; workspace checkpointing and rollback are unavailable.")
     yield
 
 
 app = FastAPI(title="Juno AI — Agentic SDLC Workbench", lifespan=_lifespan)
-
-
-def _parse_host_header(host_header: Optional[str]) -> Optional[tuple[str, Optional[int]]]:
-    """Parse an HTTP Host header into (normalized_hostname, port) or None if invalid."""
-    raw = (host_header or "").strip()
-    if not raw:
-        return None
-    try:
-        parsed = urlparse(f"http://{raw}")
-    except ValueError:
-        return None
-    if (
-        not parsed.hostname
-        or parsed.path
-        or parsed.params
-        or parsed.query
-        or parsed.fragment
-        or parsed.username is not None
-        or parsed.password is not None
-    ):
-        return None
-    try:
-        port = parsed.port
-    except ValueError:
-        return None
-    return parsed.hostname.lower(), port
-
-
-def _is_allowed_host(host_header: Optional[str]) -> bool:
-    """Return True if the Host header targets localhost/loopback, Starlette testserver, or Render."""
-    parsed = _parse_host_header(host_header)
-    if parsed is None:
-        return False
-    hostname, _ = parsed
-    if hostname in ALLOWED_LOCAL_HOSTNAMES or hostname == "testserver":
-        return True
-    return bool(RENDER_HOST and hostname == RENDER_HOST)
-
-
-def _is_allowed_origin(origin: Optional[str], host_header: Optional[str]) -> bool:
-    """Accept localhost/loopback HTTP origins or matching Render HTTPS origin."""
-    if origin is None:
-        return True
-    raw_origin = origin.strip()
-    if not raw_origin:
-        return False
-    try:
-        parsed_origin = urlparse(raw_origin)
-        origin_port = parsed_origin.port
-    except ValueError:
-        return False
-    if (
-        not parsed_origin.hostname
-        or parsed_origin.path not in ("", "/")
-        or parsed_origin.params
-        or parsed_origin.query
-        or parsed_origin.fragment
-        or parsed_origin.username is not None
-        or parsed_origin.password is not None
-    ):
-        return False
-
-    origin_scheme = parsed_origin.scheme.lower()
-    origin_host = parsed_origin.hostname.lower()
-
-    parsed_host = _parse_host_header(host_header)
-    if parsed_host is None:
-        return False
-    req_hostname, req_port = parsed_host
-
-    if RENDER_HOST and req_hostname == RENDER_HOST:
-        return origin_scheme == "https" and origin_host == RENDER_HOST and origin_port in (None, 443)
-
-    if origin_scheme != "http" or origin_host not in ALLOWED_LOCAL_HOSTNAMES:
-        return False
-
-    if req_hostname == "testserver":
-        return origin_host in {"127.0.0.1", "localhost"} and (origin_port or 80) == 8000
-
-    return origin_host == req_hostname and (origin_port or 80) == (req_port or 80)
-
-
-_cors_origins = [f"https://{RENDER_HOST}"] if RENDER_HOST else []
-
-# Restrict CORS to localhost origins (plus Render external hostname when deployed)
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=_cors_origins,
-    allow_origin_regex=r"^http://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$",
-    allow_credentials=False,
-    allow_methods=["GET", "POST"],
-    allow_headers=["Content-Type", "X-Juno-Token"],
+register_security_middlewares(
+    app,
+    get_session_token=lambda: SESSION_TOKEN,
+    get_cookie_secret=lambda: _AUTH_COOKIE_SECRET,
 )
-
-# Restrict Host header across HTTP and WebSocket connections
-app.add_middleware(
-    TrustedHostMiddleware,
-    allowed_hosts=list(ALLOWED_HOST_NAMES),
-)
-
-@app.middleware("http")
-async def security_headers_middleware(request: Request, call_next):
-    """Apply baseline security headers to main HTML and static asset responses."""
-    response = await call_next(request)
-    if request.url.path == "/" or request.url.path.startswith("/static/"):
-        response.headers.setdefault("X-Content-Type-Options", "nosniff")
-        response.headers.setdefault("X-Frame-Options", "DENY")
-        response.headers.setdefault("Referrer-Policy", "no-referrer")
-    return response
-
-
-@app.middleware("http")
-async def origin_and_host_guard(request: Request, call_next):
-    """Reject cross-origin CSRF attempts, invalid Host headers, and missing session tokens on /api/*."""
-    if request.url.path.startswith("/api/"):
-        host = request.headers.get("host")
-        if not _is_allowed_host(host):
-            return JSONResponse({"detail": "Forbidden: Invalid Host header."}, status_code=403)
-        origin = request.headers.get("origin")
-        if not _is_allowed_origin(origin, host):
-            return JSONResponse({"detail": "Forbidden: Cross-origin request blocked."}, status_code=403)
-        if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
-            provided = (request.headers.get("x-juno-token") or "").strip()
-            if not provided or not secrets.compare_digest(provided, SESSION_TOKEN):
-                return JSONResponse(
-                    {"detail": "Forbidden: Missing or invalid session token."},
-                    status_code=403,
-                )
-    return await call_next(request)
-
 
 STATIC_DIR = Path(__file__).parent / "static"
 STATIC_DIR.mkdir(exist_ok=True)
@@ -235,6 +132,7 @@ async def workspace_preview(path: str) -> Response:
         "Cache-Control": "no-store",
     }
     return Response(content=content, media_type=ctype, headers=headers)
+
 
 SESSIONS: Dict[str, Dict[str, Any]] = {}
 _SESSIONS_LOCK = threading.Lock()
@@ -316,48 +214,6 @@ def _prune_completed_sessions(max_completed: int = MAX_COMPLETED_SESSIONS) -> No
                 SESSIONS.pop(sid, None)
 
 
-class FactoryRunRequest(BaseModel):
-    prompt: str
-    auto_approve_tests: bool = False
-    iterate: bool = False
-    pause_after_spec: bool = False  # pause after Stage 2 for user spec review before Stage 3
-
-
-StartFactoryRequest = FactoryRunRequest
-
-
-class ApprovalDecision(BaseModel):
-    approved: bool
-
-
-class WorkspaceSaveRequest(BaseModel):
-    path: str
-    content: str
-
-
-class WorkspaceFixRequest(BaseModel):
-    error_output: str
-    target_file: str = ""
-
-
-class ExportBranchRequest(BaseModel):
-    branch_name: str
-    commit_message: str = ""
-    push: bool = False
-    create_pr: bool = False
-    pr_title: str = ""
-    base_branch: str = "main"
-    force: bool = False
-
-
-def _find_blocked_command_pattern(cmd: str) -> Optional[str]:
-    """Return the first matching COMMAND_DENYLIST pattern, or None if allowed."""
-    for blocked in tools.COMMAND_DENYLIST:
-        if re.search(blocked, cmd, flags=re.IGNORECASE):
-            return blocked
-    return None
-
-
 def _list_workspace_files() -> List[str]:
     ws = tools.WORKSPACE_DIR
     ws.mkdir(parents=True, exist_ok=True)
@@ -395,9 +251,21 @@ def index() -> HTMLResponse:
 
 
 @app.get("/api/health")
-def health() -> Dict[str, Any]:
+def health(request: Request) -> Dict[str, Any]:
+    expected_password = _get_app_password()
+    auth_required = bool(expected_password)
+    if auth_required:
+        authenticated, _ = _check_request_auth(
+            request.headers.get("authorization"),
+            request.cookies.get(AUTH_COOKIE_NAME),
+            expected_password,
+            secret_key=_AUTH_COOKIE_SECRET,
+        )
+        if not authenticated:
+            return {"status": "ok", "auth_required": True}
     return {
         "status": "ok",
+        "auth_required": auth_required,
         "api_key_configured": bool(os.getenv("GEMINI_API_KEY", "").strip()),
         "git_available": bool(shutil.which("git")),
         "stages": [{"key": k, "title": t} for k, t in STAGE_ORDER],
@@ -555,219 +423,14 @@ async def export_workspace_branch(req: ExportBranchRequest) -> Dict[str, Any]:
 @app.websocket("/ws/terminal")
 async def terminal_websocket(websocket: WebSocket) -> None:
     """Interactive WebSocket terminal scoped to WORKSPACE_DIR with scrubbed env and 60s timeout."""
-    host = websocket.headers.get("host")
-    origin = websocket.headers.get("origin")
-    if not _is_allowed_host(host) or not _is_allowed_origin(origin, host):
-        await websocket.close(code=1008)
-        return
-    token = (websocket.query_params.get("token") or "").strip()
-    if not token or not secrets.compare_digest(token, SESSION_TOKEN):
-        await websocket.close(code=1008)
-        return
-
-    await websocket.accept()
-    loop = asyncio.get_running_loop()
-    out_queue: asyncio.Queue[Optional[Dict[str, Any]]] = asyncio.Queue()
-
-    state: Dict[str, Any] = {
-        "proc": None,
-        "started_at": 0.0,
-        "last_activity": 0.0,
-        "timed_out": False,
-    }
-
-    def enqueue(payload: Optional[Dict[str, Any]]) -> None:
-        try:
-            loop.call_soon_threadsafe(out_queue.put_nowait, payload)
-        except RuntimeError:
-            pass
-
-    async def sender_loop() -> None:
-        try:
-            while True:
-                item = await out_queue.get()
-                if item is None:
-                    break
-                await websocket.send_json(item)
-        except (WebSocketDisconnect, RuntimeError):
-            pass
-
-    async def timeout_watcher() -> None:
-        try:
-            while True:
-                await asyncio.sleep(0.5)
-                proc = state["proc"]
-                timeout_sec = tools.get_command_timeout(TERMINAL_TIMEOUT_SEC)
-                if proc is not None and proc.poll() is None and not state["timed_out"]:
-                    now = time.monotonic()
-                    if (now - state["started_at"] >= timeout_sec) or (
-                        now - state["last_activity"] >= timeout_sec
-                    ):
-                        state["timed_out"] = True
-                        await out_queue.put({
-                            "type": "output",
-                            "data": f"\n[Process timed out after {timeout_sec}s]\n",
-                        })
-                        await asyncio.to_thread(tools._kill_process_tree, proc)
-        except asyncio.CancelledError:
-            pass
-
-    def read_stdout(proc: subprocess.Popen) -> None:
-        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-        fd = proc.stdout.fileno() if proc.stdout else None
-        try:
-            if fd is not None:
-                while True:
-                    chunk = os.read(fd, 4096)
-                    if not chunk:
-                        break
-                    text = decoder.decode(chunk, final=False)
-                    if text:
-                        state["last_activity"] = time.monotonic()
-                        enqueue({"type": "output", "data": text})
-                tail = decoder.decode(b"", final=True)
-                if tail:
-                    enqueue({"type": "output", "data": tail})
-        except OSError:
-            pass
-        finally:
-            if proc.stdout:
-                try:
-                    proc.stdout.close()
-                except OSError:
-                    pass
-            if proc.stdin:
-                try:
-                    proc.stdin.close()
-                except OSError:
-                    pass
-            code = proc.wait()
-            if state["timed_out"]:
-                code = -1
-            if state["proc"] is proc:
-                state["proc"] = None
-            enqueue({"type": "exit", "code": code})
-
-    sender_task = asyncio.create_task(sender_loop())
-    watcher_task = asyncio.create_task(timeout_watcher())
-
-    try:
-        while True:
-            try:
-                raw = await websocket.receive_text()
-            except WebSocketDisconnect:
-                break
-
-            try:
-                msg = json.loads(raw)
-            except json.JSONDecodeError:
-                await out_queue.put({"type": "output", "data": "Error: Invalid JSON frame.\n"})
-                continue
-
-            if not isinstance(msg, dict):
-                await out_queue.put({"type": "output", "data": "Error: JSON frame must be an object.\n"})
-                continue
-
-            msg_type = msg.get("type")
-            if msg_type == "start":
-                if _is_factory_busy():
-                    await out_queue.put({
-                        "type": "output",
-                        "data": "Error: Cannot start terminal command while a factory pipeline or quick-fix is active.\n",
-                    })
-                    await out_queue.put({"type": "exit", "code": -1})
-                    continue
-
-                active = state["proc"]
-                if active is not None and active.poll() is None:
-                    await out_queue.put({
-                        "type": "output",
-                        "data": "Error: A process is already running on this connection.\n",
-                    })
-                    continue
-
-                cmd = str(msg.get("command", "")).strip()
-                if not cmd:
-                    await out_queue.put({"type": "output", "data": "Error: Command cannot be empty.\n"})
-                    await out_queue.put({"type": "exit", "code": -1})
-                    continue
-
-                blocked = _find_blocked_command_pattern(cmd)
-                if blocked:
-                    await out_queue.put({
-                        "type": "output",
-                        "data": f"Security Error: Command blocked by denylist policy (matched `{blocked}`).\n",
-                    })
-                    await out_queue.put({"type": "exit", "code": -1})
-                    continue
-
-                tools.WORKSPACE_DIR.mkdir(parents=True, exist_ok=True)
-                safe_env = tools._make_safe_env()
-                safe_env["PYTHONUNBUFFERED"] = "1"
-
-                term_target: Any = cmd
-                term_shell = True
-                if tools.is_docker_sandbox_enabled():
-                    docker_args, fallback_msg = tools.build_docker_command(cmd, interactive=True)
-                    if docker_args:
-                        term_target = docker_args
-                        term_shell = False
-                    elif fallback_msg:
-                        logger.warning(fallback_msg)
-                        await out_queue.put({"type": "output", "data": f"{fallback_msg}\n"})
-
-                popen_kwargs: Dict[str, Any] = {
-                    "shell": term_shell,
-                    "cwd": str(tools.WORKSPACE_DIR),
-                    "stdin": subprocess.PIPE,
-                    "stdout": subprocess.PIPE,
-                    "stderr": subprocess.STDOUT,
-                    "bufsize": 0,
-                    "env": safe_env,
-                }
-                if os.name == "nt":
-                    popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
-                else:
-                    popen_kwargs["start_new_session"] = True
-
-                try:
-                    proc = subprocess.Popen(term_target, **popen_kwargs)
-                except Exception as exc:
-                    await out_queue.put({"type": "output", "data": f"Error starting command: {exc}\n"})
-                    await out_queue.put({"type": "exit", "code": -1})
-                    continue
-
-                now = time.monotonic()
-                state["proc"] = proc
-                state["started_at"] = now
-                state["last_activity"] = now
-                state["timed_out"] = False
-                threading.Thread(target=read_stdout, args=(proc,), daemon=True).start()
-
-            elif msg_type == "stdin":
-                proc = state["proc"]
-                data = str(msg.get("data", ""))
-                if proc is not None and proc.poll() is None and proc.stdin is not None:
-                    try:
-                        proc.stdin.write(data.encode("utf-8"))
-                        proc.stdin.flush()
-                        state["last_activity"] = time.monotonic()
-                    except (BrokenPipeError, OSError, ValueError):
-                        pass
-
-            elif msg_type == "stop":
-                proc = state["proc"]
-                if proc is not None and proc.poll() is None:
-                    await asyncio.to_thread(tools._kill_process_tree, proc)
-
-    finally:
-        watcher_task.cancel()
-        proc = state["proc"]
-        if proc is not None and proc.poll() is None:
-            tools._kill_process_tree(proc)
-        enqueue(None)
-        sender_task.cancel()
-        await asyncio.gather(watcher_task, sender_task, return_exceptions=True)
+    await handle_terminal_websocket(
+        websocket,
+        is_factory_busy=_is_factory_busy,
+        session_token=SESSION_TOKEN,
+        default_timeout_sec=TERMINAL_TIMEOUT_SEC,
+        cookie_secret=_AUTH_COOKIE_SECRET,
+        log=logger,
+    )
 
 
 @app.post("/api/factory/start")
@@ -1107,3 +770,75 @@ async def stream_factory(session_id: str, token: str = "", last_index: int = -1)
             "X-Accel-Buffering": "no",
         },
     )
+
+
+__all__ = [
+    "ALLOWED_HOST_NAMES",
+    "ALLOWED_LOCAL_HOSTNAMES",
+    "ALLOWED_SAVE_EXTENSIONS",
+    "APP_PASSWORD_MIN_LEN",
+    "AUTH_COOKIE_MAX_AGE_SEC",
+    "AUTH_COOKIE_NAME",
+    "AUTH_REALM",
+    "ApprovalDecision",
+    "COMMAND_APPROVAL_TIMEOUT_SEC",
+    "ExportBranchRequest",
+    "FactoryRunRequest",
+    "HOSTED_MISCONFIG_MSG",
+    "MAX_COMPLETED_SESSIONS",
+    "MAX_EVENT_HISTORY",
+    "MAX_PROMPT_CHARS",
+    "PREVIEW_CSP",
+    "RENDER_HOST",
+    "SESSIONS",
+    "SESSION_STALE_TIMEOUT_SEC",
+    "SESSION_TOKEN",
+    "SPEC_APPROVAL_TIMEOUT_SEC",
+    "STATIC_DIR",
+    "StartFactoryRequest",
+    "TERMINAL_TIMEOUT_SEC",
+    "WorkspaceFixRequest",
+    "WorkspaceSaveRequest",
+    "_AUTH_COOKIE_SECRET",
+    "_FIX_LOCK",
+    "_SESSIONS_LOCK",
+    "_check_request_auth",
+    "_clear_workspace_sync",
+    "_expire_stale_sessions_locked",
+    "_find_blocked_command_pattern",
+    "_get_app_password",
+    "_is_allowed_host",
+    "_is_allowed_origin",
+    "_is_factory_busy",
+    "_is_hosted_deployment",
+    "_is_hosted_misconfigured",
+    "_is_https_request",
+    "_list_workspace_files",
+    "_notify_expired_sessions",
+    "_parse_host_header",
+    "_prune_completed_sessions",
+    "_require_factory_idle",
+    "_sign_auth_cookie",
+    "_verify_auth_cookie",
+    "_verify_basic_auth",
+    "app",
+    "approve_command",
+    "export_workspace_branch",
+    "fix_workspace",
+    "force_reset_factory",
+    "get_active_factory",
+    "get_diff",
+    "get_file",
+    "get_workspace",
+    "health",
+    "index",
+    "logger",
+    "reset_workspace",
+    "save_workspace_file",
+    "start_factory",
+    "stop_factory",
+    "stream_factory",
+    "terminal_websocket",
+    "undo_checkpoint",
+    "workspace_preview",
+]

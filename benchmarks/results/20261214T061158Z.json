@@ -1,0 +1,1054 @@
+{
+  "benchmark": "Juno AI End-to-End SDLC Benchmark Suite",
+  "mode": "factory",
+  "generated_at_utc": "2026-12-14T06:24:28.888183+00:00",
+  "runs_per_task": 3,
+  "aborted_reason": "API quota/rate limit (429) - enable billing or wait for quota reset, then re-run",
+  "summary": {
+    "total_tasks": 4,
+    "total_runs": 9,
+    "infra_error_runs_excluded": 1,
+    "passed_runs": 8,
+    "pass_rate": "8/9 (89%)",
+    "median_steps": 25.0,
+    "steps_range": [
+      23.0,
+      35.0
+    ],
+    "median_tokens": 94033,
+    "tokens_range": [
+      81379,
+      112452
+    ],
+    "median_elapsed_sec": 73.07,
+    "elapsed_sec_range": [
+      45.96,
+      117.64
+    ],
+    "self_healed_runs": 2
+  },
+  "per_task_summary": [
+    {
+      "id": 1,
+      "category": "single_module",
+      "name": "Password strength checker",
+      "module": "password_checker.py",
+      "runs": 3,
+      "infra_error_runs": 0,
+      "passed": 2,
+      "pass_rate": "2/3",
+      "steps_median": 29.0,
+      "steps_range": [
+        25.0,
+        35.0
+      ],
+      "tokens_median": 111513,
+      "tokens_range": [
+        83675,
+        112452
+      ],
+      "elapsed_sec_median": 73.07,
+      "elapsed_sec_range": [
+        66.99,
+        98.69
+      ],
+      "self_healed_runs": 1
+    },
+    {
+      "id": 2,
+      "category": "single_module",
+      "name": "JSON-backed todo list manager",
+      "module": "todo_manager.py",
+      "runs": 3,
+      "infra_error_runs": 0,
+      "passed": 3,
+      "pass_rate": "3/3",
+      "steps_median": 26.0,
+      "steps_range": [
+        23.0,
+        27.0
+      ],
+      "tokens_median": 100208,
+      "tokens_range": [
+        81379,
+        102201
+      ],
+      "elapsed_sec_median": 83.74,
+      "elapsed_sec_range": [
+        49.96,
+        117.64
+      ],
+      "self_healed_runs": 0
+    },
+    {
+      "id": 3,
+      "category": "single_module",
+      "name": "Unit converter",
+      "module": "unit_converter.py",
+      "runs": 3,
+      "infra_error_runs": 0,
+      "passed": 3,
+      "pass_rate": "3/3",
+      "steps_median": 23.0,
+      "steps_range": [
+        23.0,
+        24.0
+      ],
+      "tokens_median": 90749,
+      "tokens_range": [
+        82451,
+        94033
+      ],
+      "elapsed_sec_median": 64.42,
+      "elapsed_sec_range": [
+        45.96,
+        82.11
+      ],
+      "self_healed_runs": 1
+    },
+    {
+      "id": 4,
+      "category": "single_module",
+      "name": "Text-to-slug & string utility",
+      "module": "slug_utils.py",
+      "runs": 0,
+      "infra_error_runs": 1,
+      "passed": 0,
+      "pass_rate": "n/a (API quota)",
+      "steps_median": 11.0,
+      "steps_range": [
+        11.0,
+        11.0
+      ],
+      "tokens_median": 16566,
+      "tokens_range": [
+        16566,
+        16566
+      ],
+      "elapsed_sec_median": 19.3,
+      "elapsed_sec_range": [
+        19.3,
+        19.3
+      ],
+      "self_healed_runs": 0
+    }
+  ],
+  "runs": [
+    {
+      "id": 1,
+      "run_index": 1,
+      "timestamp_utc": "2026-12-14T06:11:58.441127+00:00",
+      "category": "single_module",
+      "name": "Password strength checker",
+      "module": "password_checker.py",
+      "result": "PASS",
+      "success": true,
+      "steps": 29,
+      "tokens": 111513,
+      "elapsed_sec": 66.99,
+      "model_used": "gemini-3.5-flash-lite, gemini-3.5-flash",
+      "stage4_self_healing_used": true,
+      "stage4_qa_tokens": 31509,
+      "stage4_qa_elapsed_sec": 21.15,
+      "failed_stage": null,
+      "infra_error": false,
+      "stages": [
+        {
+          "role": "Product Analyst",
+          "success": true,
+          "steps_used": 3,
+          "total_tokens": 3588,
+          "elapsed_sec": 6.13,
+          "model_used": "gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            ".factory/01_requirements.md"
+          ],
+          "error": null
+        },
+        {
+          "role": "System Architect",
+          "success": true,
+          "steps_used": 4,
+          "total_tokens": 8813,
+          "elapsed_sec": 7.48,
+          "model_used": "gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            ".factory/02_architecture.md",
+            ".factory/03_tasks.md"
+          ],
+          "error": null
+        },
+        {
+          "role": "Senior Developer",
+          "success": true,
+          "steps_used": 8,
+          "total_tokens": 30681,
+          "elapsed_sec": 14.24,
+          "model_used": "gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            "password_checker.py",
+            "test_password_checker.py"
+          ],
+          "error": null
+        },
+        {
+          "role": "QA & Debugger",
+          "success": true,
+          "steps_used": 5,
+          "total_tokens": 31509,
+          "elapsed_sec": 21.15,
+          "model_used": "gemini-3.5-flash-lite, gemini-3.5-flash",
+          "artifacts_touched": [
+            "password_checker.py",
+            ".factory/05_traceability.md"
+          ],
+          "error": null
+        },
+        {
+          "role": "Technical Writer",
+          "success": true,
+          "steps_used": 5,
+          "total_tokens": 23986,
+          "elapsed_sec": 13.52,
+          "model_used": "gemini-3.5-flash, gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            "README.md"
+          ],
+          "error": null
+        },
+        {
+          "role": "Code Reviewer",
+          "success": true,
+          "steps_used": 4,
+          "total_tokens": 12936,
+          "elapsed_sec": 4.22,
+          "model_used": "gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            ".factory/06_review.md"
+          ],
+          "error": null
+        }
+      ]
+    },
+    {
+      "id": 1,
+      "run_index": 2,
+      "timestamp_utc": "2026-12-14T06:13:13.482028+00:00",
+      "category": "single_module",
+      "name": "Password strength checker",
+      "module": "password_checker.py",
+      "result": "PASS",
+      "success": true,
+      "steps": 25,
+      "tokens": 83675,
+      "elapsed_sec": 98.69,
+      "model_used": "gemini-3.5-flash-lite, gemini-3.5-flash",
+      "stage4_self_healing_used": false,
+      "stage4_qa_tokens": 0,
+      "stage4_qa_elapsed_sec": 1.05,
+      "failed_stage": null,
+      "infra_error": false,
+      "stages": [
+        {
+          "role": "Product Analyst",
+          "success": true,
+          "steps_used": 4,
+          "total_tokens": 4810,
+          "elapsed_sec": 6.86,
+          "model_used": "gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            ".factory/01_requirements.md"
+          ],
+          "error": null
+        },
+        {
+          "role": "System Architect",
+          "success": true,
+          "steps_used": 4,
+          "total_tokens": 8680,
+          "elapsed_sec": 7.49,
+          "model_used": "gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            ".factory/02_architecture.md",
+            ".factory/03_tasks.md"
+          ],
+          "error": null
+        },
+        {
+          "role": "Senior Developer",
+          "success": true,
+          "steps_used": 8,
+          "total_tokens": 39357,
+          "elapsed_sec": 72.76,
+          "model_used": "gemini-3.5-flash-lite, gemini-3.5-flash",
+          "artifacts_touched": [
+            "password_checker.py",
+            "test_password_checker.py"
+          ],
+          "error": null
+        },
+        {
+          "role": "QA & Debugger",
+          "success": true,
+          "steps_used": 1,
+          "total_tokens": 0,
+          "elapsed_sec": 1.05,
+          "model_used": null,
+          "artifacts_touched": [
+            ".factory/05_traceability.md"
+          ],
+          "error": null
+        },
+        {
+          "role": "Technical Writer",
+          "success": true,
+          "steps_used": 4,
+          "total_tokens": 18412,
+          "elapsed_sec": 6.11,
+          "model_used": "gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            "README.md"
+          ],
+          "error": null
+        },
+        {
+          "role": "Code Reviewer",
+          "success": true,
+          "steps_used": 4,
+          "total_tokens": 12416,
+          "elapsed_sec": 4.26,
+          "model_used": "gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            ".factory/06_review.md"
+          ],
+          "error": null
+        }
+      ]
+    },
+    {
+      "id": 1,
+      "run_index": 3,
+      "timestamp_utc": "2026-12-14T06:15:00.221630+00:00",
+      "category": "single_module",
+      "name": "Password strength checker",
+      "module": "password_checker.py",
+      "result": "FAIL",
+      "success": false,
+      "steps": 35,
+      "tokens": 112452,
+      "elapsed_sec": 73.07,
+      "model_used": "gemini-3.5-flash-lite, gemini-3.5-flash",
+      "stage4_self_healing_used": false,
+      "stage4_qa_tokens": 0,
+      "stage4_qa_elapsed_sec": 1.07,
+      "failed_stage": "Stage 6: Code Review",
+      "infra_error": false,
+      "stages": [
+        {
+          "role": "Product Analyst",
+          "success": true,
+          "steps_used": 3,
+          "total_tokens": 3593,
+          "elapsed_sec": 6.46,
+          "model_used": "gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            ".factory/01_requirements.md"
+          ],
+          "error": null
+        },
+        {
+          "role": "System Architect",
+          "success": true,
+          "steps_used": 4,
+          "total_tokens": 7424,
+          "elapsed_sec": 6.84,
+          "model_used": "gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            ".factory/02_architecture.md",
+            ".factory/03_tasks.md"
+          ],
+          "error": null
+        },
+        {
+          "role": "Senior Developer",
+          "success": true,
+          "steps_used": 8,
+          "total_tokens": 29805,
+          "elapsed_sec": 15.25,
+          "model_used": "gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            "password_checker.py",
+            "run_tests.sh",
+            "test_password_checker.py"
+          ],
+          "error": null
+        },
+        {
+          "role": "QA & Debugger",
+          "success": true,
+          "steps_used": 1,
+          "total_tokens": 0,
+          "elapsed_sec": 1.07,
+          "model_used": null,
+          "artifacts_touched": [
+            ".factory/05_traceability.md"
+          ],
+          "error": null
+        },
+        {
+          "role": "Technical Writer",
+          "success": true,
+          "steps_used": 6,
+          "total_tokens": 29566,
+          "elapsed_sec": 26.9,
+          "model_used": "gemini-3.5-flash-lite, gemini-3.5-flash",
+          "artifacts_touched": [
+            "README.md"
+          ],
+          "error": null
+        },
+        {
+          "role": "Code Reviewer",
+          "success": false,
+          "steps_used": 13,
+          "total_tokens": 42064,
+          "elapsed_sec": 16.37,
+          "model_used": "gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            ".factory/06_review.md",
+            "password_checker.py"
+          ],
+          "error": "review_fix_tests_failed"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "run_index": 1,
+      "timestamp_utc": "2026-12-14T06:16:13.347072+00:00",
+      "category": "single_module",
+      "name": "JSON-backed todo list manager",
+      "module": "todo_manager.py",
+      "result": "PASS",
+      "success": true,
+      "steps": 26,
+      "tokens": 100208,
+      "elapsed_sec": 117.64,
+      "model_used": "gemini-3.5-flash-lite, gemini-3.5-flash",
+      "stage4_self_healing_used": false,
+      "stage4_qa_tokens": 0,
+      "stage4_qa_elapsed_sec": 0.95,
+      "failed_stage": null,
+      "infra_error": false,
+      "stages": [
+        {
+          "role": "Product Analyst",
+          "success": true,
+          "steps_used": 4,
+          "total_tokens": 6155,
+          "elapsed_sec": 52.57,
+          "model_used": "gemini-3.5-flash-lite, gemini-3.5-flash",
+          "artifacts_touched": [
+            ".factory/01_requirements.md"
+          ],
+          "error": null
+        },
+        {
+          "role": "System Architect",
+          "success": true,
+          "steps_used": 4,
+          "total_tokens": 9725,
+          "elapsed_sec": 7.86,
+          "model_used": "gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            ".factory/02_architecture.md",
+            ".factory/03_tasks.md"
+          ],
+          "error": null
+        },
+        {
+          "role": "Senior Developer",
+          "success": true,
+          "steps_used": 9,
+          "total_tokens": 45702,
+          "elapsed_sec": 17.2,
+          "model_used": "gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            "test_todo_manager.py",
+            "todo_manager.py"
+          ],
+          "error": null
+        },
+        {
+          "role": "QA & Debugger",
+          "success": true,
+          "steps_used": 1,
+          "total_tokens": 0,
+          "elapsed_sec": 0.95,
+          "model_used": null,
+          "artifacts_touched": [
+            ".factory/05_traceability.md"
+          ],
+          "error": null
+        },
+        {
+          "role": "Technical Writer",
+          "success": true,
+          "steps_used": 5,
+          "total_tokens": 28000,
+          "elapsed_sec": 35.16,
+          "model_used": "gemini-3.5-flash-lite, gemini-3.5-flash",
+          "artifacts_touched": [
+            "README.md"
+          ],
+          "error": null
+        },
+        {
+          "role": "Code Reviewer",
+          "success": true,
+          "steps_used": 3,
+          "total_tokens": 10626,
+          "elapsed_sec": 3.74,
+          "model_used": "gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            ".factory/06_review.md"
+          ],
+          "error": null
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "run_index": 2,
+      "timestamp_utc": "2026-12-14T06:18:19.039655+00:00",
+      "category": "single_module",
+      "name": "JSON-backed todo list manager",
+      "module": "todo_manager.py",
+      "result": "PASS",
+      "success": true,
+      "steps": 27,
+      "tokens": 102201,
+      "elapsed_sec": 49.96,
+      "model_used": "gemini-3.5-flash-lite, gemini-3.5-flash",
+      "stage4_self_healing_used": false,
+      "stage4_qa_tokens": 0,
+      "stage4_qa_elapsed_sec": 1.53,
+      "failed_stage": null,
+      "infra_error": false,
+      "stages": [
+        {
+          "role": "Product Analyst",
+          "success": true,
+          "steps_used": 3,
+          "total_tokens": 3880,
+          "elapsed_sec": 5.92,
+          "model_used": "gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            ".factory/01_requirements.md"
+          ],
+          "error": null
+        },
+        {
+          "role": "System Architect",
+          "success": true,
+          "steps_used": 4,
+          "total_tokens": 9329,
+          "elapsed_sec": 7.48,
+          "model_used": "gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            ".factory/02_architecture.md",
+            ".factory/03_tasks.md"
+          ],
+          "error": null
+        },
+        {
+          "role": "Senior Developer",
+          "success": true,
+          "steps_used": 9,
+          "total_tokens": 43764,
+          "elapsed_sec": 22.17,
+          "model_used": "gemini-3.5-flash-lite, gemini-3.5-flash",
+          "artifacts_touched": [
+            "run_tests.sh",
+            "test_todo_manager.py",
+            "todo_manager.py"
+          ],
+          "error": null
+        },
+        {
+          "role": "QA & Debugger",
+          "success": true,
+          "steps_used": 1,
+          "total_tokens": 0,
+          "elapsed_sec": 1.53,
+          "model_used": null,
+          "artifacts_touched": [
+            ".factory/05_traceability.md"
+          ],
+          "error": null
+        },
+        {
+          "role": "Technical Writer",
+          "success": true,
+          "steps_used": 6,
+          "total_tokens": 31809,
+          "elapsed_sec": 7.92,
+          "model_used": "gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            "README.md"
+          ],
+          "error": null
+        },
+        {
+          "role": "Code Reviewer",
+          "success": true,
+          "steps_used": 4,
+          "total_tokens": 13419,
+          "elapsed_sec": 4.7,
+          "model_used": "gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            ".factory/06_review.md"
+          ],
+          "error": null
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "run_index": 3,
+      "timestamp_utc": "2026-12-14T06:19:17.074416+00:00",
+      "category": "single_module",
+      "name": "JSON-backed todo list manager",
+      "module": "todo_manager.py",
+      "result": "PASS",
+      "success": true,
+      "steps": 23,
+      "tokens": 81379,
+      "elapsed_sec": 83.74,
+      "model_used": "gemini-3.5-flash-lite, gemini-3.5-flash",
+      "stage4_self_healing_used": false,
+      "stage4_qa_tokens": 0,
+      "stage4_qa_elapsed_sec": 1.1,
+      "failed_stage": null,
+      "infra_error": false,
+      "stages": [
+        {
+          "role": "Product Analyst",
+          "success": true,
+          "steps_used": 3,
+          "total_tokens": 4210,
+          "elapsed_sec": 6.75,
+          "model_used": "gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            ".factory/01_requirements.md"
+          ],
+          "error": null
+        },
+        {
+          "role": "System Architect",
+          "success": true,
+          "steps_used": 4,
+          "total_tokens": 9265,
+          "elapsed_sec": 6.61,
+          "model_used": "gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            ".factory/02_architecture.md",
+            ".factory/03_tasks.md"
+          ],
+          "error": null
+        },
+        {
+          "role": "Senior Developer",
+          "success": true,
+          "steps_used": 9,
+          "total_tokens": 44165,
+          "elapsed_sec": 59.45,
+          "model_used": "gemini-3.5-flash, gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            "test_todo_manager.py",
+            "todo_manager.py"
+          ],
+          "error": null
+        },
+        {
+          "role": "QA & Debugger",
+          "success": true,
+          "steps_used": 1,
+          "total_tokens": 0,
+          "elapsed_sec": 1.1,
+          "model_used": null,
+          "artifacts_touched": [
+            ".factory/05_traceability.md"
+          ],
+          "error": null
+        },
+        {
+          "role": "Technical Writer",
+          "success": true,
+          "steps_used": 2,
+          "total_tokens": 9906,
+          "elapsed_sec": 4.95,
+          "model_used": "gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            "README.md"
+          ],
+          "error": null
+        },
+        {
+          "role": "Code Reviewer",
+          "success": true,
+          "steps_used": 4,
+          "total_tokens": 13833,
+          "elapsed_sec": 4.7,
+          "model_used": "gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            ".factory/06_review.md"
+          ],
+          "error": null
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "run_index": 1,
+      "timestamp_utc": "2026-12-14T06:20:40.908603+00:00",
+      "category": "single_module",
+      "name": "Unit converter",
+      "module": "unit_converter.py",
+      "result": "PASS",
+      "success": true,
+      "steps": 23,
+      "tokens": 82451,
+      "elapsed_sec": 45.96,
+      "model_used": "gemini-3.5-flash-lite, gemini-3.5-flash",
+      "stage4_self_healing_used": false,
+      "stage4_qa_tokens": 0,
+      "stage4_qa_elapsed_sec": 1.05,
+      "failed_stage": null,
+      "infra_error": false,
+      "stages": [
+        {
+          "role": "Product Analyst",
+          "success": true,
+          "steps_used": 3,
+          "total_tokens": 4063,
+          "elapsed_sec": 6.02,
+          "model_used": "gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            ".factory/01_requirements.md"
+          ],
+          "error": null
+        },
+        {
+          "role": "System Architect",
+          "success": true,
+          "steps_used": 5,
+          "total_tokens": 15876,
+          "elapsed_sec": 13.81,
+          "model_used": "gemini-3.5-flash-lite, gemini-3.5-flash",
+          "artifacts_touched": [
+            ".factory/02_architecture.md",
+            ".factory/03_tasks.md"
+          ],
+          "error": null
+        },
+        {
+          "role": "Senior Developer",
+          "success": true,
+          "steps_used": 8,
+          "total_tokens": 37509,
+          "elapsed_sec": 15.35,
+          "model_used": "gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            "test_unit_converter.py",
+            "unit_converter.py"
+          ],
+          "error": null
+        },
+        {
+          "role": "QA & Debugger",
+          "success": true,
+          "steps_used": 1,
+          "total_tokens": 0,
+          "elapsed_sec": 1.05,
+          "model_used": null,
+          "artifacts_touched": [
+            ".factory/05_traceability.md"
+          ],
+          "error": null
+        },
+        {
+          "role": "Technical Writer",
+          "success": true,
+          "steps_used": 2,
+          "total_tokens": 10842,
+          "elapsed_sec": 4.75,
+          "model_used": "gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            "README.md"
+          ],
+          "error": null
+        },
+        {
+          "role": "Code Reviewer",
+          "success": true,
+          "steps_used": 4,
+          "total_tokens": 14161,
+          "elapsed_sec": 4.78,
+          "model_used": "gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            ".factory/06_review.md"
+          ],
+          "error": null
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "run_index": 2,
+      "timestamp_utc": "2026-12-14T06:21:34.911850+00:00",
+      "category": "single_module",
+      "name": "Unit converter",
+      "module": "unit_converter.py",
+      "result": "PASS",
+      "success": true,
+      "steps": 24,
+      "tokens": 94033,
+      "elapsed_sec": 82.11,
+      "model_used": "gemini-3.5-flash, gemini-3.5-flash-lite",
+      "stage4_self_healing_used": false,
+      "stage4_qa_tokens": 0,
+      "stage4_qa_elapsed_sec": 1.1,
+      "failed_stage": null,
+      "infra_error": false,
+      "stages": [
+        {
+          "role": "Product Analyst",
+          "success": true,
+          "steps_used": 3,
+          "total_tokens": 6084,
+          "elapsed_sec": 45.12,
+          "model_used": "gemini-3.5-flash, gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            ".factory/01_requirements.md"
+          ],
+          "error": null
+        },
+        {
+          "role": "System Architect",
+          "success": true,
+          "steps_used": 4,
+          "total_tokens": 10841,
+          "elapsed_sec": 8.12,
+          "model_used": "gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            ".factory/02_architecture.md",
+            ".factory/03_tasks.md"
+          ],
+          "error": null
+        },
+        {
+          "role": "Senior Developer",
+          "success": true,
+          "steps_used": 8,
+          "total_tokens": 36196,
+          "elapsed_sec": 16.45,
+          "model_used": "gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            "test_unit_converter.py",
+            "unit_converter.py"
+          ],
+          "error": null
+        },
+        {
+          "role": "QA & Debugger",
+          "success": true,
+          "steps_used": 1,
+          "total_tokens": 0,
+          "elapsed_sec": 1.1,
+          "model_used": null,
+          "artifacts_touched": [
+            ".factory/05_traceability.md"
+          ],
+          "error": null
+        },
+        {
+          "role": "Technical Writer",
+          "success": true,
+          "steps_used": 4,
+          "total_tokens": 25226,
+          "elapsed_sec": 6.64,
+          "model_used": "gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            "README.md"
+          ],
+          "error": null
+        },
+        {
+          "role": "Code Reviewer",
+          "success": true,
+          "steps_used": 4,
+          "total_tokens": 15686,
+          "elapsed_sec": 4.5,
+          "model_used": "gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            ".factory/06_review.md"
+          ],
+          "error": null
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "run_index": 3,
+      "timestamp_utc": "2026-12-14T06:23:05.092052+00:00",
+      "category": "single_module",
+      "name": "Unit converter",
+      "module": "unit_converter.py",
+      "result": "PASS",
+      "success": true,
+      "steps": 23,
+      "tokens": 90749,
+      "elapsed_sec": 64.42,
+      "model_used": "gemini-3.5-flash-lite, gemini-3.5-flash",
+      "stage4_self_healing_used": true,
+      "stage4_qa_tokens": 7924,
+      "stage4_qa_elapsed_sec": 3.85,
+      "failed_stage": null,
+      "infra_error": false,
+      "stages": [
+        {
+          "role": "Product Analyst",
+          "success": true,
+          "steps_used": 4,
+          "total_tokens": 5239,
+          "elapsed_sec": 6.37,
+          "model_used": "gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            ".factory/01_requirements.md"
+          ],
+          "error": null
+        },
+        {
+          "role": "System Architect",
+          "success": true,
+          "steps_used": 4,
+          "total_tokens": 11456,
+          "elapsed_sec": 8.33,
+          "model_used": "gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            ".factory/02_architecture.md",
+            ".factory/03_tasks.md"
+          ],
+          "error": null
+        },
+        {
+          "role": "Senior Developer",
+          "success": true,
+          "steps_used": 8,
+          "total_tokens": 42520,
+          "elapsed_sec": 35.59,
+          "model_used": "gemini-3.5-flash-lite, gemini-3.5-flash",
+          "artifacts_touched": [
+            "test_unit_converter.py",
+            "unit_converter.py"
+          ],
+          "error": null
+        },
+        {
+          "role": "QA & Debugger",
+          "success": true,
+          "steps_used": 1,
+          "total_tokens": 7924,
+          "elapsed_sec": 3.85,
+          "model_used": "gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            "unit_converter.py",
+            ".factory/05_traceability.md"
+          ],
+          "error": null
+        },
+        {
+          "role": "Technical Writer",
+          "success": true,
+          "steps_used": 2,
+          "total_tokens": 10768,
+          "elapsed_sec": 5.3,
+          "model_used": "gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            "README.md"
+          ],
+          "error": null
+        },
+        {
+          "role": "Code Reviewer",
+          "success": true,
+          "steps_used": 4,
+          "total_tokens": 12842,
+          "elapsed_sec": 4.8,
+          "model_used": "gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            ".factory/06_review.md"
+          ],
+          "error": null
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "run_index": 1,
+      "timestamp_utc": "2026-12-14T06:24:09.559380+00:00",
+      "category": "single_module",
+      "name": "Text-to-slug & string utility",
+      "module": "slug_utils.py",
+      "result": "FAIL",
+      "success": false,
+      "steps": 11,
+      "tokens": 16566,
+      "elapsed_sec": 19.3,
+      "model_used": "gemini-3.5-flash-lite",
+      "stage4_self_healing_used": false,
+      "stage4_qa_tokens": 0,
+      "stage4_qa_elapsed_sec": 0.0,
+      "failed_stage": "Stage 3: Core Implementation",
+      "infra_error": true,
+      "stages": [
+        {
+          "role": "Product Analyst",
+          "success": true,
+          "steps_used": 3,
+          "total_tokens": 3698,
+          "elapsed_sec": 5.81,
+          "model_used": "gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            ".factory/01_requirements.md"
+          ],
+          "error": null
+        },
+        {
+          "role": "System Architect",
+          "success": true,
+          "steps_used": 4,
+          "total_tokens": 9118,
+          "elapsed_sec": 6.8,
+          "model_used": "gemini-3.5-flash-lite",
+          "artifacts_touched": [
+            ".factory/02_architecture.md",
+            ".factory/03_tasks.md"
+          ],
+          "error": null
+        },
+        {
+          "role": "Senior Developer",
+          "success": false,
+          "steps_used": 4,
+          "total_tokens": 3750,
+          "elapsed_sec": 6.6,
+          "model_used": "gemini-3.5-flash-lite",
+          "artifacts_touched": [],
+          "error": "[Senior Developer] All models failed: 429 RESOURCE_EXHAUSTED. {'error': {'code': 429, 'message': 'You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://aistudio.google.com/docs/rate-limits. To monitor your current usage, head to: https://ai.dev/rate-limit. \\n* Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 20, model: gemini-3.6-flash, description: Generate content requests per day limit exceeded on Free Tier. See https://aistudio.google.com/docs/rate-limits.\\nPlease retry in 1h35m31.824931039s.', 'status': 'RESOURCE_EXHAUSTED', 'details': [{'@type': 'type.googleapis.com/google.rpc.Help', 'links': [{'description': 'Learn more about Gemini API quotas', 'url': 'https://aistudio.google.com/docs/rate-limits'}]}, {'@type': 'type.googleapis.com/google.rpc.QuotaFailure', 'violations': [{'description': 'Generate content requests per day limit exceeded on Free Tier. See https://aistudio.google.com/docs/rate-limits.', 'quotaMetric': 'generativelanguage.googleapis.com/generate_content_free_tier_requests', 'quotaId': 'GenerateRequestsPerDayPerProjectPerModel-FreeTier', 'quotaDimensions': {'model': 'gemini-3.6-flash', 'location': 'global'}, 'quotaValue': '20'}]}, {'@type': 'type.googleapis.com/google.rpc.RetryInfo', 'retryDelay': '5731s'}]}}"
+        }
+      ]
+    }
+  ]
+}

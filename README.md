@@ -4,7 +4,7 @@
 
 Juno AI turns a feature prompt into a tested, reviewed, and documented Python codebase via a 6-stage SDLC pipeline.
 Each agent operates with least-privilege tool scoping, resolve-first write ACLs, and isolated workspace sandboxing.
-Deterministic pre-flight `unittest` execution, AST-hash anti-cheat checks, and `FR-*` traceability prevent hallucinated passes.
+Deterministic pre-flight `unittest` execution, AST-hash anti-cheat checks, and `FR-*` traceability reduce hallucinated passes and catch common test-gaming shortcuts.
 When QA or Stage 6 Code Review finds blocking issues, bounded repair loops fix source files without weakening tests.
 A FastAPI + dark web IDE workbench provides live tool telemetry, checkpoints/undo, and session-token + optional Docker isolation.
 
@@ -44,7 +44,7 @@ flowchart LR
 | **3. Implementation** | Senior Developer | 20 | `read_file`, `write_file`, `edit_file`, `list_files` | Workspace source & initial `test_*.py` (blocks `.factory/`; blocks overwriting existing `test_*` except during iterate Stage 3) |
 | **4. QA & Self-Healing** | QA & Debugger | 10 | `list_files`, `read_file`, `write_file`, `edit_file`, `grep_search` | Non-test source fixes & `.factory/04_*` (no shell `run_command`; blocked from creating/modifying/deleting `test_*`) |
 | **5. Documentation** | Technical Writer | 10 | `list_files`, `read_file`, `write_file` | `README.md`, `docs/` only |
-| **6. Code Review** | Code Reviewer | 8 | `list_files`, `read_file`, `grep_search`, `write_file` | `.factory/06_review.md` only (triggers bounded Developer fix on `BLOCKING:` findings) |
+| **6. Code Review** | Code Reviewer | 14 | `list_files`, `read_file`, `grep_search`, `write_file` | `.factory/06_review.md` only (triggers bounded Developer fix on `BLOCKING:` findings) |
 
 ---
 
@@ -58,7 +58,7 @@ flowchart LR
   * `_safe_path()` confines file operations to `workspace/`, blocking symlinks, `.git/` metadata, and `.env` / `.env.*` files.
   * `_make_safe_env()` filters subprocess environments down to a strict 13-variable cross-platform allowlist (`PATH`, `SYSTEMROOT`, `COMSPEC`, `PATHEXT`, `WINDIR`, `TEMP`, `TMP`, `LANG`, `LC_ALL`, `PYTHONPATH`, `PYTHONIOENCODING`, `PYTHONUTF8`, `VIRTUAL_ENV`), plus `PYTHONDONTWRITEBYTECODE=1` forced — explicitly stripping `HOME` and `USERPROFILE` so child processes cannot expand `~` to read `~/.juno/.env` — and prepends `os.path.dirname(sys.executable)` to `PATH`.
   * Web requests on `/api/*` and `WS /ws/terminal` are protected by `TrustedHostMiddleware` (`127.0.0.1`, `localhost`, `[::1]`, `testserver`), port-agnostic `Origin` validation (matching `http://127.0.0.1:<port>`, `http://localhost:<port>`, or `http://[::1]:<port>` against the request `Host` header), and a per-process `SESSION_TOKEN` injected via `<meta name="juno-session-token">` (`X-Juno-Token` on state-mutating `POST` routes and `?token=` on SSE/WebSocket endpoints), alongside baseline response headers (`X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`).
-  * **Honest Security Scope:** `COMMAND_DENYLIST` + `shell=True` subprocess execution in `tools.run_command()` and `WS /ws/terminal` provides local single-user guardrails against accidental hazards, **not** an OS-level or container sandbox. Do not expose this server to untrusted networks or execute untrusted prompts without container isolation.
+  * **Deployment Auth & Security Scope:** `JUNO_APP_PASSWORD` is required before exposing the workbench publicly (minimum 12 characters in hosted deployments such as `RENDER=true` or when `PORT` is set without `JUNO_ALLOW_UNAUTHENTICATED=1`; unconfigured hosted instances return HTTP `503` and reject WebSockets with `1008`). When enabled, HTTP Basic Auth + an `HttpOnly; SameSite=Strict` signed `juno_auth` cookie protect all HTTP routes (except `GET /api/health`, which omits sensitive details when unauthenticated) and `WS /ws/terminal`, and `JUNO_APP_PASSWORD` is stripped alongside `GEMINI_API_KEY` and `GITHUB_TOKEN` from subprocess environments. Local command execution (`tools.run_command()` and `WS /ws/terminal`) is a workspace guard (`_safe_path()`, `_make_safe_env()`, `COMMAND_DENYLIST`), **not** a kernel-level OS container sandbox—set `JUNO_EXEC_MODE=docker` when container isolation is required.
 * **Wrong-Test Handling (Explicit Design Trade-Off / Known Limitation):**
   * In iterate mode, the `Senior Developer` may edit existing `test_*.py` during Stage 3 only (the anti-cheat baseline is captured at Stage 4 start); `QA & Debugger` and the Stage 4 Developer repair pass remain blocked from modifying `test_*.py`.
   * Users can also click **Unlock Test File** in the Explorer editor toolbar to edit and save (`Ctrl+S`), which uses `check_user_write_permission()` and creates checkpoints so **Undo** restores prior versions.
@@ -76,6 +76,9 @@ flowchart LR
   * **HITL Approval Gates, Watchdog & Cooperative `Stop`:** `auto_approve_tests` defaults to `False`. Explicit `pending_gate` tracking (`"spec"` vs `"command"`) routes approvals unambiguously and emits `approval_timeout` on timeout (300s command / 3600s spec). Clicking **Stop** calls `POST /api/factory/stop/{session_id}` to trigger `cancel_event`, while a 15-minute (`900s`) stale-session watchdog in `_is_factory_busy()` (plus `POST /api/factory/force-reset`) prevents hung workers from leaving HTTP `409` locks stuck.
   * **Global Run-Lock & SSE Replay:** `_is_factory_busy()` returns HTTP `409 Conflict` on concurrent workspace mutations, while `GET /api/factory/active` and `?last_index=` on `GET /api/factory/stream/{session_id}` replay missed events (up to 500 buffered events) on browser refresh.
   * **Interactive Terminal (`WS /ws/terminal`) & `"Ask AI to Fix"` (`/api/workspace/fix`):** Streams live output, supports interactive `stdin` with history, enforces a 60s timeout, and launches bounded quick-fix passes with AST-hash anti-cheat protection.
+* **GitHub Branch & Pull Request Export (`tools.py`, `pipeline/orchestrator.py`, `web_server.py`, `static/app.js`):**
+  * **CLI:** Pass `--export-branch <branch>` (with optional `--push-branch` and `--create-pr`) to `python -m pipeline.orchestrator` to commit verified workspace files and governance docs (`docs/juno-export/<branch>/01_requirements.md`, `05_traceability.md`, `06_review.md`) after a successful run while preserving the target repo's clean state and original branch.
+  * **API & Workbench Modal:** `POST /api/workspace/export-branch` and the top-bar **Export Branch / PR** modal (**Export Workspace to Git Branch / PR**) let users specify branch name, commit message, `Push to origin`, `Open GitHub Pull Request` (`GITHUB_TOKEN`/`GH_TOKEN` REST API or `gh` CLI fallback), and base branch—blocking exports when `.factory/06_review.md` contains `CHANGES_REQUESTED` or blocking findings unless `force=True`.
 
 ---
 

@@ -1,6 +1,6 @@
 # Hardening & Architecture Changes (`CHANGES.md`)
 
-Each change below includes a 2–3 line interview-ready rationale and the exact unit test in `tests/test_factory.py` covering it.
+Each change below summarizes the engineering modification, motivation, and the unit test in `tests/test_factory.py` covering it.
 
 ---
 
