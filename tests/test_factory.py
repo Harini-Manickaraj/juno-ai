@@ -3361,6 +3361,173 @@ class TestWorkspaceBranchExport(unittest.TestCase):
             "main",
         )
 
+    def test_parse_github_owner_repo(self):
+        self.assertEqual(
+            tools._parse_github_owner_repo("https://github.com/octocat/hello-world.git"),
+            ("octocat", "hello-world"),
+        )
+        self.assertEqual(
+            tools._parse_github_owner_repo("https://github.com/octocat/hello-world"),
+            ("octocat", "hello-world"),
+        )
+        self.assertEqual(
+            tools._parse_github_owner_repo("git@github.com:octocat/hello-world.git"),
+            ("octocat", "hello-world"),
+        )
+        self.assertEqual(
+            tools._parse_github_owner_repo("ssh://git@github.com/octocat/hello-world.git"),
+            ("octocat", "hello-world"),
+        )
+        self.assertIsNone(tools._parse_github_owner_repo("https://gitlab.com/octocat/hello.git"))
+        self.assertIsNone(tools._parse_github_owner_repo("C:/local/bare/repo"))
+
+    def test_create_pr_rest_api_enforces_push_and_builds_markdown_body(self):
+        import io
+        import subprocess as _sp
+
+        self._populate_workspace("## Blocking Findings\nNone.\n\n## Verdict\nAPPROVE\n")
+        (self._temp_ws / ".factory" / "05_traceability.md").write_text(
+            "# Requirement Traceability Matrix\n\n"
+            "| FR ID | In `.factory/03_tasks.md` | In `test_*.py` | Status |\n"
+            "| :--- | :---: | :---: | :---: |\n"
+            "| FR-1 | Yes | Yes | COVERED |\n\n"
+            "**Summary:** 1/1 requirements fully traced across tasks and tests.\n",
+            encoding="utf-8",
+        )
+        self._git(self._temp_repo, "remote", "add", "origin", "git@github.com:acme/juno-demo.git")
+
+        real_target_git = tools._target_git
+        captured_push: list[tuple[str, ...]] = []
+        captured_http: dict = {}
+
+        def fake_target_git(repo_dir: Path, *args: str):
+            if args and args[0] == "push":
+                captured_push.append(args)
+                return _sp.CompletedProcess(args=["git", *args], returncode=0, stdout="", stderr="")
+            return real_target_git(repo_dir, *args)
+
+        class FakeHttpResponse:
+            def __init__(self, payload: bytes):
+                self._buf = io.BytesIO(payload)
+
+            def read(self):
+                return self._buf.read()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def fake_urlopen(req, timeout=None):
+            captured_http["url"] = req.full_url
+            captured_http["method"] = req.get_method()
+            captured_http["timeout"] = timeout
+            captured_http["auth"] = req.get_header("Authorization")
+            captured_http["body"] = json.loads(req.data.decode("utf-8"))
+            return FakeHttpResponse(json.dumps({"html_url": "https://github.com/acme/juno-demo/pull/42"}).encode("utf-8"))
+
+        with patch.dict("os.environ", {"GITHUB_TOKEN": "ghp_test_token"}, clear=False), patch(
+            "tools._target_git", side_effect=fake_target_git
+        ), patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            res = tools.export_workspace_to_branch(
+                "feat/pr-api",
+                target_repo_dir=self._temp_repo,
+                push=False,
+                create_pr=True,
+                pr_title="feat: add verified calc module",
+                base_branch="main",
+            )
+
+        self.assertTrue(res["ok"], res)
+        self.assertTrue(res["pushed"])
+        self.assertEqual(captured_push, [("push", "-u", "origin", "feat/pr-api")])
+        self.assertEqual(res["pr_url"], "https://github.com/acme/juno-demo/pull/42")
+        self.assertNotIn("pr_warning", res)
+        self.assertEqual(captured_http["url"], "https://api.github.com/repos/acme/juno-demo/pulls")
+        self.assertEqual(captured_http["method"], "POST")
+        self.assertEqual(captured_http["timeout"], 15)
+        self.assertEqual(captured_http["auth"], "Bearer ghp_test_token")
+        self.assertEqual(captured_http["body"]["title"], "feat: add verified calc module")
+        self.assertEqual(captured_http["body"]["head"], "feat/pr-api")
+        self.assertEqual(captured_http["body"]["base"], "main")
+        pr_body = captured_http["body"]["body"]
+        self.assertIn("FR-1", pr_body)
+        self.assertIn("1/1 requirements fully traced", pr_body)
+        self.assertIn("APPROVE", pr_body)
+
+    def test_create_pr_gh_cli_fallback_and_missing_auth_warning(self):
+        import subprocess as _sp
+
+        self._populate_workspace("## Blocking Findings\nNone.\n\n## Verdict\nAPPROVE\n")
+        real_target_git = tools._target_git
+        real_subprocess_run = _sp.run
+        gh_calls: list[tuple[list[str], dict]] = []
+
+        def fake_target_git(repo_dir: Path, *args: str):
+            if args and args[0] == "push":
+                return _sp.CompletedProcess(args=["git", *args], returncode=0, stdout="", stderr="")
+            return real_target_git(repo_dir, *args)
+
+        def fake_subprocess_run(cmd, **kwargs):
+            if isinstance(cmd, list) and cmd and "gh" in str(cmd[0]).lower() and cmd[1:3] == ["pr", "create"]:
+                gh_calls.append((cmd, kwargs))
+                return _sp.CompletedProcess(
+                    args=cmd,
+                    returncode=0,
+                    stdout="https://github.com/acme/juno-demo/pull/99\n",
+                    stderr="",
+                )
+            return real_subprocess_run(cmd, **kwargs)
+
+        clean_env_patch = {k: v for k, v in os.environ.items() if k not in {"GITHUB_TOKEN", "GH_TOKEN"}}
+
+        # Fallback to gh CLI when no token is set
+        with patch.dict("os.environ", clean_env_patch, clear=True), patch(
+            "tools._target_git", side_effect=fake_target_git
+        ), patch("shutil.which", return_value="C:/bin/gh.exe"), patch(
+            "subprocess.run", side_effect=fake_subprocess_run
+        ):
+            gh_res = tools.export_workspace_to_branch(
+                "feat/pr-gh-cli",
+                target_repo_dir=self._temp_repo,
+                create_pr=True,
+                pr_title="feat: gh cli pr",
+                base_branch="develop",
+            )
+
+        self.assertTrue(gh_res["ok"], gh_res)
+        self.assertTrue(gh_res["pushed"])
+        self.assertEqual(gh_res["pr_url"], "https://github.com/acme/juno-demo/pull/99")
+        self.assertEqual(len(gh_calls), 1)
+        cmd_called, kwargs_called = gh_calls[0]
+        self.assertFalse(kwargs_called["shell"])
+        self.assertEqual(
+            cmd_called[:9],
+            ["C:/bin/gh.exe", "pr", "create", "--base", "develop", "--head", "feat/pr-gh-cli", "--title", "feat: gh cli pr"],
+        )
+        self.assertEqual(cmd_called[9], "--body")
+
+        # Neither token nor gh CLI: keeps pushed branch intact and sets pr_warning
+        with patch.dict("os.environ", clean_env_patch, clear=True), patch(
+            "tools._target_git", side_effect=fake_target_git
+        ), patch("shutil.which", return_value=None):
+            warn_res = tools.export_workspace_to_branch(
+                "feat/pr-no-auth",
+                target_repo_dir=self._temp_repo,
+                create_pr=True,
+            )
+
+        self.assertTrue(warn_res["ok"], warn_res)
+        self.assertTrue(warn_res["pushed"])
+        self.assertIsNone(warn_res["pr_url"])
+        self.assertIn("pr_warning", warn_res)
+        self.assertIn("GITHUB_TOKEN", warn_res["pr_warning"])
+        self.assertEqual(
+            self._git(self._temp_repo, "symbolic-ref", "--short", "HEAD").stdout.strip(),
+            "main",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

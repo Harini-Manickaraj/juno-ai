@@ -1,4 +1,5 @@
 import difflib
+import json
 import logging
 import os
 import re
@@ -9,6 +10,9 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 from typing import Optional
 
@@ -625,6 +629,221 @@ def _collect_workspace_export_files(
     return [(by_dest[dest_rel], dest_rel) for dest_rel in sorted(by_dest)]
 
 
+_GITHUB_SCP_RE = re.compile(r"^git@github\.com:([^/\s]+)/([^/\s]+?)(?:\.git)?/?$", re.IGNORECASE)
+
+
+def _parse_github_owner_repo(remote_url: str) -> tuple[str, str] | None:
+    """Parse `(owner, repo)` from an HTTPS or SSH GitHub remote URL."""
+    url = (remote_url or "").strip()
+    if not url:
+        return None
+
+    scp_match = _GITHUB_SCP_RE.match(url)
+    if scp_match:
+        owner, repo = scp_match.group(1), scp_match.group(2)
+        return (owner, repo) if owner and repo else None
+
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme.lower() in {"http", "https", "ssh", "git"} and (parsed.hostname or "").lower() == "github.com":
+        path = parsed.path.strip("/")
+        if path.endswith(".git"):
+            path = path[:-4]
+        parts = [p for p in path.split("/") if p]
+        if len(parts) == 2:
+            return parts[0], parts[1]
+    return None
+
+
+def _read_governance_excerpt(path: Path, max_chars: int = 1200) -> str:
+    """Read a UTF-8 governance markdown file and trim cleanly to `max_chars`."""
+    if not path.is_file():
+        return ""
+    text = path.read_text(encoding="utf-8", errors="replace").strip()
+    if len(text) <= max_chars:
+        return text
+    cutoff = text.rfind("\n", 0, max_chars)
+    if cutoff < max_chars // 2:
+        cutoff = max_chars
+    return text[:cutoff].rstrip() + "\n..."
+
+
+def _extract_review_verdict(review_text: str) -> str:
+    """Extract verdict and blocking-findings status from `.factory/06_review.md`."""
+    cleaned = (review_text or "").strip()
+    if not cleaned:
+        return "Not generated."
+    verdict_match = re.search(
+        r"^##\s+Verdict\b\s*(.*?)(?:^##\s+|\Z)",
+        cleaned,
+        re.IGNORECASE | re.MULTILINE | re.DOTALL,
+    )
+    if verdict_match:
+        verdict_body = verdict_match.group(1).strip()
+        if verdict_body:
+            return verdict_body.splitlines()[0].strip()
+    if re.search(r"\bCHANGES_REQUESTED\b", cleaned):
+        return "CHANGES_REQUESTED"
+    if re.search(r"\bAPPROVE\b", cleaned):
+        return "APPROVE"
+    return cleaned.splitlines()[0].strip()
+
+
+def _build_pr_body(ws_root: Path, branch_name: str, files_exported: list[str]) -> str:
+    """Build a concise Markdown PR description from workspace governance artifacts."""
+    factory_dir = ws_root / ".factory"
+
+    req_excerpt = _read_governance_excerpt(factory_dir / "01_requirements.md", max_chars=1200)
+    req_section = req_excerpt or "_`.factory/01_requirements.md` not present._"
+
+    trace_path = factory_dir / "05_traceability.md"
+    if trace_path.is_file():
+        trace_text = trace_path.read_text(encoding="utf-8", errors="replace").strip()
+        summary_lines = [
+            line.strip()
+            for line in trace_text.splitlines()
+            if line.strip().startswith("**Summary:**")
+        ]
+        if summary_lines:
+            trace_section = f"{summary_lines[0]}\n\n{_read_governance_excerpt(trace_path, max_chars=900)}"
+        else:
+            trace_section = _read_governance_excerpt(trace_path, max_chars=900)
+    else:
+        trace_section = "_`.factory/05_traceability.md` not present._"
+
+    review_path = factory_dir / "06_review.md"
+    if review_path.is_file():
+        review_text = review_path.read_text(encoding="utf-8", errors="replace")
+        verdict = _extract_review_verdict(review_text)
+        review_section = f"**Verdict:** `{verdict}`\n\n{_read_governance_excerpt(review_path, max_chars=700)}"
+    else:
+        review_section = "_`.factory/06_review.md` not present._"
+
+    preview_limit = 25
+    file_lines = [f"- `{p}`" for p in files_exported[:preview_limit]]
+    if len(files_exported) > preview_limit:
+        file_lines.append(f"- _... and {len(files_exported) - preview_limit} more file(s)_")
+
+    return (
+        f"## Juno AI Verified Build Export (`{branch_name}`)\n\n"
+        f"### Project Summary & Requirements\n{req_section}\n\n"
+        f"### Requirement Coverage\n{trace_section}\n\n"
+        f"### Code Review Verdict\n{review_section}\n\n"
+        f"### Exported Files ({len(files_exported)})\n"
+        + "\n".join(file_lines)
+    )
+
+
+def _create_github_pr(
+    repo_dir: Path,
+    branch_name: str,
+    base_branch: str,
+    pr_title: str,
+    pr_body: str,
+) -> tuple[str | None, str | None]:
+    """Create a GitHub PR via REST API (GITHUB_TOKEN/GH_TOKEN) or `gh` CLI fallback.
+
+    Returns `(pr_url, pr_warning)`.
+    """
+    token = (os.getenv("GITHUB_TOKEN") or os.getenv("GH_TOKEN") or "").strip()
+    if token:
+        remote_res = _target_git(repo_dir, "remote", "get-url", "origin")
+        if remote_res.returncode != 0 or not remote_res.stdout.strip():
+            err = remote_res.stderr.strip() or "origin remote is not configured"
+            return None, f"Branch pushed, but PR creation skipped: {err}."
+
+        slug = _parse_github_owner_repo(remote_res.stdout.strip())
+        if not slug:
+            return (
+                None,
+                f"Branch pushed, but origin URL '{remote_res.stdout.strip()}' is not a supported GitHub repository.",
+            )
+
+        owner, repo = slug
+        api_url = f"https://api.github.com/repos/{owner}/{repo}/pulls"
+        payload = json.dumps(
+            {
+                "title": pr_title,
+                "head": branch_name,
+                "base": base_branch,
+                "body": pr_body,
+            }
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            api_url,
+            data=payload,
+            headers={
+                "Accept": "application/vnd.github+json",
+                "Authorization": f"Bearer {token}",
+                "X-GitHub-Api-Version": "2022-11-28",
+                "Content-Type": "application/json; charset=utf-8",
+                "User-Agent": "juno-ai-software-factory",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                body_raw = resp.read().decode("utf-8", errors="replace")
+            parsed = json.loads(body_raw)
+            pr_url = parsed.get("html_url")
+            if pr_url:
+                return str(pr_url), None
+            return None, "Branch pushed, but GitHub PR response did not include html_url."
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace").strip()
+            return None, f"Branch pushed, but GitHub PR API returned HTTP {exc.code}: {detail or exc.reason}"
+        except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+            return None, f"Branch pushed, but GitHub PR API request failed: {exc}"
+
+    gh_bin = shutil.which("gh")
+    if not gh_bin:
+        return (
+            None,
+            "Branch pushed, but PR creation skipped: neither GITHUB_TOKEN/GH_TOKEN nor the 'gh' CLI is available.",
+        )
+
+    clean_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k.upper() not in _GIT_OVERRIDE_ENV_KEYS
+    }
+    try:
+        gh_res = subprocess.run(
+            [
+                gh_bin,
+                "pr",
+                "create",
+                "--base",
+                base_branch,
+                "--head",
+                branch_name,
+                "--title",
+                pr_title,
+                "--body",
+                pr_body,
+            ],
+            cwd=str(repo_dir),
+            env=clean_env,
+            shell=False,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return None, f"Branch pushed, but 'gh pr create' failed: {exc}"
+
+    if gh_res.returncode != 0:
+        detail = gh_res.stderr.strip() or gh_res.stdout.strip() or f"exit code {gh_res.returncode}"
+        return None, f"Branch pushed, but 'gh pr create' failed: {detail}"
+
+    stdout_text = (gh_res.stdout or "").strip()
+    url_match = re.search(r"https://\S+", stdout_text)
+    pr_url = url_match.group(0) if url_match else (stdout_text.splitlines()[-1].strip() if stdout_text else None)
+    if not pr_url:
+        return None, "Branch pushed, but 'gh pr create' did not return a PR URL."
+    return pr_url, None
+
+
 def export_workspace_to_branch(
     branch_name: str,
     commit_message: str = "",
@@ -632,13 +851,28 @@ def export_workspace_to_branch(
     include_governance: bool = True,
     push: bool = False,
     force: bool = False,
+    create_pr: bool = False,
+    pr_title: str = "",
+    base_branch: str = "main",
 ) -> dict[str, object]:
     """Export verified workspace files into a branch of `target_repo_dir` without disturbing workspace/.git."""
     branch_err = _validate_export_branch_name(branch_name)
     if branch_err:
         return {"ok": False, "error": branch_err}
 
+    if create_pr:
+        push = True
+        base_err = _validate_export_branch_name(base_branch)
+        if base_err:
+            return {"ok": False, "error": f"Invalid base_branch: {base_err}"}
+        if branch_name == base_branch:
+            return {
+                "ok": False,
+                "error": f"Cannot create a pull request where branch_name and base_branch are both '{branch_name}'.",
+            }
+
     commit_msg = (commit_message or "").strip() or "feat(juno-ai): export verified workspace build"
+    effective_pr_title = (pr_title or "").strip() or commit_msg
 
     ws_root = WORKSPACE_DIR.resolve()
     if not ws_root.is_dir():
@@ -798,14 +1032,29 @@ def export_workspace_to_branch(
                 }
             pushed = True
 
-        return {
+        pr_url: str | None = None
+        pr_warning: str | None = None
+        if create_pr:
+            pr_body = _build_pr_body(ws_root, branch_name, files_exported)
+            pr_url, pr_warning = _create_github_pr(
+                repo_dir=repo_dir,
+                branch_name=branch_name,
+                base_branch=base_branch,
+                pr_title=effective_pr_title,
+                pr_body=pr_body,
+            )
+
+        result: dict[str, object] = {
             "ok": True,
             "branch": branch_name,
             "commit_sha": commit_sha,
             "files_exported": files_exported,
             "pushed": pushed,
-            "pr_url": None,
+            "pr_url": pr_url,
         }
+        if pr_warning:
+            result["pr_warning"] = pr_warning
+        return result
     finally:
         if copied_any and not committed:
             _target_git(repo_dir, "reset", "--hard", "HEAD")
