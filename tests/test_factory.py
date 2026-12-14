@@ -3529,5 +3529,130 @@ class TestWorkspaceBranchExport(unittest.TestCase):
         )
 
 
+class TestPhase3ExportIntegrations(unittest.TestCase):
+    """Tests for Phase 3 CLI flags in pipeline/orchestrator.py and /api/workspace/export-branch."""
+
+    def test_cli_export_branch_runs_on_success_and_skips_on_failure(self):
+        import contextlib
+        import io
+        from pipeline.orchestrator import FactoryPipelineResult, main as orchestrator_main
+
+        ok_factory_res = FactoryPipelineResult(
+            project_prompt="build cli",
+            success=True,
+            total_steps=3,
+            total_tokens=100,
+            total_elapsed_sec=1.2,
+        )
+        export_payload = {
+            "ok": True,
+            "branch": "feat/cli-out",
+            "commit_sha": "abc123def456",
+            "files_exported": ["app.py"],
+            "pushed": True,
+            "pr_url": "https://github.com/acme/demo/pull/7",
+        }
+
+        buf = io.StringIO()
+        with patch.object(
+            sys,
+            "argv",
+            ["orchestrator.py", "build", "cli", "--export-branch", "feat/cli-out", "--push-branch", "--create-pr"],
+        ), patch("pipeline.orchestrator.run_software_factory", return_value=ok_factory_res), patch(
+            "tools.export_workspace_to_branch", return_value=export_payload
+        ) as mock_export, contextlib.redirect_stdout(buf):
+            orchestrator_main()
+
+        mock_export.assert_called_once_with(
+            branch_name="feat/cli-out",
+            push=True,
+            create_pr=True,
+        )
+        out = buf.getvalue()
+        self.assertIn("feat/cli-out", out)
+        self.assertIn("abc123def456", out)
+        self.assertIn("https://github.com/acme/demo/pull/7", out)
+
+        # Failed export prints clear error
+        err_buf = io.StringIO()
+        with patch.object(
+            sys,
+            "argv",
+            ["orchestrator.py", "build", "cli", "--export-branch", "feat/fail"],
+        ), patch("pipeline.orchestrator.run_software_factory", return_value=ok_factory_res), patch(
+            "tools.export_workspace_to_branch", return_value={"ok": False, "error": "Working tree dirty"}
+        ), contextlib.redirect_stdout(err_buf):
+            orchestrator_main()
+        self.assertIn("Working tree dirty", err_buf.getvalue())
+
+        # Failed factory run must not export
+        fail_factory_res = FactoryPipelineResult(
+            project_prompt="build cli",
+            success=False,
+            total_steps=1,
+            total_tokens=20,
+            total_elapsed_sec=0.5,
+        )
+        with patch.object(
+            sys,
+            "argv",
+            ["orchestrator.py", "build", "cli", "--export-branch", "feat/skip"],
+        ), patch("pipeline.orchestrator.run_software_factory", return_value=fail_factory_res), patch(
+            "tools.export_workspace_to_branch"
+        ) as mock_export_fail, contextlib.redirect_stdout(io.StringIO()):
+            orchestrator_main()
+        mock_export_fail.assert_not_called()
+
+    def test_web_api_export_branch_success_and_error(self):
+        client = TestClient(web_server.app)
+        headers = {"X-Juno-Token": web_server.SESSION_TOKEN}
+
+        success_res = {
+            "ok": True,
+            "branch": "feat/web-out",
+            "commit_sha": "deadbeef01",
+            "files_exported": ["main.py"],
+            "pushed": True,
+            "pr_url": "https://github.com/acme/demo/pull/42",
+        }
+        with patch("tools.export_workspace_to_branch", return_value=success_res) as mock_export:
+            resp = client.post(
+                "/api/workspace/export-branch",
+                headers=headers,
+                json={
+                    "branch_name": "feat/web-out",
+                    "commit_message": "feat: web export",
+                    "push": True,
+                    "create_pr": True,
+                    "pr_title": "PR Title",
+                    "base_branch": "develop",
+                    "force": True,
+                },
+            )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json(), success_res)
+        mock_export.assert_called_once_with(
+            branch_name="feat/web-out",
+            commit_message="feat: web export",
+            push=True,
+            create_pr=True,
+            pr_title="PR Title",
+            base_branch="develop",
+            force=True,
+        )
+
+        with patch(
+            "tools.export_workspace_to_branch",
+            return_value={"ok": False, "error": "Invalid branch name"},
+        ):
+            err_resp = client.post(
+                "/api/workspace/export-branch",
+                headers=headers,
+                json={"branch_name": "bad..branch"},
+            )
+        self.assertEqual(err_resp.status_code, 400)
+        self.assertEqual(err_resp.json(), {"detail": "Invalid branch name"})
+
+
 if __name__ == "__main__":
     unittest.main()

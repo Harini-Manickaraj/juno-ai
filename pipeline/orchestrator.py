@@ -1408,6 +1408,21 @@ def main() -> None:
     parser.add_argument("--pause-after-spec", action="store_true",
                         help="Pause after Stage 2 for manual spec review before Stage 3")
     parser.add_argument("--undo", action="store_true", help="Roll back the last workspace checkpoint")
+    parser.add_argument(
+        "--export-branch",
+        default=None,
+        help="Export verified workspace to a Git branch after a successful factory run",
+    )
+    parser.add_argument(
+        "--push-branch",
+        action="store_true",
+        help="Push the exported branch to origin (used with --export-branch)",
+    )
+    parser.add_argument(
+        "--create-pr",
+        action="store_true",
+        help="Create a GitHub Pull Request for the exported branch (used with --export-branch)",
+    )
     args = parser.parse_args()
 
     if args.undo:
@@ -1437,6 +1452,27 @@ def main() -> None:
     print(f"FACTORY RUN {'SUCCEEDED' if result.success else 'FAILED'}")
     print(f"Total Steps: {result.total_steps} | Total Tokens: {result.total_tokens} | Time: {result.total_elapsed_sec}s")
     print("=" * 65)
+
+    if args.export_branch:
+        if result.success:
+            export_res = tools.export_workspace_to_branch(
+                branch_name=args.export_branch,
+                push=args.push_branch,
+                create_pr=args.create_pr,
+            )
+            if export_res.get("ok"):
+                print(f"Exported Branch: {export_res.get('branch')}")
+                print(f"Commit SHA:      {export_res.get('commit_sha')}")
+                if export_res.get("pr_url"):
+                    print(f"PR URL:          {export_res.get('pr_url')}")
+                elif args.create_pr:
+                    print("PR URL:          None")
+                if export_res.get("pr_warning"):
+                    print(f"PR Warning:      {export_res.get('pr_warning')}")
+            else:
+                print(f"Export Error:    {export_res.get('error', 'Unknown export error.')}")
+        else:
+            print("Skipping branch export because the factory run failed.")
 
 
 if __name__ == "__main__":

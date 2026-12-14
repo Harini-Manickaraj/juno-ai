@@ -340,6 +340,16 @@ class WorkspaceFixRequest(BaseModel):
     target_file: str = ""
 
 
+class ExportBranchRequest(BaseModel):
+    branch_name: str
+    commit_message: str = ""
+    push: bool = False
+    create_pr: bool = False
+    pr_title: str = ""
+    base_branch: str = "main"
+    force: bool = False
+
+
 def _find_blocked_command_pattern(cmd: str) -> Optional[str]:
     """Return the first matching COMMAND_DENYLIST pattern, or None if allowed."""
     for blocked in tools.COMMAND_DENYLIST:
@@ -518,6 +528,28 @@ async def fix_workspace(req: WorkspaceFixRequest) -> Dict[str, Any]:
         "diff": get_diff()["diff"],
         "files": _list_workspace_files(),
     }
+
+
+@app.post("/api/workspace/export-branch")
+async def export_workspace_branch(req: ExportBranchRequest) -> Dict[str, Any]:
+    """Export verified workspace files into a Git branch and optional GitHub PR without blocking."""
+    _require_factory_idle()
+    res = await asyncio.to_thread(
+        tools.export_workspace_to_branch,
+        branch_name=req.branch_name,
+        commit_message=req.commit_message,
+        push=req.push,
+        create_pr=req.create_pr,
+        pr_title=req.pr_title,
+        base_branch=req.base_branch,
+        force=req.force,
+    )
+    if not res.get("ok"):
+        raise HTTPException(
+            status_code=400,
+            detail=str(res.get("error") or "Workspace export failed."),
+        )
+    return res
 
 
 @app.websocket("/ws/terminal")
