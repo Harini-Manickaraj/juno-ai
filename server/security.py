@@ -89,8 +89,13 @@ def _is_hosted_deployment() -> bool:
 
 
 def _is_hosted_misconfigured() -> bool:
-    """Return True when hosted mode lacks a valid >=12-char JUNO_APP_PASSWORD."""
-    return _is_hosted_deployment() and len(_get_app_password()) < APP_PASSWORD_MIN_LEN
+    """Return True when hosted mode has a weak (<12-char) password or JUNO_REQUIRE_AUTH=1 without a valid password."""
+    if not _is_hosted_deployment():
+        return False
+    password = _get_app_password()
+    if password:
+        return len(password) < APP_PASSWORD_MIN_LEN
+    return os.getenv("JUNO_REQUIRE_AUTH", "").strip() == "1"
 
 
 def _verify_basic_auth(auth_header: Optional[str], expected_password: str) -> bool:

@@ -1033,16 +1033,28 @@ class TestAppWidePasswordAuth(unittest.TestCase):
             self.assertEqual(bad_ws.exception.code, 1008)
 
     def test_hosted_mode_without_valid_password_returns_503(self):
-        """Hosted mode (RENDER=true or PORT without opt-out) without >=12-char password blocks with 503."""
+        """Hosted mode allows open demo access when JUNO_APP_PASSWORD is unset, unless JUNO_REQUIRE_AUTH=1 or password <12 chars."""
         from starlette.websockets import WebSocketDisconnect
 
         client = TestClient(web_server.app)
         expected_msg = "Server misconfigured: JUNO_APP_PASSWORD must be set for public/hosted deployments"
 
+        # Open demo deployments on Render/hosted PORT work directly when JUNO_APP_PASSWORD is unset
+        for open_patch in (
+            {"RENDER": "true", "JUNO_APP_PASSWORD": "", "JUNO_REQUIRE_AUTH": ""},
+            {"PORT": "10000", "JUNO_APP_PASSWORD": "", "JUNO_REQUIRE_AUTH": ""},
+            {"PORT": "10000", "JUNO_ALLOW_UNAUTHENTICATED": "1", "JUNO_APP_PASSWORD": ""},
+        ):
+            with patch.dict("os.environ", open_patch):
+                open_res = client.get("/")
+                self.assertEqual(open_res.status_code, 200)
+                self.assertIn(web_server.SESSION_TOKEN, open_res.text)
+
+        # Explicit JUNO_REQUIRE_AUTH=1 without password or a weak (<12-char) password blocks with 503 / 1008
         for env_patch in (
-            {"RENDER": "true", "JUNO_APP_PASSWORD": ""},
+            {"RENDER": "true", "JUNO_APP_PASSWORD": "", "JUNO_REQUIRE_AUTH": "1"},
             {"RENDER": "true", "JUNO_APP_PASSWORD": "short-pw"},
-            {"PORT": "10000", "JUNO_APP_PASSWORD": "", "JUNO_ALLOW_UNAUTHENTICATED": ""},
+            {"PORT": "10000", "JUNO_APP_PASSWORD": "", "JUNO_REQUIRE_AUTH": "1", "JUNO_ALLOW_UNAUTHENTICATED": ""},
         ):
             with patch.dict("os.environ", env_patch):
                 root_res = client.get("/")
@@ -1065,12 +1077,6 @@ class TestAppWidePasswordAuth(unittest.TestCase):
                     ):
                         pass
                 self.assertEqual(ws_ctx.exception.code, 1008)
-
-        with patch.dict(
-            "os.environ",
-            {"PORT": "10000", "JUNO_ALLOW_UNAUTHENTICATED": "1", "JUNO_APP_PASSWORD": ""},
-        ):
-            self.assertEqual(client.get("/").status_code, 200)
 
     def test_juno_app_password_and_secrets_stripped_from_subprocesses(self):
         """JUNO_APP_PASSWORD, GEMINI_API_KEY, and GITHUB_TOKEN must be stripped in tools and WS terminal."""
