@@ -71,3 +71,22 @@ export async function apiFetch(url, options = {}) {
 export function clearCachedSessionToken() {
   sessionToken = '';
 }
+
+export async function exportWorkspaceBranch(payload) {
+  const res = await apiFetch('/api/workspace/export-branch', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload || {})
+  });
+  let data = {};
+  try {
+    data = await res.json();
+  } catch (_err) {
+    data = {};
+  }
+  if (!res.ok) {
+    const detail = (data && data.detail) || `Export failed (HTTP ${res.status})`;
+    throw new Error(detail);
+  }
+  return data;
+}

@@ -1,4 +1,4 @@
-import { apiFetch, getSessionToken } from './js/api.js';
+import { apiFetch, exportWorkspaceBranch, getSessionToken } from './js/api.js';
 import {
   BASE_TITLE,
   STAGE_KEYS,
@@ -56,6 +56,8 @@ let isPipelineRunning = false;
 let activeApprovalBox = null;
 let pendingToolPills = [];
 let showRawArtifact = false;
+let stage6Completed = false;
+let isExportingBranch = false;
 
 const stageState = {
   currentStageKey: null,
@@ -130,6 +132,200 @@ function openWorkspacePreview() {
   const url = `/workspace-preview/${htmlFile.split('/').map(encodeURIComponent).join('/')}`;
   window.open(url, '_blank', 'noopener');
   return true;
+}
+
+function suggestExportBranchName() {
+  const now = new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  const stamp =
+    `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-` +
+    `${pad(now.getHours())}${pad(now.getMinutes())}`;
+  return `juno/build-${stamp}`;
+}
+
+function updateExportButton() {
+  const btn = $('exportBranchBtn');
+  if (!btn) return;
+  const hasFiles = workspaceFiles.length > 0;
+  const canExport = hasFiles && !isPipelineRunning;
+  const highlighted = canExport && stage6Completed;
+  btn.disabled = !canExport;
+  btn.classList.toggle('ready', highlighted);
+  if (!hasFiles) {
+    btn.title = 'Export Branch / PR activates once workspace files exist';
+  } else if (isPipelineRunning) {
+    btn.title = 'Wait for the active pipeline run to finish before exporting';
+  } else if (highlighted) {
+    btn.title = 'Stage 6 complete — export verified build to a Git branch or GitHub PR';
+  } else {
+    btn.title = 'Export workspace files to a Git branch or GitHub PR';
+  }
+}
+
+function clearExportModalBanner() {
+  const banner = $('exportModalBanner');
+  if (!banner) return;
+  banner.hidden = true;
+  banner.className = 'export-banner';
+  banner.textContent = '';
+}
+
+function showExportModalSuccess(res) {
+  const banner = $('exportModalBanner');
+  if (!banner) return;
+  banner.textContent = '';
+  banner.className = 'export-banner success';
+  banner.setAttribute('role', 'status');
+
+  const title = document.createElement('div');
+  title.className = 'export-banner-title';
+  title.textContent = 'Export complete';
+  banner.appendChild(title);
+
+  const meta = document.createElement('div');
+  meta.className = 'export-banner-meta';
+  const branchSpan = document.createElement('span');
+  branchSpan.textContent = `Branch: ${res.branch || ''}`;
+  meta.appendChild(branchSpan);
+
+  if (res.commit_sha) {
+    const shaSpan = document.createElement('span');
+    shaSpan.textContent = `Commit: ${String(res.commit_sha).slice(0, 12)}`;
+    shaSpan.title = String(res.commit_sha);
+    meta.appendChild(shaSpan);
+  }
+  banner.appendChild(meta);
+
+  if (res.pr_url && /^https?:\/\//i.test(String(res.pr_url))) {
+    const linkRow = document.createElement('div');
+    linkRow.className = 'export-banner-link-row';
+    const link = document.createElement('a');
+    link.className = 'export-banner-link';
+    link.href = String(res.pr_url);
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.textContent = `Open Pull Request: ${res.pr_url}`;
+    linkRow.appendChild(link);
+    banner.appendChild(linkRow);
+  }
+
+  if (res.pr_warning) {
+    const warn = document.createElement('div');
+    warn.className = 'export-banner-warning';
+    warn.textContent = String(res.pr_warning);
+    banner.appendChild(warn);
+  }
+
+  banner.hidden = false;
+}
+
+function showExportModalError(message) {
+  const banner = $('exportModalBanner');
+  if (!banner) return;
+  banner.textContent = '';
+  banner.className = 'export-banner error';
+  banner.setAttribute('role', 'alert');
+
+  const title = document.createElement('div');
+  title.className = 'export-banner-title';
+  title.textContent = 'Export failed';
+  banner.appendChild(title);
+
+  const body = document.createElement('div');
+  body.className = 'export-banner-msg';
+  body.textContent = String(message || 'Workspace export failed.');
+  banner.appendChild(body);
+
+  banner.hidden = false;
+}
+
+function openExportBranchModal() {
+  if (isPipelineRunning || workspaceFiles.length === 0) return;
+  const modal = $('exportBranchModal');
+  const branchInput = $('exportBranchName');
+  const commitInput = $('exportCommitMessage');
+  const pushBox = $('exportPushCheckbox');
+  const prBox = $('exportCreatePrCheckbox');
+  const baseInput = $('exportBaseBranch');
+  const cancelBtn = $('exportModalCancelBtn');
+  const submitBtn = $('exportModalSubmitBtn');
+  if (!modal) return;
+
+  if (branchInput) branchInput.value = suggestExportBranchName();
+  if (commitInput && !commitInput.value.trim()) commitInput.value = '';
+  if (pushBox) pushBox.checked = false;
+  if (prBox) prBox.checked = false;
+  if (baseInput && !baseInput.value.trim()) baseInput.value = 'main';
+  if (cancelBtn) cancelBtn.textContent = 'Cancel';
+  if (submitBtn) {
+    submitBtn.disabled = false;
+    submitBtn.textContent = 'Export';
+  }
+  clearExportModalBanner();
+  modal.hidden = false;
+  if (branchInput) {
+    branchInput.focus();
+    branchInput.select();
+  }
+}
+
+function closeExportBranchModal() {
+  if (isExportingBranch) return;
+  const modal = $('exportBranchModal');
+  if (modal) modal.hidden = true;
+}
+
+async function submitExportBranch(event) {
+  event.preventDefault();
+  if (isExportingBranch) return;
+
+  const branchName = ($('exportBranchName') && $('exportBranchName').value.trim()) || '';
+  const commitMessage = ($('exportCommitMessage') && $('exportCommitMessage').value.trim()) || '';
+  const createPr = Boolean($('exportCreatePrCheckbox') && $('exportCreatePrCheckbox').checked);
+  const push = createPr || Boolean($('exportPushCheckbox') && $('exportPushCheckbox').checked);
+  const baseBranch = ($('exportBaseBranch') && $('exportBaseBranch').value.trim()) || 'main';
+  const submitBtn = $('exportModalSubmitBtn');
+  const cancelBtn = $('exportModalCancelBtn');
+
+  if (!branchName) {
+    showExportModalError('Branch name is required.');
+    return;
+  }
+
+  isExportingBranch = true;
+  clearExportModalBanner();
+  if (submitBtn) {
+    submitBtn.disabled = true;
+    submitBtn.textContent = 'Exporting\u2026';
+  }
+  if (cancelBtn) cancelBtn.disabled = true;
+
+  try {
+    const res = await exportWorkspaceBranch({
+      branch_name: branchName,
+      commit_message: commitMessage,
+      push,
+      create_pr: createPr,
+      base_branch: baseBranch
+    });
+    showExportModalSuccess(res);
+    if (cancelBtn) cancelBtn.textContent = 'Close';
+    const prNote = res.pr_url ? ` | PR: ${res.pr_url}` : '';
+    addFeedText(
+      'Git Export Complete:',
+      `Branch ${res.branch} (${String(res.commit_sha || '').slice(0, 12)})${prNote}`,
+      'pass'
+    );
+  } catch (err) {
+    showExportModalError(err && err.message ? err.message : 'Workspace export failed.');
+  } finally {
+    isExportingBranch = false;
+    if (submitBtn) {
+      submitBtn.disabled = false;
+      submitBtn.textContent = 'Export';
+    }
+    if (cancelBtn) cancelBtn.disabled = false;
+  }
 }
 
 function setSessionHeader(promptText) {
@@ -382,6 +578,7 @@ function updateEditorChrome() {
   renderSyntaxHighlight(activeFile);
   updateCursorStatus(activeFile);
   updatePreviewButtons();
+  updateExportButton();
 }
 
 function syncTabsAndTree() {
@@ -427,6 +624,7 @@ async function refreshWorkspace(selectIfEmpty = false) {
 
   syncTabsAndTree();
   updatePreviewButtons();
+  updateExportButton();
 
   // Never yank active tab when agents write files in the background
   if (!activeFile && workspaceFiles.length > 0 && (selectIfEmpty || openTabs.length === 0)) {
@@ -679,6 +877,7 @@ async function resetWorkspace() {
   openTabs = [];
   workspaceFiles = [];
   showRawArtifact = false;
+  stage6Completed = false;
   unlockedTestFiles.clear();
   clearEditorBuffers();
   syncTabsAndTree();
@@ -887,8 +1086,12 @@ async function connectFactoryStream(sessionId, fromIndex = -1, retryAttempted = 
           data.success || data.skipped ? 'running' : 'error'
         );
       }
+      if (data.stage_key === 'reviewer' && (data.success || data.skipped)) {
+        stage6Completed = true;
+      }
       await refreshWorkspace(false);
     } else if (data.type === 'pipeline_done') {
+      stage6Completed = true;
       setUiStatus(`Stage ${STAGE_KEYS.length}/${STAGE_KEYS.length} \u00b7 Done`, 'done');
       addFeedText(
         'Pipeline Complete!',
@@ -966,6 +1169,7 @@ async function startFactory(iterateOverride = null) {
   const pauseAfterSpec = Boolean(pauseSpecEl && pauseSpecEl.checked) && !iterate;
 
   isPipelineRunning = true;
+  stage6Completed = false;
   lastEventIndex = -1;
   const feedEl = $('feed');
   if (feedEl) feedEl.innerHTML = '';
@@ -1225,6 +1429,21 @@ function wireEventListeners() {
   on($('resetBtn'), 'click', resetWorkspace);
   on($('livePreviewBtn'), 'click', openWorkspacePreview);
   on($('openPreviewBtn'), 'click', openWorkspacePreview);
+  on($('exportBranchBtn'), 'click', openExportBranchModal);
+  on($('exportModalCancelBtn'), 'click', closeExportBranchModal);
+  on($('exportBranchForm'), 'submit', submitExportBranch);
+  on($('exportCreatePrCheckbox'), 'change', () => {
+    const prBox = $('exportCreatePrCheckbox');
+    const pushBox = $('exportPushCheckbox');
+    if (prBox && prBox.checked && pushBox) {
+      pushBox.checked = true;
+    }
+  });
+  on($('exportBranchModal'), 'click', (e) => {
+    if (e.target === $('exportBranchModal')) {
+      closeExportBranchModal();
+    }
+  });
 
   on($('actExplorer'), 'click', toggleExplorer);
   on($('toggleBottomBtn'), 'click', toggleBottomPanel);
@@ -1388,6 +1607,7 @@ function wireEventListeners() {
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       closeExamplesMenu();
+      closeExportBranchModal();
     } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
       if (canEditFile(activeFile)) {
         e.preventDefault();

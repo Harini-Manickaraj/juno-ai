@@ -51,6 +51,10 @@
         <span class="preview-dot" aria-hidden="true"></span>
         <span>Live Preview</span>
       </button>
+      <button type="button" id="exportBranchBtn" class="title-btn export-pill-btn" title="Export workspace to a Git branch or GitHub PR" disabled>
+        <span class="export-dot" aria-hidden="true"></span>
+        <span>Export Branch / PR</span>
+      </button>
       <button type="button" id="undoBtn" class="title-btn ghost-btn" title="Roll back to previous Git checkpoint">Undo</button>
       <button type="button" id="resetBtn" class="title-btn ghost-btn" title="Reset workspace">Reset</button>
       <span class="title-divider" aria-hidden="true"></span>
@@ -356,6 +360,37 @@
         <button type="button" id="confirmModalCancelBtn" class="ghost-btn">Cancel</button>
         <button type="button" id="confirmModalOkBtn" class="btn-primary">Confirm</button>
       </div>
+    </div>
+  </div>
+
+  <div id="exportBranchModal" class="modal-backdrop" hidden>
+    <div class="modal-dialog export-modal-dialog" role="dialog" aria-modal="true" aria-labelledby="exportModalTitle">
+      <div class="modal-header">
+        <h3 id="exportModalTitle">Export Workspace to Git Branch / PR</h3>
+      </div>
+      <form id="exportBranchForm" class="export-form">
+        <div class="export-field">
+          <label for="exportBranchName">Branch Name</label>
+          <input id="exportBranchName" type="text" required placeholder="juno/build-20261214-1000" autocomplete="off" />
+        </div>
+        <div class="export-field">
+          <label for="exportCommitMessage">Commit Message</label>
+          <input id="exportCommitMessage" type="text" placeholder="feat(juno-ai): export verified workspace build" autocomplete="off" />
+        </div>
+        <div class="export-checkboxes">
+          <label class="checkbox-label"><input type="checkbox" id="exportPushCheckbox" /> Push to origin</label>
+          <label class="checkbox-label"><input type="checkbox" id="exportCreatePrCheckbox" /> Open GitHub Pull Request</label>
+        </div>
+        <div class="export-field">
+          <label for="exportBaseBranch">Base Branch</label>
+          <input id="exportBaseBranch" type="text" value="main" placeholder="main" autocomplete="off" />
+        </div>
+        <div id="exportModalBanner" class="export-banner" role="status" aria-live="polite" hidden></div>
+        <div class="modal-actions">
+          <button type="button" id="exportModalCancelBtn" class="ghost-btn">Cancel</button>
+          <button type="submit" id="exportModalSubmitBtn" class="btn-primary">Export</button>
+        </div>
+      </form>
     </div>
   </div>
 </body>
