@@ -20,7 +20,7 @@ from tooling.knowledge_graph import (
     _is_test_filename,
     _normalize_rel_path,
 )
-from tooling.sandbox import _is_env_name, _make_safe_env
+from tooling.sandbox import _is_env_name, _make_safe_env, get_gemini_api_key
 
 BLIND_TEST_ALLOWED_READS = frozenset({
     "intent.md",
@@ -404,13 +404,13 @@ def spawn_subagent(
 
     ws_root = Path(workspace_dir).expanduser().resolve()
     ws_root.mkdir(parents=True, exist_ok=True)
-    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    api_key = get_gemini_api_key()
     if not api_key:
         return SubagentResult(
             role=role,
             success=False,
             summary="GEMINI_API_KEY is missing.",
-            error="Missing GEMINI_API_KEY in .env",
+            error="Missing GEMINI_API_KEY in environment or .env",
         )
 
     files_written: List[str] = []

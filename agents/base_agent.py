@@ -241,13 +241,13 @@ class SpecializedAgent:
         confirm_fn: Optional[Callable[[str], bool]] = None,
         cancel_event: Optional[threading.Event] = None,
     ) -> AgentRunResult:
-        api_key = os.getenv("GEMINI_API_KEY", "").strip()
+        api_key = tools.get_gemini_api_key()
         if not api_key:
             return AgentRunResult(
                 role=self.role,
                 success=False,
                 summary="GEMINI_API_KEY is missing.",
-                error="Missing GEMINI_API_KEY in .env",
+                error="Missing GEMINI_API_KEY in environment or .env",
             )
 
         client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=90000, retry_options=types.HttpRetryOptions(attempts=1)))

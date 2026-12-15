@@ -1022,6 +1022,9 @@ async function refreshHealth() {
       if (isDemoMode) {
         apiEl.textContent = 'Demo Mode';
         apiEl.className = 'health-pill ok';
+      } else if (data.auth_required && typeof data.api_key_configured !== 'boolean') {
+        apiEl.textContent = 'Auth Required';
+        apiEl.className = 'health-pill';
       } else {
         apiEl.textContent = data.api_key_configured ? 'API Key \u2713' : 'API Key Missing';
         apiEl.className = 'health-pill ' + (data.api_key_configured ? 'ok' : 'warn');

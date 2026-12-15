@@ -1283,6 +1283,55 @@ class TestAppWidePasswordAuth(unittest.TestCase):
                 self.assertEqual(mut_res.status_code, 403)
                 self.assertEqual(mut_res.json()["detail"], "Demo mode is read-only")
 
+    def test_health_reports_api_key_configured_from_os_environ_without_env_file(self):
+        """GET /api/health returns api_key_configured=True when GEMINI_API_KEY is only in os.environ."""
+        client = TestClient(web_server.app)
+        missing_env_file = self._temp_dir / "nonexistent.env"
+        password = "strong-app-password-99"
+
+        # 1) Plain GEMINI_API_KEY in os.environ on Render with no .env file
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in {"GEMINI_API_KEY", "GOOGLE_API_KEY", "JUNO_DEMO_MODE", "JUNO_ENV_FILE"}
+        }
+        clean_env.update({
+            "RENDER": "true",
+            "JUNO_APP_PASSWORD": password,
+            "JUNO_ENV_FILE": str(missing_env_file),
+            "GEMINI_API_KEY": '  "render-platform-gemini-key"  ',
+        })
+        with patch.dict("os.environ", clean_env, clear=True), patch(
+            "tooling.sandbox.resolve_env_file", return_value=missing_env_file
+        ):
+            tools.load_app_env()
+            self.assertEqual(os.environ.get("GEMINI_API_KEY"), "render-platform-gemini-key")
+            health_res = client.get("/api/health", headers=self._basic_header(password))
+            self.assertEqual(health_res.status_code, 200)
+            self.assertTrue(health_res.json()["api_key_configured"])
+            self.assertFalse(health_res.json()["demo_mode"])
+
+        # 2) GOOGLE_API_KEY fallback in os.environ with no .env file
+        google_only_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in {"GEMINI_API_KEY", "GOOGLE_API_KEY", "JUNO_DEMO_MODE", "JUNO_ENV_FILE"}
+        }
+        google_only_env.update({
+            "RENDER": "true",
+            "JUNO_APP_PASSWORD": password,
+            "JUNO_ENV_FILE": str(missing_env_file),
+            "GOOGLE_API_KEY": " 'render-google-fallback-key' ",
+        })
+        with patch.dict("os.environ", google_only_env, clear=True), patch(
+            "tooling.sandbox.resolve_env_file", return_value=missing_env_file
+        ):
+            tools.load_app_env()
+            self.assertEqual(os.environ.get("GEMINI_API_KEY"), "render-google-fallback-key")
+            health_res = client.get("/api/health", headers=self._basic_header(password))
+            self.assertEqual(health_res.status_code, 200)
+            self.assertTrue(health_res.json()["api_key_configured"])
+
 
 if __name__ == "__main__":
     unittest.main()

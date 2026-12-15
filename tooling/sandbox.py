@@ -216,13 +216,46 @@ def resolve_env_file() -> Path:
     return (BASE_DIR / ".env").resolve()
 
 
+def _strip_env_quotes(value: str) -> str:
+    """Strip surrounding whitespace and matching single/double quotes from an env value."""
+    cleaned = (value or "").strip()
+    if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in {"'", '"'}:
+        cleaned = cleaned[1:-1].strip()
+    return cleaned
+
+
+def get_gemini_api_key() -> str:
+    """Return sanitized GEMINI_API_KEY or GOOGLE_API_KEY fallback from os.environ."""
+    for key_name in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
+        val = _strip_env_quotes(os.environ.get(key_name, ""))
+        if val:
+            return val
+    return ""
+
+
 def load_app_env() -> Path:
-    """Load environment variables from the resolved external or repo .env file."""
+    """Load environment variables from the resolved .env file without clobbering platform env vars."""
+    pre_gemini = _strip_env_quotes(os.environ.get("GEMINI_API_KEY", ""))
+    pre_google = _strip_env_quotes(os.environ.get("GOOGLE_API_KEY", ""))
+
     env_path = resolve_env_file()
     if env_path.is_file():
+        if not pre_gemini and "GEMINI_API_KEY" in os.environ:
+            os.environ.pop("GEMINI_API_KEY", None)
+        if not pre_google and "GOOGLE_API_KEY" in os.environ:
+            os.environ.pop("GOOGLE_API_KEY", None)
         load_dotenv(dotenv_path=env_path, override=False)
-    else:
-        load_dotenv(override=False)
+
+    resolved_gemini = pre_gemini or _strip_env_quotes(os.environ.get("GEMINI_API_KEY", ""))
+    resolved_google = pre_google or _strip_env_quotes(os.environ.get("GOOGLE_API_KEY", ""))
+
+    if resolved_gemini:
+        os.environ["GEMINI_API_KEY"] = resolved_gemini
+    elif resolved_google:
+        os.environ["GEMINI_API_KEY"] = resolved_google
+    if resolved_google:
+        os.environ["GOOGLE_API_KEY"] = resolved_google
+
     return env_path
 
 

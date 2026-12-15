@@ -528,7 +528,7 @@ def health(request: Request) -> Dict[str, Any]:
         "status": "ok",
         "auth_required": auth_required,
         "demo_mode": demo_mode,
-        "api_key_configured": False if demo_mode else bool(os.getenv("GEMINI_API_KEY", "").strip()),
+        "api_key_configured": False if demo_mode else bool(tools.get_gemini_api_key()),
         "git_available": bool(shutil.which("git")),
         "workspace_path": str(ws),
         "workspace_name": ws.name or str(ws),
@@ -599,8 +599,11 @@ async def run_agentic_sdlc(req: AgenticRunRequest) -> Dict[str, Any]:
             status_code=400,
             detail=f"Project prompt exceeds {MAX_PROMPT_CHARS} character limit.",
         )
-    if not os.getenv("GEMINI_API_KEY", "").strip():
-        raise HTTPException(status_code=400, detail="GEMINI_API_KEY is missing in .env")
+    if not tools.get_gemini_api_key():
+        raise HTTPException(
+            status_code=400,
+            detail="GEMINI_API_KEY is missing in environment or .env",
+        )
 
     _require_factory_idle()
     if not _AGENTIC_LOCK.acquire(blocking=False):
@@ -645,8 +648,11 @@ async def approve_agentic_plan(req: Optional[AgenticApprovePlanRequest] = None) 
         snapshot = await asyncio.to_thread(harness.approve_plan, persist=True)
         has_prompt = bool(prompt_override or snapshot.pending_prompt)
         if resume and has_prompt:
-            if not os.getenv("GEMINI_API_KEY", "").strip():
-                raise HTTPException(status_code=400, detail="GEMINI_API_KEY is missing in .env")
+            if not tools.get_gemini_api_key():
+                raise HTTPException(
+                    status_code=400,
+                    detail="GEMINI_API_KEY is missing in environment or .env",
+                )
             res = await asyncio.to_thread(harness.resume, prompt_override or None)
             payload = res.to_dict()
             payload["resumed"] = True
@@ -917,8 +923,11 @@ async def start_factory(req: FactoryRunRequest) -> Dict[str, Any]:
             status_code=400,
             detail=f"Project prompt exceeds {MAX_PROMPT_CHARS} character limit.",
         )
-    if not os.getenv("GEMINI_API_KEY", "").strip():
-        raise HTTPException(status_code=400, detail="GEMINI_API_KEY is missing in .env")
+    if not tools.get_gemini_api_key():
+        raise HTTPException(
+            status_code=400,
+            detail="GEMINI_API_KEY is missing in environment or .env",
+        )
 
     session_id = str(uuid.uuid4())
     loop = asyncio.get_running_loop()

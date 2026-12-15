@@ -30,7 +30,13 @@ from harness.hooks import (
 from harness.skills import load_skill as load_markdown_skill
 from harness.subagents import spawn_subagent
 from tooling.knowledge_graph import CodeKnowledgeGraph, _normalize_rel_path
-from tooling.sandbox import _is_env_name, _make_safe_env, get_command_timeout, get_workspace_dir
+from tooling.sandbox import (
+    _is_env_name,
+    _make_safe_env,
+    get_command_timeout,
+    get_gemini_api_key,
+    get_workspace_dir,
+)
 
 ALLOWED_ARTIFACT_NAMES = {
     "intent.md": "intent.md",
@@ -576,7 +582,7 @@ class AgenticSDLC:
             },
         )
 
-        api_key = os.getenv("GEMINI_API_KEY", "").strip()
+        api_key = get_gemini_api_key()
         if not api_key:
             snap_dict = snapshot.to_dict()
             return AgenticRunResult(
@@ -588,7 +594,7 @@ class AgenticSDLC:
                 mode_history=list(self.mode_history),
                 events=list(self._events),
                 snapshot=snap_dict,
-                error="Missing GEMINI_API_KEY in .env",
+                error="Missing GEMINI_API_KEY in environment or .env",
             )
 
         client = genai.Client(
