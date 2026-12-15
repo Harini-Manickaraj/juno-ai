@@ -1,7 +1,21 @@
-import { apiFetch, exportWorkspaceBranch, getSessionToken } from './js/api.js';
+import {
+  apiFetch,
+  approveAgenticPlan,
+  browseWorkspaceFolders,
+  createWorkspaceSubfolder,
+  exportWorkspaceBranch,
+  fetchAgenticState,
+  fetchKnowledgeGraph,
+  getSessionToken,
+  pickNativeWorkspaceFolder,
+  runAgenticLoop,
+  selectWorkspaceFolder
+} from './js/api.js';
 import {
   BASE_TITLE,
+  STAGE_ACTIVE_LABELS,
   STAGE_KEYS,
+  formatFriendlyError,
   formatStageMeta,
   formatTokens,
   resetStagePills,
@@ -58,12 +72,25 @@ let pendingToolPills = [];
 let showRawArtifact = false;
 let stage6Completed = false;
 let isExportingBranch = false;
+let isDemoMode = false;
+let demoReplayFiles = null;
+let demoReplayRunning = false;
+let demoReplayTimers = [];
+let activeWorkspacePath = '';
+let activeWorkspaceName = 'workspace';
+let currentBrowsePath = '';
+let currentBrowseParent = null;
+let isFolderPickerBusy = false;
+let isAgenticRunning = false;
+let lastPlanExists = false;
+let lastPlanApproved = false;
 
 const stageState = {
   currentStageKey: null,
   currentStageIndex: 0,
   completedStagesCount: 0,
-  stageStepCounts: {}
+  stageStepCounts: {},
+  stageStatusOverrides: {}
 };
 
 const savedContents = {};
@@ -97,7 +124,7 @@ function isFileDirty(path) {
 }
 
 function canEditFile(path) {
-  if (!path || isSpecFile(path) || isPipelineRunning) return false;
+  if (isDemoMode || !path || isSpecFile(path) || isPipelineRunning) return false;
   if (isTestFile(path) && !unlockedTestFiles.has(path)) return false;
   return true;
 }
@@ -147,11 +174,13 @@ function updateExportButton() {
   const btn = $('exportBranchBtn');
   if (!btn) return;
   const hasFiles = workspaceFiles.length > 0;
-  const canExport = hasFiles && !isPipelineRunning;
+  const canExport = hasFiles && !isPipelineRunning && !isDemoMode;
   const highlighted = canExport && stage6Completed;
   btn.disabled = !canExport;
   btn.classList.toggle('ready', highlighted);
-  if (!hasFiles) {
+  if (isDemoMode) {
+    btn.title = 'Disabled in Public Demo Mode (read-only)';
+  } else if (!hasFiles) {
     btn.title = 'Export Branch / PR activates once workspace files exist';
   } else if (isPipelineRunning) {
     btn.title = 'Wait for the active pipeline run to finish before exporting';
@@ -159,6 +188,551 @@ function updateExportButton() {
     btn.title = 'Stage 6 complete — export verified build to a Git branch or GitHub PR';
   } else {
     btn.title = 'Export workspace files to a Git branch or GitHub PR';
+  }
+}
+
+function updateWorkspaceBadge(wsPath, wsName) {
+  if (typeof wsPath === 'string' && wsPath) {
+    activeWorkspacePath = wsPath;
+  }
+  if (typeof wsName === 'string' && wsName) {
+    activeWorkspaceName = wsName;
+  }
+  const badge = $('activeWorkspaceBadge');
+  const openBtn = $('openFolderBtn');
+  const label = activeWorkspaceName || 'workspace';
+  const fullTitle = activeWorkspacePath || label;
+  if (badge) {
+    badge.textContent = label;
+    badge.title = fullTitle;
+  }
+  if (openBtn && !isDemoMode) {
+    openBtn.title = `Open Project Folder (${fullTitle})`;
+  }
+  const psPrompt = document.querySelector('.ps-prompt');
+  if (psPrompt) {
+    psPrompt.textContent = `PS ${label}>`;
+  }
+}
+
+function showToast(title, detail = '', variant = 'success') {
+  const container = $('toastContainer');
+  if (!container) return;
+  const toast = document.createElement('div');
+  toast.className = `juno-toast ${variant}`;
+
+  const titleEl = document.createElement('div');
+  titleEl.className = 'juno-toast-title';
+  titleEl.textContent = String(title || '');
+  toast.appendChild(titleEl);
+
+  if (detail) {
+    const detailEl = document.createElement('div');
+    detailEl.className = 'juno-toast-detail';
+    detailEl.textContent = String(detail);
+    detailEl.title = String(detail);
+    toast.appendChild(detailEl);
+  }
+
+  container.appendChild(toast);
+  window.setTimeout(() => {
+    toast.remove();
+  }, 3800);
+}
+
+function clearFolderPickerBanner() {
+  const banner = $('folderPickerBanner');
+  if (!banner) return;
+  banner.hidden = true;
+  banner.className = 'folder-picker-banner';
+  banner.textContent = '';
+}
+
+function showFolderPickerBanner(message, variant = 'info') {
+  const banner = $('folderPickerBanner');
+  if (!banner) return;
+  banner.className = `folder-picker-banner ${variant}`;
+  banner.textContent = String(message || '');
+  banner.hidden = false;
+}
+
+function renderFolderBreadcrumbs(data) {
+  const container = $('folderBreadcrumbs');
+  if (!container) return;
+  container.innerHTML = '';
+
+  const drives = Array.isArray(data.drives) ? data.drives : [];
+  if (drives.length > 0) {
+    const drivesBtn = document.createElement('button');
+    drivesBtn.type = 'button';
+    drivesBtn.className = 'folder-crumb-btn' + (data.at_top_level && !data.path ? ' active' : '');
+    drivesBtn.textContent = 'Drives';
+    drivesBtn.addEventListener('click', () => loadBrowseDirectory('__drives__'));
+    container.appendChild(drivesBtn);
+  }
+
+  const crumbs = Array.isArray(data.breadcrumbs) ? data.breadcrumbs : [];
+  crumbs.forEach((crumb, idx) => {
+    if (container.childNodes.length > 0) {
+      const sep = document.createElement('span');
+      sep.className = 'folder-crumb-sep';
+      sep.textContent = '/';
+      container.appendChild(sep);
+    }
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'folder-crumb-btn' + (idx === crumbs.length - 1 ? ' active' : '');
+    btn.textContent = crumb.name;
+    btn.title = crumb.path;
+    btn.addEventListener('click', () => loadBrowseDirectory(crumb.path));
+    container.appendChild(btn);
+  });
+}
+
+function renderRecentWorkspacesList(recentItems) {
+  const container = $('recentWorkspacesList');
+  if (!container) return;
+  container.innerHTML = '';
+
+  const items = Array.isArray(recentItems) ? recentItems : [];
+  if (items.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'folder-empty-note';
+    empty.textContent = 'No recent workspaces yet.';
+    container.appendChild(empty);
+    return;
+  }
+
+  items.forEach((item) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'recent-ws-btn' + (item.is_active ? ' active' : '');
+    btn.title = item.path;
+
+    const top = document.createElement('div');
+    top.className = 'recent-ws-top';
+    const nameEl = document.createElement('span');
+    nameEl.className = 'recent-ws-name';
+    nameEl.textContent = item.name || item.path;
+    top.appendChild(nameEl);
+
+    if (item.is_active) {
+      const tag = document.createElement('span');
+      tag.className = 'recent-ws-tag';
+      tag.textContent = 'Active';
+      top.appendChild(tag);
+    } else if (!item.exists) {
+      const tag = document.createElement('span');
+      tag.className = 'recent-ws-tag missing';
+      tag.textContent = 'Missing';
+      top.appendChild(tag);
+    } else if (item.is_default) {
+      const tag = document.createElement('span');
+      tag.className = 'recent-ws-tag';
+      tag.textContent = 'Default';
+      top.appendChild(tag);
+    }
+
+    const pathEl = document.createElement('span');
+    pathEl.className = 'recent-ws-path';
+    pathEl.textContent = item.path;
+
+    btn.appendChild(top);
+    btn.appendChild(pathEl);
+
+    btn.addEventListener('click', () => {
+      const input = $('folderPathInput');
+      if (input) input.value = item.path;
+      if (item.exists) {
+        loadBrowseDirectory(item.path);
+      } else {
+        showFolderPickerBanner(
+          `Folder "${item.path}" does not exist. Enable "Create folder if missing" to recreate it.`,
+          'info'
+        );
+      }
+    });
+    btn.addEventListener('dblclick', () => {
+      if (item.exists) {
+        handleSelectWorkspaceFolder(item.path);
+      }
+    });
+    container.appendChild(btn);
+  });
+}
+
+function renderFolderDirectoryList(data) {
+  const listEl = $('folderList');
+  if (!listEl) return;
+  listEl.innerHTML = '';
+
+  const dirs = Array.isArray(data.directories) ? data.directories : [];
+  if (dirs.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'folder-empty-note';
+    empty.textContent = 'No subdirectories in this folder.';
+    listEl.appendChild(empty);
+    return;
+  }
+
+  dirs.forEach((dir) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'folder-item-btn' + (dir.path === activeWorkspacePath ? ' active' : '');
+    btn.setAttribute('role', 'option');
+    btn.title = dir.path;
+
+    const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    icon.setAttribute('viewBox', '0 0 16 16');
+    icon.setAttribute('width', '13');
+    icon.setAttribute('height', '13');
+    icon.setAttribute('fill', 'none');
+    icon.setAttribute('stroke', 'currentColor');
+    icon.setAttribute('stroke-width', '1.4');
+    icon.setAttribute('aria-hidden', 'true');
+    icon.classList.add('folder-icon-svg');
+    const pathEl = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    pathEl.setAttribute('d', 'M1.75 3.5A1.25 1.25 0 0 1 3 2.25h3.1l1.35 1.5H13a1.25 1.25 0 0 1 1.25 1.25v7.25A1.25 1.25 0 0 1 13 13.5H3a1.25 1.25 0 0 1-1.25-1.25V3.5z');
+    icon.appendChild(pathEl);
+    btn.appendChild(icon);
+
+    const nameSpan = document.createElement('span');
+    nameSpan.className = 'folder-item-name';
+    nameSpan.textContent = dir.name;
+    btn.appendChild(nameSpan);
+
+    btn.addEventListener('click', () => {
+      loadBrowseDirectory(dir.path);
+    });
+    listEl.appendChild(btn);
+  });
+}
+
+async function loadBrowseDirectory(targetPath = '') {
+  const pathInput = $('folderPathInput');
+  const upBtn = $('folderUpBtn');
+  const selectBtn = $('folderSelectPrimaryBtn');
+  clearFolderPickerBanner();
+  try {
+    const data = await browseWorkspaceFolders(targetPath);
+    currentBrowsePath = data.path || '';
+    currentBrowseParent = data.parent || null;
+    if (pathInput) {
+      pathInput.value = currentBrowsePath;
+    }
+    if (upBtn) {
+      upBtn.disabled = currentBrowseParent === null;
+    }
+    if (selectBtn) {
+      selectBtn.disabled = isFolderPickerBusy || !currentBrowsePath;
+    }
+    renderFolderBreadcrumbs(data);
+    renderFolderDirectoryList(data);
+    renderRecentWorkspacesList(data.recent);
+  } catch (err) {
+    showFolderPickerBanner(err && err.message ? err.message : 'Unable to browse folder.', 'error');
+  }
+}
+
+function setFolderPickerBusy(busy) {
+  isFolderPickerBusy = busy;
+  const selectBtn = $('folderSelectPrimaryBtn');
+  const nativeBtn = $('browseNativeFolderBtn');
+  const cancelBtn = $('folderPickerCancelBtn');
+  const pathInput = $('folderPathInput');
+  if (selectBtn) {
+    selectBtn.disabled = busy || !(pathInput && pathInput.value.trim());
+  }
+  if (nativeBtn) nativeBtn.disabled = busy;
+  if (cancelBtn) cancelBtn.disabled = busy;
+}
+
+async function openFolderPickerModal() {
+  if (isDemoMode || isPipelineRunning) return;
+  const modal = $('folderPickerModal');
+  const newRow = $('folderNewRow');
+  const newInp = $('folderNewInput');
+  const createCheck = $('folderCreateIfMissing');
+  if (!modal) return;
+  if (newRow) newRow.hidden = true;
+  if (newInp) newInp.value = '';
+  if (createCheck) createCheck.checked = false;
+  clearFolderPickerBanner();
+  modal.hidden = false;
+  await loadBrowseDirectory('');
+  const pathInput = $('folderPathInput');
+  if (pathInput) pathInput.focus();
+}
+
+function closeFolderPickerModal() {
+  if (isFolderPickerBusy) return;
+  const modal = $('folderPickerModal');
+  if (modal) modal.hidden = true;
+}
+
+async function handleNativeFolderPick() {
+  if (isFolderPickerBusy) return;
+  const nativeBtn = $('browseNativeFolderBtn');
+  const origLabel = nativeBtn ? nativeBtn.textContent : 'Browse OS Folder\u2026';
+  setFolderPickerBusy(true);
+  clearFolderPickerBanner();
+  if (nativeBtn) nativeBtn.textContent = 'Opening dialog\u2026';
+  try {
+    const res = await pickNativeWorkspaceFolder(currentBrowsePath);
+    if (res.ok && res.path) {
+      const pathInput = $('folderPathInput');
+      if (pathInput) pathInput.value = res.path;
+      await loadBrowseDirectory(res.path);
+      showFolderPickerBanner(`Selected folder: ${res.path}`, 'info');
+    } else if (!res.available) {
+      showFolderPickerBanner(
+        res.detail || 'Native OS folder picker is unavailable here. Browse folders below.',
+        'info'
+      );
+    }
+  } catch (err) {
+    showFolderPickerBanner(err && err.message ? err.message : 'Native folder picker failed.', 'error');
+  } finally {
+    if (nativeBtn) nativeBtn.textContent = origLabel;
+    setFolderPickerBusy(false);
+  }
+}
+
+async function handleCreateSubfolder() {
+  if (isFolderPickerBusy) return;
+  const inp = $('folderNewInput');
+  const newRow = $('folderNewRow');
+  const folderName = (inp && inp.value.trim()) || '';
+  if (!folderName) {
+    showFolderPickerBanner('Enter a new folder name.', 'error');
+    return;
+  }
+  setFolderPickerBusy(true);
+  clearFolderPickerBanner();
+  try {
+    const res = await createWorkspaceSubfolder(currentBrowsePath, folderName);
+    if (newRow) newRow.hidden = true;
+    if (inp) inp.value = '';
+    await loadBrowseDirectory(res.path);
+    showFolderPickerBanner(`Created folder: ${res.path}`, 'info');
+  } catch (err) {
+    showFolderPickerBanner(err && err.message ? err.message : 'Could not create folder.', 'error');
+  } finally {
+    setFolderPickerBusy(false);
+  }
+}
+
+async function handleSelectWorkspaceFolder(pathOverride = null) {
+  if (isFolderPickerBusy || isPipelineRunning || isDemoMode) return;
+  const pathInput = $('folderPathInput');
+  const createCheck = $('folderCreateIfMissing');
+  const targetPath = (pathOverride !== null ? String(pathOverride) : (pathInput ? pathInput.value : '')).trim();
+  if (!targetPath) {
+    showFolderPickerBanner('Select or enter a project folder path first.', 'error');
+    return;
+  }
+  const createIfMissing = Boolean(createCheck && createCheck.checked);
+
+  const selectBtn = $('folderSelectPrimaryBtn');
+  const origText = selectBtn ? selectBtn.textContent : 'Open Selected Folder';
+  setFolderPickerBusy(true);
+  clearFolderPickerBanner();
+  if (selectBtn) selectBtn.textContent = 'Opening\u2026';
+
+  try {
+    const res = await selectWorkspaceFolder(targetPath, createIfMissing);
+    activeFile = null;
+    openTabs = [];
+    workspaceFiles = res.files || [];
+    showRawArtifact = false;
+    stage6Completed = false;
+    unlockedTestFiles.clear();
+    clearEditorBuffers();
+    Object.keys(collapsedFolders).forEach((k) => delete collapsedFolders[k]);
+
+    updateWorkspaceBadge(res.workspace_path, res.workspace_name);
+    const viewerEl = $('viewer');
+    const saveEl = $('saveStatus');
+    if (viewerEl) viewerEl.value = '';
+    if (saveEl) saveEl.textContent = '';
+
+    setFolderPickerBusy(false);
+    closeFolderPickerModal();
+    await refreshWorkspace(true);
+    await refreshDiff();
+    await refreshAgenticStatus();
+    showToast(`Opened folder: ${res.workspace_name}`, res.workspace_path, 'success');
+  } catch (err) {
+    const msg = err && err.message ? err.message : 'Failed to switch workspace.';
+    const hint = msg.toLowerCase().includes('does not exist')
+      ? `${msg} Check "Create folder if missing" to create it.`
+      : msg;
+    showFolderPickerBanner(hint, 'error');
+  } finally {
+    if (selectBtn) selectBtn.textContent = origText;
+    setFolderPickerBusy(false);
+  }
+}
+
+function updateAgenticControls() {
+  const planBtn = $('agenticPlanBtn');
+  const approveBtn = $('agenticApprovePlanBtn');
+  const autoBtn = $('agenticAutoBtn');
+  const busy = isDemoMode || isPipelineRunning || isAgenticRunning;
+  if (planBtn) {
+    planBtn.disabled = busy;
+    if (isDemoMode) planBtn.title = 'Disabled in Public Demo Mode (read-only)';
+  }
+  if (autoBtn) {
+    autoBtn.disabled = busy;
+    if (isDemoMode) autoBtn.title = 'Disabled in Public Demo Mode (read-only)';
+  }
+  if (approveBtn) {
+    approveBtn.disabled = busy || !lastPlanExists || lastPlanApproved;
+    if (isDemoMode) {
+      approveBtn.title = 'Disabled in Public Demo Mode (read-only)';
+    } else if (lastPlanApproved) {
+      approveBtn.title = 'plan.md is already approved';
+    } else if (!lastPlanExists) {
+      approveBtn.title = 'Draft plan.md first via Plan Mode';
+    } else {
+      approveBtn.title = 'Approve plan.md and resume execution';
+    }
+  }
+}
+
+async function refreshAgenticStatus() {
+  try {
+    const [stateData, kgData] = await Promise.all([
+      fetchAgenticState(),
+      fetchKnowledgeGraph().catch(() => null)
+    ]);
+    const arts = (stateData && stateData.artifacts) || {};
+    const mapping = [
+      { key: 'intent.md', id: 'art-intent' },
+      { key: 'spec.md', id: 'art-spec' },
+      { key: 'plan.md', id: 'art-plan' },
+      { key: 'REVIEW.md', id: 'art-review' }
+    ];
+    mapping.forEach(({ key, id }) => {
+      const el = $(id);
+      if (!el) return;
+      const info = arts[key] || {};
+      let cls = 'artifact-pill missing';
+      let label = key;
+      if (info.exists) {
+        if (info.stale) {
+          cls = 'artifact-pill stale';
+          label = `${key} (stale)`;
+        } else if (key === 'plan.md' && stateData.plan_approved) {
+          cls = 'artifact-pill approved';
+          label = `${key} \u2713`;
+        } else {
+          cls = 'artifact-pill present';
+        }
+      }
+      el.className = cls;
+      el.textContent = label;
+      el.title = info.exists ? `${key} -> ${info.path}` : `${key} (not created)`;
+    });
+
+    lastPlanExists = Boolean(arts['plan.md'] && arts['plan.md'].exists);
+    lastPlanApproved = Boolean(stateData && stateData.plan_approved);
+
+    const kgStats = (kgData && kgData.stats) || (stateData && stateData.knowledge_graph) || {};
+    const kgBadge = $('kgBadge');
+    if (kgBadge) {
+      const nodes = kgStats.node_count || 0;
+      const edges = kgStats.edge_count || 0;
+      kgBadge.textContent = `KG: ${nodes}n \u00b7 ${edges}e`;
+      const byKind = kgStats.nodes_by_kind || {};
+      kgBadge.title =
+        `Files: ${byKind.file || 0}, Classes: ${byKind.class || 0}, ` +
+        `Functions: ${byKind.function || 0}, Tests: ${byKind.test_case || 0}, ` +
+        `Reqs: ${byKind.requirement || 0}`;
+    }
+    updateAgenticControls();
+  } catch (_err) {
+    // Ignore transient fetch failures
+  }
+}
+
+async function startAgenticRun(mode = 'auto') {
+  if (isDemoMode || isPipelineRunning || isAgenticRunning) return;
+  const promptEl = $('promptInput');
+  const rawPrompt = (promptEl && promptEl.value.trim()) || '';
+  if (!rawPrompt) {
+    addFeedText('Agentic SDLC:', 'Enter a prompt in the composer before starting.', 'err');
+    ensureAgentDrawerVisible();
+    if (promptEl) promptEl.focus();
+    return;
+  }
+
+  isAgenticRunning = true;
+  updateAgenticControls();
+  ensureAgentDrawerVisible();
+  setSessionHeader(rawPrompt);
+  renderUserPromptCard(rawPrompt);
+  setUiStatus(mode === 'plan_only' ? 'Agentic Plan Mode\u2026' : 'Agentic Loop\u2026', 'running');
+
+  try {
+    const res = await runAgenticLoop({ prompt: rawPrompt, mode, max_steps: 24 });
+    const events = Array.isArray(res.events) ? res.events : [];
+    events.forEach((ev) => {
+      if (ev.type === 'mode_transition') {
+        addFeedText('Mode Transition:', `${ev.from} \u2192 ${ev.to} (${ev.reason || ''})`, 'stage');
+      }
+    });
+    const statusCls = res.ok ? 'pass' : 'err';
+    addFeedText(
+      `Agentic SDLC (${res.status || 'done'}):`,
+      res.summary || `Completed in ${res.steps_used || 0} steps.`,
+      statusCls
+    );
+    setUiStatus(
+      res.status === 'awaiting_plan_approval' ? 'Plan Ready for Approval' : 'Done',
+      res.ok ? 'done' : 'error'
+    );
+    if (promptEl && res.ok) promptEl.value = '';
+    await refreshWorkspace(false);
+    await refreshDiff();
+    await refreshAgenticStatus();
+  } catch (err) {
+    setUiStatus('Error', 'error');
+    addFeedText('Agentic SDLC Error:', err && err.message ? err.message : 'Run failed.', 'err');
+  } finally {
+    isAgenticRunning = false;
+    updateAgenticControls();
+    updatePromptControls();
+  }
+}
+
+async function handleApproveAgenticPlan() {
+  if (isDemoMode || isPipelineRunning || isAgenticRunning) return;
+  isAgenticRunning = true;
+  updateAgenticControls();
+  ensureAgentDrawerVisible();
+  setUiStatus('Executing approved plan\u2026', 'running');
+  try {
+    const res = await approveAgenticPlan({});
+    addFeedText(
+      'Plan Approved:',
+      res.resumed
+        ? (res.summary || 'Plan executed.')
+        : 'plan.md marked approved.',
+      res.ok ? 'pass' : 'err'
+    );
+    setUiStatus('Ready', res.ok ? 'done' : 'error');
+    await refreshWorkspace(false);
+    await refreshDiff();
+    await refreshAgenticStatus();
+    showToast('Plan Approved', res.resumed ? 'Agentic execution completed.' : 'plan.md approved.', 'success');
+  } catch (err) {
+    setUiStatus('Error', 'error');
+    addFeedText('Approve Plan Error:', err && err.message ? err.message : 'Approval failed.', 'err');
+  } finally {
+    isAgenticRunning = false;
+    updateAgenticControls();
   }
 }
 
@@ -369,10 +943,10 @@ function updatePromptControls() {
   const hasPrompt = Boolean(promptEl && promptEl.value.trim());
   if (runBtn) {
     runBtn.hidden = isPipelineRunning;
-    runBtn.disabled = isPipelineRunning || !hasPrompt;
+    runBtn.disabled = isDemoMode || isPipelineRunning || !hasPrompt;
   }
   if (modeEl) {
-    modeEl.disabled = isPipelineRunning;
+    modeEl.disabled = isDemoMode || isPipelineRunning;
   }
   if (stopBtn) {
     stopBtn.hidden = !isPipelineRunning;
@@ -383,7 +957,54 @@ function updatePromptControls() {
       stopBtn.disabled = false;
     }
   }
+  const openFolderBtn = $('openFolderBtn');
+  if (openFolderBtn) {
+    openFolderBtn.disabled = isDemoMode || isPipelineRunning;
+  }
   autoResizePrompt();
+}
+
+function applyDemoModeUi() {
+  const banner = $('demoModeBanner');
+  if (banner) {
+    banner.hidden = !isDemoMode;
+  }
+  if (!isDemoMode) return;
+  const disabledIds = [
+    'openFolderBtn',
+    'agenticPlanBtn',
+    'agenticApprovePlanBtn',
+    'agenticAutoBtn',
+    'runBtn',
+    'undoBtn',
+    'resetBtn',
+    'exportBranchBtn',
+    'newFileBtn',
+    'runTestsBtn',
+    'runAppBtn',
+    'cmdRunBtn',
+    'cmdInput',
+    'promptInput',
+    'buildModeSelect',
+    'autoApprove',
+    'pauseAfterSpec'
+  ];
+  disabledIds.forEach((id) => {
+    const el = $(id);
+    if (el) {
+      el.disabled = true;
+      el.title = 'Disabled in Public Demo Mode (read-only)';
+    }
+  });
+  const cmdOut = $('cmdOutput');
+  if (cmdOut) {
+    cmdOut.textContent = 'PS workspace> Terminal disabled in Public Demo Mode (read-only). Click "Play Verified Demo Run" above to inspect a verified 6-stage run.';
+  }
+  const cmdStatus = $('cmdStatus');
+  if (cmdStatus) {
+    cmdStatus.textContent = 'Demo (Read-Only)';
+  }
+  updateEditorChrome();
 }
 
 async function refreshHealth() {
@@ -391,16 +1012,26 @@ async function refreshHealth() {
     const res = await apiFetch('/api/health');
     if (!res.ok) return;
     const data = await res.json();
+    isDemoMode = Boolean(data.demo_mode);
+    if (data.workspace_path || data.workspace_name) {
+      updateWorkspaceBadge(data.workspace_path, data.workspace_name);
+    }
     const apiEl = $('healthApiKey');
     const gitEl = $('healthGit');
     if (apiEl) {
-      apiEl.textContent = data.api_key_configured ? 'API Key \u2713' : 'API Key Missing';
-      apiEl.className = 'health-pill ' + (data.api_key_configured ? 'ok' : 'warn');
+      if (isDemoMode) {
+        apiEl.textContent = 'Demo Mode';
+        apiEl.className = 'health-pill ok';
+      } else {
+        apiEl.textContent = data.api_key_configured ? 'API Key \u2713' : 'API Key Missing';
+        apiEl.className = 'health-pill ' + (data.api_key_configured ? 'ok' : 'warn');
+      }
     }
     if (gitEl) {
       gitEl.textContent = data.git_available ? 'Git \u2713' : 'Git Missing';
       gitEl.className = 'health-pill ' + (data.git_available ? 'ok' : 'warn');
     }
+    applyDemoModeUi();
   } catch (_err) {
     // Ignore transient startup health check failure
   }
@@ -573,7 +1204,7 @@ function updateEditorChrome() {
     saveBtn.disabled = !editable || !isFileDirty(activeFile);
   }
   updateArtifactSurface();
-  updateBreadcrumb(activeFile);
+  updateBreadcrumb(activeFile, activeWorkspaceName);
   updateLineGutter();
   renderSyntaxHighlight(activeFile);
   updateCursorStatus(activeFile);
@@ -592,6 +1223,7 @@ function syncTabsAndTree() {
   });
   renderFileTree({
     workspaceFiles,
+    workspaceName: activeWorkspaceName,
     activeFile,
     unlockedTestFiles,
     collapsedFolders,
@@ -604,6 +1236,9 @@ async function refreshWorkspace(selectIfEmpty = false) {
   const res = await apiFetch('/api/workspace');
   if (!res.ok) return;
   const data = await res.json();
+  if (data.workspace_path || data.workspace_name) {
+    updateWorkspaceBadge(data.workspace_path, data.workspace_name);
+  }
   workspaceFiles = data.files || [];
   const fileSet = new Set(workspaceFiles);
 
@@ -652,6 +1287,14 @@ async function loadFile(path) {
 
   if (isFileDirty(path)) {
     viewer.value = draftBuffers[path];
+    syncTabsAndTree();
+    updateEditorChrome();
+    return;
+  }
+
+  if (isDemoMode && demoReplayFiles && Object.prototype.hasOwnProperty.call(demoReplayFiles, path)) {
+    savedContents[path] = demoReplayFiles[path];
+    viewer.value = demoReplayFiles[path];
     syncTabsAndTree();
     updateEditorChrome();
     return;
@@ -893,6 +1536,7 @@ async function resetWorkspace() {
   setUiStatus('Ready', '');
   updateEditorChrome();
   renderDiff('No checkpoint diff available yet.');
+  refreshAgenticStatus();
 }
 
 function startNewSessionView() {
@@ -940,6 +1584,184 @@ function clearStaleSessionState(statusText = 'Ready') {
   document.title = BASE_TITLE;
 }
 
+async function handleFactoryEvent(data, { isDemoReplay = false } = {}) {
+  if (typeof data.event_index === 'number') {
+    lastEventIndex = data.event_index;
+  }
+
+  if (data.type === 'stage_start') {
+    stageState.currentStageKey = data.stage_key;
+    stageState.currentStageIndex = data.stage_index || 1;
+    stageState.stageStepCounts[stageState.currentStageKey] = 0;
+    const progressText = data.progress_text || STAGE_ACTIVE_LABELS[data.stage_key] || 'Working\u2026';
+    if (stageState.stageStatusOverrides) {
+      delete stageState.stageStatusOverrides[data.stage_key];
+    }
+    setStageState(data.stage_key, 'active', progressText, data.stage_index, stageState.completedStagesCount);
+    setUiStatus(progressText, 'running');
+    updateStageHeaderProgress(stageState);
+    addFeedText(`[${data.stage_index}/${STAGE_KEYS.length}] ${data.stage_title}`, progressText, 'stage');
+  } else if (data.type === 'tool_call') {
+    const key = data.stage_key || stageState.currentStageKey;
+    if (key) {
+      stageState.stageStepCounts[key] = (stageState.stageStepCounts[key] || 0) + 1;
+      updateStageHeaderProgress(stageState);
+    }
+    createToolPill(data, pendingToolPills);
+  } else if (data.type === 'tool_result') {
+    applyToolResultToPill(data, pendingToolPills);
+    if (data.tool === 'write_file' || data.tool === 'edit_file') {
+      if (isDemoReplay && demoReplayFiles) {
+        const targetPath = data.file_path;
+        if (targetPath && Object.prototype.hasOwnProperty.call(demoReplayFiles, targetPath)) {
+          if (!workspaceFiles.includes(targetPath)) {
+            workspaceFiles.push(targetPath);
+          }
+          savedContents[targetPath] = demoReplayFiles[targetPath];
+          syncTabsAndTree();
+          if (!activeFile && !isSpecFile(targetPath)) {
+            await loadFile(targetPath);
+          } else {
+            updateEditorChrome();
+          }
+        }
+      } else {
+        await refreshWorkspace(false);
+      }
+    }
+  } else if (data.type === 'qa_feedback_loop_start') {
+    const healMsg = data.detail || 'Tests failed \u2014 fixing code without touching tests\u2026';
+    stageState.stageStatusOverrides = stageState.stageStatusOverrides || {};
+    stageState.stageStatusOverrides.qa_debugger = healMsg;
+    setStageState('qa_debugger', 'active', healMsg, 4, stageState.completedStagesCount);
+    setUiStatus(healMsg, 'running');
+    addFeedText('QA Repair Loop:', healMsg, 'stage');
+  } else if (data.type === 'qa_feedback_loop_end') {
+    addFeedText(
+      'Repair Pass Complete:',
+      data.developer_success ? 'Re-running test verification.' : 'Repair pass finished.',
+      data.developer_success ? 'pass' : ''
+    );
+  } else if (data.type === 'code_review_fix_start') {
+    const fixMsg = data.detail || 'Reviewer found an issue, fixing it\u2026';
+    stageState.stageStatusOverrides = stageState.stageStatusOverrides || {};
+    stageState.stageStatusOverrides.reviewer = fixMsg;
+    setStageState('reviewer', 'active', fixMsg, 6, stageState.completedStagesCount);
+    setUiStatus(fixMsg, 'running');
+    addFeedText('Code Review Fix:', fixMsg, 'stage');
+  } else if (data.type === 'code_review_fix_end') {
+    addFeedText(
+      'Review Fix Complete:',
+      data.developer_success ? 'Re-running anti-cheat and test verification.' : 'Review fix pass finished.',
+      data.developer_success ? 'pass' : ''
+    );
+  } else if (data.type === 'approval_required') {
+    setUiStatus('Approval Needed', 'running');
+    ensureAgentDrawerVisible();
+    createApprovalCard(
+      'QA Command Approval Required',
+      String(data.command || ''),
+      'Approve',
+      'Deny',
+      submitApproval
+    );
+  } else if (data.type === 'spec_approval_required') {
+    setUiStatus('Spec Review', 'running');
+    ensureAgentDrawerVisible();
+    createApprovalCard(
+      'Spec Review Checkpoint',
+      'Review .factory/01_requirements.md, 02_architecture.md, and 03_tasks.md in Explorer.',
+      'Approve',
+      'Deny',
+      submitApproval
+    );
+    if (!isDemoReplay) {
+      await refreshWorkspace(false);
+    }
+  } else if (data.type === 'spec_approved') {
+    resolvePendingApprovalBox('Approved');
+    setUiStatus('Writing code and tests\u2026', 'running');
+    addFeedText('Spec approved.', 'Continuing to Stage 3: Implementation.', 'pass');
+  } else if (data.type === 'approval_timeout') {
+    resolvePendingApprovalBox(`Timed out after ${data.timeout_sec || 300}s`);
+    setUiStatus('Approval Timed Out', 'error');
+    addFeedText(`Approval Timeout (${data.gate || 'gate'}):`, `No decision within ${data.timeout_sec || 300}s; cancelling.`, 'err');
+  } else if (data.type === 'pipeline_stopping') {
+    setUiStatus('Stopping\u2026', 'running');
+    addFeedText('Stopping pipeline\u2026', 'Waiting for current step to finish cleanly.');
+  } else if (data.type === 'pipeline_cancelled') {
+    resolvePendingApprovalBox('Cancelled');
+    setUiStatus('Cancelled', 'error');
+    addFeedText('Pipeline Cancelled:', 'Execution stopped by user.', 'err');
+  } else if (data.type === 'anti_cheat_violation') {
+    addFeedText('Anti-Cheat Guardrail:', data.detail || 'Rolled back invalid test edits.', 'err');
+  } else if (data.type === 'stage_end') {
+    stageState.completedStagesCount = Math.min(STAGE_KEYS.length, stageState.completedStagesCount + 1);
+    const stageMetaText = formatStageMeta(data);
+    if (data.skipped) {
+      setStageState(data.stage_key, 'skipped', stageMetaText, data.stage_index, stageState.completedStagesCount);
+      addFeedText(`${data.stage_title}:`, `SKIPPED (${data.summary || 'Reused Existing Spec'})`);
+    } else {
+      setStageState(
+        data.stage_key,
+        data.success ? 'pass' : 'fail',
+        stageMetaText,
+        data.stage_index,
+        stageState.completedStagesCount
+      );
+      const tokText = formatTokens(data.total_tokens);
+      if (data.success) {
+        addFeedText(
+          `${data.stage_title}:`,
+          `Done (${data.steps_used} steps, ${tokText}, ${data.elapsed_sec}s)`,
+          'pass'
+        );
+      } else {
+        addFeedText(
+          `${data.stage_title}:`,
+          `FAILED (${data.steps_used} steps, ${tokText}, ${data.elapsed_sec}s)`,
+          'err'
+        );
+      }
+    }
+    if (typeof data.stage_index === 'number') {
+      setProgressBar(
+        Math.round((data.stage_index / STAGE_KEYS.length) * 100),
+        data.success || data.skipped ? 'running' : 'error'
+      );
+    }
+    if (data.stage_key === 'reviewer' && (data.success || data.skipped)) {
+      stage6Completed = true;
+    }
+    if (!isDemoReplay) {
+      await refreshWorkspace(false);
+    }
+  } else if (data.type === 'pipeline_done') {
+    stage6Completed = true;
+    setUiStatus(`Stage ${STAGE_KEYS.length}/${STAGE_KEYS.length} \u00b7 Done`, 'done');
+    addFeedText(
+      'Pipeline Complete!',
+      `Total: ${data.total_steps} steps, ${data.total_tokens} tokens in ${data.total_elapsed_sec}s.`,
+      'pass'
+    );
+    if (isDemoReplay && demoReplayFiles) {
+      workspaceFiles = Object.keys(demoReplayFiles).sort();
+      syncTabsAndTree();
+      if (!activeFile && workspaceFiles.includes('password_checker.py')) {
+        await loadFile('password_checker.py');
+      }
+      await refreshDiff();
+    } else {
+      await refreshWorkspace(false);
+      await refreshDiff();
+    }
+  } else if (data.type === 'pipeline_error') {
+    resolvePendingApprovalBox('Pipeline Failed');
+    setUiStatus('Pipeline Failed', 'error');
+    addFeedText(`Failed at ${data.failed_stage}:`, formatFriendlyError(data.error), 'err');
+  }
+}
+
 async function connectFactoryStream(sessionId, fromIndex = -1, retryAttempted = false) {
   if (activeEventSource) {
     activeEventSource.close();
@@ -974,137 +1796,7 @@ async function connectFactoryStream(sessionId, fromIndex = -1, retryAttempted = 
 
   es.addEventListener('message', async (ev) => {
     const data = JSON.parse(ev.data);
-    if (typeof data.event_index === 'number') {
-      lastEventIndex = data.event_index;
-    }
-
-    if (data.type === 'stage_start') {
-      stageState.currentStageKey = data.stage_key;
-      stageState.currentStageIndex = data.stage_index || 1;
-      stageState.stageStepCounts[stageState.currentStageKey] = 0;
-      setStageState(data.stage_key, 'active', 'Running\u2026', data.stage_index, stageState.completedStagesCount);
-      updateStageHeaderProgress(stageState);
-      addFeedText(`[${data.stage_index}/${STAGE_KEYS.length}] ${data.stage_title}`, '', 'stage');
-    } else if (data.type === 'tool_call') {
-      const key = data.stage_key || stageState.currentStageKey;
-      if (key) {
-        stageState.stageStepCounts[key] = (stageState.stageStepCounts[key] || 0) + 1;
-        updateStageHeaderProgress(stageState);
-      }
-      createToolPill(data, pendingToolPills);
-    } else if (data.type === 'tool_result') {
-      applyToolResultToPill(data, pendingToolPills);
-      if (data.tool === 'write_file' || data.tool === 'edit_file') {
-        await refreshWorkspace(false);
-      }
-    } else if (data.type === 'qa_feedback_loop_start') {
-      addFeedText('QA Repair Loop:', data.detail || 'Invoking bounded Developer repair pass.', 'stage');
-    } else if (data.type === 'qa_feedback_loop_end') {
-      addFeedText(
-        'Repair Pass Complete:',
-        data.developer_success ? 'Re-running test verification.' : 'Repair pass finished.',
-        data.developer_success ? 'pass' : ''
-      );
-    } else if (data.type === 'code_review_fix_start') {
-      addFeedText('Code Review Fix:', data.detail || 'Invoking bounded Developer fix pass.', 'stage');
-    } else if (data.type === 'code_review_fix_end') {
-      addFeedText(
-        'Review Fix Complete:',
-        data.developer_success ? 'Re-running anti-cheat and test verification.' : 'Review fix pass finished.',
-        data.developer_success ? 'pass' : ''
-      );
-    } else if (data.type === 'approval_required') {
-      setUiStatus('Approval Needed', 'running');
-      ensureAgentDrawerVisible();
-      createApprovalCard(
-        'QA Command Approval Required',
-        String(data.command || ''),
-        'Approve',
-        'Deny',
-        submitApproval
-      );
-    } else if (data.type === 'spec_approval_required') {
-      setUiStatus('Spec Review', 'running');
-      ensureAgentDrawerVisible();
-      createApprovalCard(
-        'Spec Review Checkpoint',
-        'Review .factory/01_requirements.md, 02_architecture.md, and 03_tasks.md in Explorer.',
-        'Approve',
-        'Deny',
-        submitApproval
-      );
-      await refreshWorkspace(false);
-    } else if (data.type === 'spec_approved') {
-      resolvePendingApprovalBox('Approved');
-      setUiStatus('Running Pipeline...', 'running');
-      addFeedText('Spec approved.', 'Continuing to Stage 3: Implementation.', 'pass');
-    } else if (data.type === 'approval_timeout') {
-      resolvePendingApprovalBox(`Timed out after ${data.timeout_sec || 300}s`);
-      setUiStatus('Approval Timed Out', 'error');
-      addFeedText(`Approval Timeout (${data.gate || 'gate'}):`, `No decision within ${data.timeout_sec || 300}s; cancelling.`, 'err');
-    } else if (data.type === 'pipeline_stopping') {
-      setUiStatus('Stopping...', 'running');
-      addFeedText('Stopping pipeline...', 'Waiting for current step to finish cleanly.');
-    } else if (data.type === 'pipeline_cancelled') {
-      resolvePendingApprovalBox('Cancelled');
-      setUiStatus('Cancelled', 'error');
-      addFeedText('Pipeline Cancelled:', 'Execution stopped by user.', 'err');
-    } else if (data.type === 'anti_cheat_violation') {
-      addFeedText('Anti-Cheat Guardrail:', data.detail || 'Rolled back invalid test edits.', 'err');
-    } else if (data.type === 'stage_end') {
-      stageState.completedStagesCount = Math.min(STAGE_KEYS.length, stageState.completedStagesCount + 1);
-      const stageMetaText = formatStageMeta(data);
-      if (data.skipped) {
-        setStageState(data.stage_key, 'skipped', stageMetaText, data.stage_index, stageState.completedStagesCount);
-        addFeedText(`${data.stage_title}:`, `SKIPPED (${data.summary || 'Reused Existing Spec'})`);
-      } else {
-        setStageState(
-          data.stage_key,
-          data.success ? 'pass' : 'fail',
-          stageMetaText,
-          data.stage_index,
-          stageState.completedStagesCount
-        );
-        const tokText = formatTokens(data.total_tokens);
-        if (data.success) {
-          addFeedText(
-            `${data.stage_title}:`,
-            `Done (${data.steps_used} steps, ${tokText}, ${data.elapsed_sec}s)`,
-            'pass'
-          );
-        } else {
-          addFeedText(
-            `${data.stage_title}:`,
-            `FAILED (${data.steps_used} steps, ${tokText}, ${data.elapsed_sec}s)`,
-            'err'
-          );
-        }
-      }
-      if (typeof data.stage_index === 'number') {
-        setProgressBar(
-          Math.round((data.stage_index / STAGE_KEYS.length) * 100),
-          data.success || data.skipped ? 'running' : 'error'
-        );
-      }
-      if (data.stage_key === 'reviewer' && (data.success || data.skipped)) {
-        stage6Completed = true;
-      }
-      await refreshWorkspace(false);
-    } else if (data.type === 'pipeline_done') {
-      stage6Completed = true;
-      setUiStatus(`Stage ${STAGE_KEYS.length}/${STAGE_KEYS.length} \u00b7 Done`, 'done');
-      addFeedText(
-        'Pipeline Complete!',
-        `Total: ${data.total_steps} steps, ${data.total_tokens} tokens in ${data.total_elapsed_sec}s.`,
-        'pass'
-      );
-      await refreshWorkspace(false);
-      await refreshDiff();
-    } else if (data.type === 'pipeline_error') {
-      resolvePendingApprovalBox('Pipeline Failed');
-      setUiStatus('Pipeline Failed', 'error');
-      addFeedText(`Failed at ${data.failed_stage}:`, String(data.error || ''), 'err');
-    } else if (data.type === 'stream_close') {
+    if (data.type === 'stream_close') {
       es.close();
       if (activeEventSource === es) activeEventSource = null;
       isPipelineRunning = false;
@@ -1112,8 +1804,81 @@ async function connectFactoryStream(sessionId, fromIndex = -1, retryAttempted = 
       updatePromptControls();
       updateEditorChrome();
       document.title = BASE_TITLE;
+      return;
     }
+    await handleFactoryEvent(data, { isDemoReplay: false });
   });
+}
+
+function clearDemoReplayTimers() {
+  demoReplayTimers.forEach((id) => window.clearTimeout(id));
+  demoReplayTimers = [];
+}
+
+async function playVerifiedDemoRun() {
+  if (demoReplayRunning) return;
+  const playBtn = $('playDemoReplayBtn');
+  clearDemoReplayTimers();
+  demoReplayRunning = true;
+  if (playBtn) {
+    playBtn.disabled = true;
+    playBtn.textContent = 'Replaying\u2026';
+  }
+
+  try {
+    const res = await apiFetch('/api/demo/replay');
+    if (!res.ok) {
+      addFeedText('Demo Replay Error:', formatFriendlyError(`HTTP ${res.status}`, res.status), 'err');
+      demoReplayRunning = false;
+      if (playBtn) {
+        playBtn.disabled = false;
+        playBtn.textContent = 'Play Verified Demo Run';
+      }
+      return;
+    }
+    const payload = await res.json();
+    demoReplayFiles = payload.files || {};
+    workspaceFiles = [];
+    openTabs = [];
+    activeFile = null;
+    stage6Completed = false;
+    clearEditorBuffers();
+    syncTabsAndTree();
+
+    const feedEl = $('feed');
+    if (feedEl) feedEl.innerHTML = '';
+    pendingToolPills = [];
+    ensureAgentDrawerVisible();
+    setSessionHeader(payload.prompt || 'Verified Demo Run');
+    if (payload.prompt) {
+      renderUserPromptCard(payload.prompt);
+    }
+    resetStagePills(stageState);
+    setUiStatus('Replaying verified run\u2026', 'running');
+    setProgressBar(5, 'running');
+    updateEditorChrome();
+
+    const events = Array.isArray(payload.events) ? payload.events : [];
+    for (let i = 0; i < events.length; i += 1) {
+      const ev = events[i];
+      if (ev.type === 'stream_close') {
+        break;
+      }
+      await handleFactoryEvent(ev, { isDemoReplay: true });
+      await new Promise((resolve) => {
+        const timerId = window.setTimeout(resolve, ev.type === 'stage_start' || ev.type === 'stage_end' ? 240 : 120);
+        demoReplayTimers.push(timerId);
+      });
+    }
+  } catch (err) {
+    addFeedText('Demo Replay Error:', formatFriendlyError(err && err.message ? err.message : String(err)), 'err');
+  } finally {
+    demoReplayRunning = false;
+    if (playBtn) {
+      playBtn.disabled = false;
+      playBtn.textContent = 'Replay Verified Demo Run';
+    }
+  }
 }
 
 async function reconnectActiveSession() {
@@ -1143,7 +1908,7 @@ async function reconnectActiveSession() {
     if (feedEl) feedEl.innerHTML = '';
     pendingToolPills = [];
     resetStagePills(stageState);
-    setUiStatus('Running Pipeline...', 'running');
+    setUiStatus('Reconnecting\u2026', 'running');
     updatePromptControls();
     updateEditorChrome();
     ensureAgentDrawerVisible();
@@ -1154,6 +1919,10 @@ async function reconnectActiveSession() {
 }
 
 async function startFactory(iterateOverride = null) {
+  if (isDemoMode) {
+    addFeedText('Public Demo Mode:', 'Demo mode is read-only. Click "Play Verified Demo Run" to replay a verified build.', 'err');
+    return;
+  }
   const promptEl = $('promptInput');
   if (!promptEl) return;
   const rawPrompt = promptEl.value;
@@ -1176,7 +1945,7 @@ async function startFactory(iterateOverride = null) {
   pendingToolPills = [];
   setSessionHeader(prompt);
   resetStagePills(stageState);
-  setUiStatus(iterate ? 'Iterating Pipeline...' : 'Running Pipeline...', 'running');
+  setUiStatus(iterate ? 'Updating project\u2026' : 'Starting build\u2026', 'running');
   setProgressBar(5, 'running');
   updatePromptControls();
   updateEditorChrome();
@@ -1202,7 +1971,7 @@ async function startFactory(iterateOverride = null) {
       } catch (_parseErr) {
         // Keep HTTP fallback message
       }
-      addFeedText('Error:', detail, 'err');
+      addFeedText('Error:', formatFriendlyError(detail, res.status), 'err');
       promptEl.value = rawPrompt;
       isPipelineRunning = false;
       setUiStatus('Error', 'error');
@@ -1228,7 +1997,7 @@ async function startFactory(iterateOverride = null) {
     updatePromptControls();
     await connectFactoryStream(session_id, -1);
   } catch (err) {
-    addFeedText('Error:', err && err.message ? err.message : 'Network error starting pipeline.', 'err');
+    addFeedText('Error:', formatFriendlyError(err && err.message ? err.message : 'Network error starting pipeline.'), 'err');
     promptEl.value = rawPrompt;
     isPipelineRunning = false;
     setUiStatus('Error', 'error');
@@ -1425,6 +2194,7 @@ const terminal = createTerminalController({
 });
 
 function wireEventListeners() {
+  on($('playDemoReplayBtn'), 'click', playVerifiedDemoRun);
   on($('undoBtn'), 'click', undoLast);
   on($('resetBtn'), 'click', resetWorkspace);
   on($('livePreviewBtn'), 'click', openWorkspacePreview);
@@ -1444,6 +2214,72 @@ function wireEventListeners() {
       closeExportBranchModal();
     }
   });
+
+  on($('openFolderBtn'), 'click', openFolderPickerModal);
+  on($('folderPickerCloseBtn'), 'click', closeFolderPickerModal);
+  on($('folderPickerCancelBtn'), 'click', closeFolderPickerModal);
+  on($('folderPickerModal'), 'click', (e) => {
+    if (e.target === $('folderPickerModal')) {
+      closeFolderPickerModal();
+    }
+  });
+  on($('browseNativeFolderBtn'), 'click', handleNativeFolderPick);
+  on($('folderUpBtn'), 'click', () => {
+    if (currentBrowseParent !== null) {
+      loadBrowseDirectory(currentBrowseParent);
+    }
+  });
+  on($('folderGoBtn'), 'click', () => {
+    const inp = $('folderPathInput');
+    const val = (inp && inp.value.trim()) || '';
+    loadBrowseDirectory(val);
+  });
+  on($('folderPathInput'), 'input', () => {
+    const selectBtn = $('folderSelectPrimaryBtn');
+    const inp = $('folderPathInput');
+    if (selectBtn) {
+      selectBtn.disabled = isFolderPickerBusy || !(inp && inp.value.trim());
+    }
+  });
+  on($('folderPathInput'), 'keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      const inp = $('folderPathInput');
+      const val = (inp && inp.value.trim()) || '';
+      if (val) {
+        loadBrowseDirectory(val);
+      }
+    }
+  });
+  on($('folderNewBtn'), 'click', () => {
+    const row = $('folderNewRow');
+    const inp = $('folderNewInput');
+    if (!row) return;
+    row.hidden = !row.hidden;
+    if (!row.hidden && inp) {
+      inp.focus();
+    }
+  });
+  on($('folderNewCreateBtn'), 'click', handleCreateSubfolder);
+  on($('folderNewCancelBtn'), 'click', () => {
+    const row = $('folderNewRow');
+    const inp = $('folderNewInput');
+    if (row) row.hidden = true;
+    if (inp) inp.value = '';
+  });
+  on($('folderNewInput'), 'keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      handleCreateSubfolder();
+    } else if (e.key === 'Escape') {
+      const row = $('folderNewRow');
+      if (row) row.hidden = true;
+    }
+  });
+  on($('folderSelectPrimaryBtn'), 'click', () => handleSelectWorkspaceFolder(null));
+  on($('agenticPlanBtn'), 'click', () => startAgenticRun('plan_only'));
+  on($('agenticApprovePlanBtn'), 'click', handleApproveAgenticPlan);
+  on($('agenticAutoBtn'), 'click', () => startAgenticRun('auto'));
 
   on($('actExplorer'), 'click', toggleExplorer);
   on($('toggleBottomBtn'), 'click', toggleBottomPanel);
@@ -1608,6 +2444,7 @@ function wireEventListeners() {
     if (e.key === 'Escape') {
       closeExamplesMenu();
       closeExportBranchModal();
+      closeFolderPickerModal();
     } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
       if (canEditFile(activeFile)) {
         e.preventDefault();
@@ -1622,14 +2459,17 @@ function wireEventListeners() {
   setupResizers();
 }
 
-function initApp() {
+async function initApp() {
   wireEventListeners();
   updatePromptControls();
   updateEditorChrome();
-  refreshHealth();
-  refreshWorkspace(true);
-  refreshDiff();
-  reconnectActiveSession();
+  await refreshHealth();
+  await refreshAgenticStatus();
+  if (!isDemoMode) {
+    refreshWorkspace(true);
+    refreshDiff();
+    reconnectActiveSession();
+  }
 }
 
 if (document.readyState === 'loading') {

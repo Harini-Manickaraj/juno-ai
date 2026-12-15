@@ -28,6 +28,7 @@ tools.load_app_env()
 
 import pipeline.orchestrator  # noqa: E402
 from pipeline.orchestrator import STAGE_ORDER, run_software_factory  # noqa: E402
+from server.demo_replay import DEMO_DIFF, DEMO_FILES, get_demo_replay_payload  # noqa: E402
 from server.security import (  # noqa: E402
     ALLOWED_HOST_NAMES,
     ALLOWED_LOCAL_HOSTNAMES,
@@ -35,20 +36,28 @@ from server.security import (  # noqa: E402
     AUTH_COOKIE_MAX_AGE_SEC,
     AUTH_COOKIE_NAME,
     AUTH_REALM,
+    DEMO_READONLY_MSG,
+    DEMO_TERMINAL_DISABLED_MSG,
     HOSTED_MISCONFIG_MSG,
     PREVIEW_CSP,
     RENDER_HOST,
     _AUTH_COOKIE_SECRET,
+    AgenticApprovePlanRequest,
+    AgenticRunRequest,
     ApprovalDecision,
     ExportBranchRequest,
     FactoryRunRequest,
     StartFactoryRequest,
     WorkspaceFixRequest,
+    WorkspaceMkdirRequest,
+    WorkspacePickNativeRequest,
     WorkspaceSaveRequest,
+    WorkspaceSelectRequest,
     _check_request_auth,
     _get_app_password,
     _is_allowed_host,
     _is_allowed_origin,
+    _is_demo_mode,
     _is_hosted_deployment,
     _is_hosted_misconfigured,
     _is_https_request,
@@ -59,6 +68,10 @@ from server.security import (  # noqa: E402
     register_security_middlewares,
 )
 from server.terminal_ws import _find_blocked_command_pattern, handle_terminal_websocket  # noqa: E402
+from harness.artifacts import inspect_workspace_snapshot  # noqa: E402
+from harness.loop import AgenticSDLC  # noqa: E402
+from tooling.knowledge_graph import CodeKnowledgeGraph  # noqa: E402
+from tooling.repo_context import load_repo_context  # noqa: E402
 
 ALLOWED_SAVE_EXTENSIONS = {".py", ".html", ".css", ".js", ".md", ".json", ".csv", ".txt"}
 TERMINAL_TIMEOUT_SEC = 60
@@ -77,7 +90,9 @@ logger = logging.getLogger("juno.web_server")
 
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
-    if _is_hosted_misconfigured():
+    if _is_demo_mode():
+        logger.info("Starting in read-only JUNO_DEMO_MODE=1 (live terminal and mutations disabled).")
+    elif _is_hosted_misconfigured():
         logger.error(HOSTED_MISCONFIG_MSG)
     if not shutil.which("git"):
         logger.warning("git executable not found on PATH; workspace checkpointing and rollback are unavailable.")
@@ -94,7 +109,7 @@ register_security_middlewares(
 STATIC_DIR = Path(__file__).parent / "static"
 STATIC_DIR.mkdir(exist_ok=True)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
-tools.WORKSPACE_DIR.mkdir(parents=True, exist_ok=True)
+tools.get_workspace_dir().mkdir(parents=True, exist_ok=True)
 
 
 @app.get("/workspace-preview/{path:path}", response_class=Response)
@@ -110,7 +125,7 @@ async def workspace_preview(path: str) -> Response:
     except ValueError:
         return Response("Access denied", status_code=403, headers={"Content-Security-Policy": PREVIEW_CSP})
 
-    rel_parts = file_path.relative_to(tools.WORKSPACE_DIR.resolve()).parts
+    rel_parts = file_path.relative_to(tools.get_workspace_dir().resolve()).parts
     if any(part.rstrip(". ").casefold() == ".factory" for part in rel_parts):
         return Response("Access denied", status_code=403, headers={"Content-Security-Policy": PREVIEW_CSP})
 
@@ -137,6 +152,7 @@ async def workspace_preview(path: str) -> Response:
 SESSIONS: Dict[str, Dict[str, Any]] = {}
 _SESSIONS_LOCK = threading.Lock()
 _FIX_LOCK = threading.Lock()
+_AGENTIC_LOCK = threading.Lock()
 
 
 def _expire_stale_sessions_locked(
@@ -186,13 +202,19 @@ def _notify_expired_sessions(
 
 
 def _is_factory_busy() -> bool:
-    """Return True if any non-stale factory pipeline session or workspace quick-fix is active."""
+    """Return True if any non-stale factory pipeline session, agentic run, or quick-fix is active."""
     with _SESSIONS_LOCK:
         expired = _expire_stale_sessions_locked()
         busy = any(not s.get("done", False) for s in SESSIONS.values())
     if expired:
         _notify_expired_sessions(expired)
-    return busy or _FIX_LOCK.locked()
+    return busy or _FIX_LOCK.locked() or _AGENTIC_LOCK.locked()
+
+
+def _require_writable_mode() -> None:
+    """Raise HTTP 403 Forbidden when JUNO_DEMO_MODE=1 is active."""
+    if _is_demo_mode():
+        raise HTTPException(status_code=403, detail=DEMO_READONLY_MSG)
 
 
 def _require_factory_idle() -> None:
@@ -215,7 +237,7 @@ def _prune_completed_sessions(max_completed: int = MAX_COMPLETED_SESSIONS) -> No
 
 
 def _list_workspace_files() -> List[str]:
-    ws = tools.WORKSPACE_DIR
+    ws = tools.get_workspace_dir()
     ws.mkdir(parents=True, exist_ok=True)
     files: List[str] = []
     for p in sorted(ws.rglob("*")):
@@ -227,6 +249,243 @@ def _list_workspace_files() -> List[str]:
         ):
             files.append(p.relative_to(ws).as_posix())
     return files
+
+
+def _list_windows_drives() -> List[Dict[str, str]]:
+    """Return available Windows drive roots as `{name, path}` entries, or empty list on POSIX."""
+    if os.name != "nt":
+        return []
+    drives: List[Dict[str, str]] = []
+    try:
+        import ctypes
+
+        mask = ctypes.windll.kernel32.GetLogicalDrives()
+        for i in range(26):
+            if mask & (1 << i):
+                root = f"{chr(65 + i)}:\\"
+                if os.path.isdir(root):
+                    drives.append({"name": root, "path": root})
+    except Exception:
+        for i in range(26):
+            root = f"{chr(65 + i)}:\\"
+            if os.path.isdir(root):
+                drives.append({"name": root, "path": root})
+    return drives
+
+
+def _get_recent_workspaces_payload() -> List[Dict[str, Any]]:
+    """Return recent workspace entries with metadata, always ensuring default workspace is listed."""
+    default_ws = tools.DEFAULT_WORKSPACE_DIR.resolve()
+    active_ws = tools.get_workspace_dir().resolve()
+    raw_paths = tools.load_recent_workspaces(limit=12)
+    ordered: List[Path] = []
+    seen: set[str] = set()
+    for candidate_str in [str(active_ws), *raw_paths, str(default_ws)]:
+        try:
+            p = Path(candidate_str).expanduser().resolve()
+        except Exception:
+            continue
+        norm = os.path.normcase(str(p))
+        if norm in seen:
+            continue
+        seen.add(norm)
+        ordered.append(p)
+    return [
+        {
+            "name": p.name or str(p),
+            "path": str(p),
+            "exists": p.is_dir(),
+            "is_default": p == default_ws,
+            "is_active": p == active_ws,
+        }
+        for p in ordered
+    ]
+
+
+def _workspace_metadata_payload(files: Optional[List[str]] = None) -> Dict[str, Any]:
+    """Build standard workspace metadata response fields."""
+    ws = tools.get_workspace_dir().resolve()
+    default_ws = tools.DEFAULT_WORKSPACE_DIR.resolve()
+    return {
+        "files": _list_workspace_files() if files is None else files,
+        "workspace_path": str(ws),
+        "workspace_name": ws.name or str(ws),
+        "is_default": ws == default_ws,
+        "recent_workspaces": _get_recent_workspaces_payload(),
+    }
+
+
+def _build_breadcrumbs(target: Path) -> List[Dict[str, str]]:
+    """Build ancestor breadcrumb `{name, path}` items from filesystem root down to `target`."""
+    chain = list(reversed([target, *target.parents]))
+    return [
+        {
+            "name": part.name or str(part),
+            "path": str(part),
+        }
+        for part in chain
+    ]
+
+
+_BROWSE_SKIP_DIRS = frozenset({
+    ".git",
+    "__pycache__",
+    ".pytest_cache",
+    "$recycle.bin",
+    "system volume information",
+})
+
+
+def _browse_directories_sync(raw_path: str = "") -> Dict[str, Any]:
+    """Safely list subdirectories (plus parent and Windows drive roots) for the folder picker."""
+    active_ws = tools.get_workspace_dir().resolve()
+    drives = _list_windows_drives()
+    cleaned = (raw_path or "").strip()
+
+    if os.name == "nt" and cleaned == "__drives__":
+        return {
+            "path": "",
+            "name": "Computer",
+            "parent": None,
+            "at_top_level": True,
+            "drives": drives,
+            "breadcrumbs": [],
+            "directories": drives,
+            "truncated": False,
+            "active_workspace": str(active_ws),
+            "recent": _get_recent_workspaces_payload(),
+        }
+
+    if not cleaned:
+        target = active_ws if active_ws.is_dir() else Path.home().resolve()
+    else:
+        try:
+            target = Path(cleaned).expanduser().resolve()
+        except (OSError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid folder path: '{cleaned}'") from exc
+
+    if tools._is_env_name(target.name) or target.name.rstrip(". ").casefold() == ".git":
+        raise HTTPException(status_code=403, detail=f"Access denied: Cannot browse '{target.name}'.")
+
+    if not target.exists():
+        raise HTTPException(status_code=400, detail=f"Folder does not exist: '{target}'.")
+    if not target.is_dir():
+        raise HTTPException(status_code=400, detail=f"Path is not a directory: '{target}'.")
+
+    dirs: List[Dict[str, str]] = []
+    truncated = False
+    try:
+        with os.scandir(target) as it:
+            entries = list(it)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=f"Permission denied reading '{target}'.") from exc
+    except OSError as exc:
+        raise HTTPException(status_code=400, detail=f"Unable to read '{target}': {exc}") from exc
+
+    for entry in entries:
+        name = entry.name
+        if name.casefold() in _BROWSE_SKIP_DIRS or tools._is_env_name(name):
+            continue
+        try:
+            if not entry.is_dir(follow_symlinks=False):
+                continue
+            dirs.append({"name": name, "path": str(Path(entry.path).resolve())})
+        except OSError:
+            continue
+
+    dirs.sort(key=lambda item: item["name"].lower())
+    if len(dirs) > 500:
+        dirs = dirs[:500]
+        truncated = True
+
+    is_fs_root = target.parent == target
+    if is_fs_root:
+        parent_str = "__drives__" if os.name == "nt" else None
+    else:
+        parent_str = str(target.parent)
+
+    return {
+        "path": str(target),
+        "name": target.name or str(target),
+        "parent": parent_str,
+        "at_top_level": is_fs_root,
+        "drives": drives if is_fs_root or os.name == "nt" else [],
+        "breadcrumbs": _build_breadcrumbs(target),
+        "directories": dirs,
+        "truncated": truncated,
+        "active_workspace": str(active_ws),
+        "recent": _get_recent_workspaces_payload(),
+    }
+
+
+def _pick_native_folder_sync(initial_dir: str = "") -> Dict[str, Any]:
+    """Open native OS folder selection dialog via tkinter in a worker thread with headless fallback."""
+    start_dir = tools.get_workspace_dir().resolve()
+    cleaned_init = (initial_dir or "").strip()
+    if cleaned_init and cleaned_init != "__drives__":
+        try:
+            candidate = Path(cleaned_init).expanduser()
+            if candidate.is_dir():
+                start_dir = candidate.resolve()
+        except OSError:
+            pass
+
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+    except Exception as exc:
+        return {
+            "ok": False,
+            "available": False,
+            "cancelled": False,
+            "path": None,
+            "detail": f"Native folder picker unavailable ({exc}). Use the in-app folder browser.",
+        }
+
+    root = None
+    try:
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            root.attributes("-topmost", True)
+        except Exception:
+            pass
+        selected = filedialog.askdirectory(
+            parent=root,
+            initialdir=str(start_dir),
+            title="Open Project Folder — Juno AI",
+            mustexist=False,
+        )
+    except Exception as exc:
+        return {
+            "ok": False,
+            "available": False,
+            "cancelled": False,
+            "path": None,
+            "detail": f"Native folder picker unavailable ({exc}). Use the in-app folder browser.",
+        }
+    finally:
+        if root is not None:
+            try:
+                root.destroy()
+            except Exception:
+                pass
+
+    chosen = str(selected or "").strip()
+    if not chosen:
+        return {
+            "ok": False,
+            "available": True,
+            "cancelled": True,
+            "path": None,
+        }
+    resolved = str(Path(chosen).expanduser().resolve())
+    return {
+        "ok": True,
+        "available": True,
+        "cancelled": False,
+        "path": resolved,
+    }
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -252,8 +511,9 @@ def index() -> HTMLResponse:
 
 @app.get("/api/health")
 def health(request: Request) -> Dict[str, Any]:
+    demo_mode = _is_demo_mode()
     expected_password = _get_app_password()
-    auth_required = bool(expected_password)
+    auth_required = bool(expected_password) and not demo_mode
     if auth_required:
         authenticated, _ = _check_request_auth(
             request.headers.get("authorization"),
@@ -263,33 +523,241 @@ def health(request: Request) -> Dict[str, Any]:
         )
         if not authenticated:
             return {"status": "ok", "auth_required": True}
+    ws = tools.get_workspace_dir().resolve()
     return {
         "status": "ok",
         "auth_required": auth_required,
-        "api_key_configured": bool(os.getenv("GEMINI_API_KEY", "").strip()),
+        "demo_mode": demo_mode,
+        "api_key_configured": False if demo_mode else bool(os.getenv("GEMINI_API_KEY", "").strip()),
         "git_available": bool(shutil.which("git")),
+        "workspace_path": str(ws),
+        "workspace_name": ws.name or str(ws),
         "stages": [{"key": k, "title": t} for k, t in STAGE_ORDER],
     }
 
 
+@app.get("/api/demo/replay")
+def demo_replay() -> Dict[str, Any]:
+    """Return a pre-recorded verified 6-stage run for read-only public demo replay."""
+    return get_demo_replay_payload()
+
+
 @app.get("/api/workspace")
+@app.get("/api/workspace/files")
 def get_workspace() -> Dict[str, Any]:
-    return {"files": _list_workspace_files()}
+    files = _list_workspace_files()
+    if _is_demo_mode() and not files:
+        files = sorted(DEMO_FILES.keys())
+    return _workspace_metadata_payload(files=files)
+
+
+@app.get("/api/knowledge-graph")
+async def get_knowledge_graph() -> Dict[str, Any]:
+    """Read-only inspection endpoint returning the workspace Knowledge Graph and JUNO.md status."""
+    def _collect() -> Dict[str, Any]:
+        ws = tools.get_workspace_dir().resolve()
+        demo = _is_demo_mode()
+        has_disk_files = bool(_list_workspace_files()) if demo else True
+        if demo and not has_disk_files:
+            graph = CodeKnowledgeGraph(workspace_dir=ws).build_from_sources(DEMO_FILES)
+        else:
+            graph = CodeKnowledgeGraph.from_workspace(ws, persist=False)
+        juno_md = load_repo_context(ws, create_if_missing=False, graph=graph)
+        payload = graph.to_dict()
+        payload["workspace_path"] = str(ws)
+        payload["workspace_name"] = ws.name or str(ws)
+        payload["graph_file_exists"] = graph.storage_path.is_file()
+        payload["juno_md"] = juno_md
+        return payload
+
+    return await asyncio.to_thread(_collect)
+
+
+@app.get("/api/agentic/state")
+async def get_agentic_state() -> Dict[str, Any]:
+    """Read-only inspection endpoint returning the current WorkspaceSnapshot and Knowledge Graph stats."""
+    def _collect() -> Dict[str, Any]:
+        ws = tools.get_workspace_dir().resolve()
+        demo = _is_demo_mode()
+        has_disk_files = bool(_list_workspace_files()) if demo else True
+        if demo and not has_disk_files:
+            return inspect_workspace_snapshot(ws, in_memory_files=DEMO_FILES).to_dict()
+        return inspect_workspace_snapshot(ws).to_dict()
+
+    return await asyncio.to_thread(_collect)
+
+
+@app.post("/api/agentic/run")
+async def run_agentic_sdlc(req: AgenticRunRequest) -> Dict[str, Any]:
+    """Run the non-linear, artifact-driven AgenticSDLC loop on the active workspace."""
+    _require_writable_mode()
+    prompt_text = req.prompt.strip()
+    if not prompt_text:
+        raise HTTPException(status_code=400, detail="Project prompt cannot be empty.")
+    if len(prompt_text) > MAX_PROMPT_CHARS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Project prompt exceeds {MAX_PROMPT_CHARS} character limit.",
+        )
+    if not os.getenv("GEMINI_API_KEY", "").strip():
+        raise HTTPException(status_code=400, detail="GEMINI_API_KEY is missing in .env")
+
+    _require_factory_idle()
+    if not _AGENTIC_LOCK.acquire(blocking=False):
+        raise HTTPException(
+            status_code=409,
+            detail="An agentic SDLC run is already in progress.",
+        )
+
+    ws = tools.get_workspace_dir().resolve()
+    bounded_steps = max(1, min(100, int(req.max_steps)))
+    try:
+        harness = AgenticSDLC(
+            workspace_dir=ws,
+            mode=req.mode,
+            plan_only=(req.mode == "plan_only"),
+            max_steps=bounded_steps,
+        )
+        result = await asyncio.to_thread(harness.run, prompt_text)
+        return result.to_dict()
+    finally:
+        _AGENTIC_LOCK.release()
+
+
+@app.post("/api/agentic/approve-plan")
+async def approve_agentic_plan(req: Optional[AgenticApprovePlanRequest] = None) -> Dict[str, Any]:
+    """Approve `plan.md` and optionally resume AgenticSDLC execution."""
+    _require_writable_mode()
+    _require_factory_idle()
+    if not _AGENTIC_LOCK.acquire(blocking=False):
+        raise HTTPException(
+            status_code=409,
+            detail="An agentic SDLC run is already in progress.",
+        )
+
+    ws = tools.get_workspace_dir().resolve()
+    resume = True if req is None else bool(req.resume)
+    prompt_override = req.prompt.strip() if (req is not None and req.prompt) else ""
+    max_steps = 24 if req is None else max(1, min(100, int(req.max_steps)))
+
+    try:
+        harness = AgenticSDLC(workspace_dir=ws, mode="execute", max_steps=max_steps)
+        snapshot = await asyncio.to_thread(harness.approve_plan, persist=True)
+        has_prompt = bool(prompt_override or snapshot.pending_prompt)
+        if resume and has_prompt:
+            if not os.getenv("GEMINI_API_KEY", "").strip():
+                raise HTTPException(status_code=400, detail="GEMINI_API_KEY is missing in .env")
+            res = await asyncio.to_thread(harness.resume, prompt_override or None)
+            payload = res.to_dict()
+            payload["resumed"] = True
+            return payload
+        return {
+            "ok": True,
+            "plan_approved": True,
+            "resumed": False,
+            "snapshot": snapshot.to_dict(),
+        }
+    finally:
+        _AGENTIC_LOCK.release()
+
+
+@app.get("/api/workspace/browse")
+async def browse_workspace(path: str = "") -> Dict[str, Any]:
+    """Read-only folder browser returning subdirectories, parent, and Windows drive roots."""
+    return await asyncio.to_thread(_browse_directories_sync, path)
+
+
+@app.post("/api/workspace/pick-native")
+async def pick_native_workspace(req: Optional[WorkspacePickNativeRequest] = None) -> Dict[str, Any]:
+    """Open native OS folder picker dialog in a worker thread with graceful headless fallback."""
+    _require_writable_mode()
+    _require_factory_idle()
+    initial_dir = req.initial_dir if req is not None else ""
+    return await asyncio.to_thread(_pick_native_folder_sync, initial_dir)
+
+
+@app.post("/api/workspace/mkdir")
+def mkdir_workspace(req: WorkspaceMkdirRequest) -> Dict[str, Any]:
+    """Create a new subfolder inside the browsed parent directory."""
+    _require_writable_mode()
+    _require_factory_idle()
+    folder_name = req.name.strip()
+    if (
+        not folder_name
+        or "/" in folder_name
+        or "\\" in folder_name
+        or folder_name in {".", ".."}
+        or tools._is_env_name(folder_name)
+        or folder_name.rstrip(". ").casefold() == ".git"
+    ):
+        raise HTTPException(status_code=400, detail="Invalid folder name.")
+
+    parent_raw = req.parent.strip()
+    if not parent_raw or parent_raw == "__drives__":
+        parent_dir = tools.get_workspace_dir().resolve()
+    else:
+        try:
+            parent_dir = Path(parent_raw).expanduser().resolve()
+        except (OSError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid parent directory: '{parent_raw}'") from exc
+    if not parent_dir.is_dir():
+        raise HTTPException(status_code=400, detail=f"Parent directory does not exist: '{parent_dir}'.")
+
+    target = (parent_dir / folder_name).resolve()
+    if target.parent != parent_dir:
+        raise HTTPException(status_code=400, detail="Invalid folder name.")
+    if target.exists() and not target.is_dir():
+        raise HTTPException(status_code=400, detail=f"A file named '{folder_name}' already exists.")
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise HTTPException(status_code=400, detail=f"Could not create folder: {exc}") from exc
+    return {"ok": True, "path": str(target), "name": target.name}
+
+
+@app.post("/api/workspace/select")
+def select_workspace(req: WorkspaceSelectRequest) -> Dict[str, Any]:
+    """Validate and switch the active workspace directory, returning refreshed files and metadata."""
+    _require_writable_mode()
+    _require_factory_idle()
+    try:
+        selected = tools.set_workspace_dir(
+            req.path,
+            create_if_missing=req.create_if_missing,
+            persist_recent=True,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except (ValueError, OSError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    payload = _workspace_metadata_payload()
+    payload["ok"] = True
+    payload["selected"] = str(selected)
+    return payload
 
 
 @app.get("/api/file")
 def get_file(path: str) -> Dict[str, Any]:
     try:
         safe = tools._safe_path(path)
-        if not safe.exists() or not safe.is_file():
-            raise HTTPException(status_code=404, detail="File not found")
-        return {"path": path, "content": safe.read_text(encoding="utf-8", errors="replace")}
+        if safe.exists() and safe.is_file():
+            return {"path": path, "content": safe.read_text(encoding="utf-8", errors="replace")}
+        if _is_demo_mode():
+            rel_path = safe.relative_to(tools.get_workspace_dir().resolve()).as_posix()
+            if rel_path in DEMO_FILES:
+                return {"path": rel_path, "content": DEMO_FILES[rel_path]}
+        raise HTTPException(status_code=404, detail="File not found")
     except ValueError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
 
 
 @app.get("/api/diff")
 def get_diff() -> Dict[str, Any]:
+    if _is_demo_mode():
+        return {"diff": DEMO_DIFF}
     try:
         res = tools._git("diff", "HEAD~1", "HEAD")
         diff_text = res.stdout.strip() if res.returncode == 0 else ""
@@ -300,7 +768,7 @@ def get_diff() -> Dict[str, Any]:
 
 def _clear_workspace_sync() -> None:
     """Synchronously remove all contents inside WORKSPACE_DIR and recreate it."""
-    ws = tools.WORKSPACE_DIR
+    ws = tools.get_workspace_dir()
     if ws.exists():
         for item in ws.iterdir():
             if item.is_dir():
@@ -315,6 +783,7 @@ def _clear_workspace_sync() -> None:
 
 @app.post("/api/undo")
 def undo_checkpoint() -> Dict[str, Any]:
+    _require_writable_mode()
     _require_factory_idle()
     msg = tools.undo_last_checkpoint()
     return {"message": msg, "files": _list_workspace_files()}
@@ -322,6 +791,7 @@ def undo_checkpoint() -> Dict[str, Any]:
 
 @app.post("/api/reset")
 async def reset_workspace() -> Dict[str, Any]:
+    _require_writable_mode()
     _require_factory_idle()
     await asyncio.to_thread(_clear_workspace_sync)
     return {"message": "Workspace reset cleanly.", "files": []}
@@ -330,6 +800,7 @@ async def reset_workspace() -> Dict[str, Any]:
 @app.post("/api/workspace/save")
 def save_workspace_file(req: WorkspaceSaveRequest) -> Dict[str, Any]:
     """Save a workspace file safely with extension allowlist, .factory/.git/.env* protection, and checkpointing."""
+    _require_writable_mode()
     _require_factory_idle()
     raw_path = req.path.strip()
     if not raw_path or raw_path.endswith(("/", "\\")):
@@ -340,7 +811,7 @@ def save_workspace_file(req: WorkspaceSaveRequest) -> Dict[str, Any]:
     except ValueError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
 
-    rel_path = safe.relative_to(tools.WORKSPACE_DIR.resolve()).as_posix()
+    rel_path = safe.relative_to(tools.get_workspace_dir().resolve()).as_posix()
 
     try:
         tools.check_user_write_permission(rel_path)
@@ -367,6 +838,7 @@ def save_workspace_file(req: WorkspaceSaveRequest) -> Dict[str, Any]:
 @app.post("/api/workspace/fix")
 async def fix_workspace(req: WorkspaceFixRequest) -> Dict[str, Any]:
     """Run a bounded AI repair pass on failing workspace code when no factory run is active."""
+    _require_writable_mode()
     if not req.error_output.strip():
         raise HTTPException(status_code=400, detail="Error output cannot be empty.")
 
@@ -401,6 +873,7 @@ async def fix_workspace(req: WorkspaceFixRequest) -> Dict[str, Any]:
 @app.post("/api/workspace/export-branch")
 async def export_workspace_branch(req: ExportBranchRequest) -> Dict[str, Any]:
     """Export verified workspace files into a Git branch and optional GitHub PR without blocking."""
+    _require_writable_mode()
     _require_factory_idle()
     res = await asyncio.to_thread(
         tools.export_workspace_to_branch,
@@ -435,6 +908,7 @@ async def terminal_websocket(websocket: WebSocket) -> None:
 
 @app.post("/api/factory/start")
 async def start_factory(req: FactoryRunRequest) -> Dict[str, Any]:
+    _require_writable_mode()
     prompt_text = req.prompt.strip()
     if not prompt_text:
         raise HTTPException(status_code=400, detail="Project prompt cannot be empty.")
@@ -625,6 +1099,7 @@ def get_active_factory() -> Dict[str, Any]:
 @app.post("/api/factory/force-reset")
 def force_reset_factory() -> Dict[str, Any]:
     """Forcibly terminate any active or hung factory pipeline sessions to clear HTTP 409 locks."""
+    _require_writable_mode()
     cancelled: List[tuple[Optional[Callable[[Dict[str, Any]], None]], str]] = []
     with _SESSIONS_LOCK:
         for sid, state in SESSIONS.items():
@@ -658,6 +1133,7 @@ def force_reset_factory() -> Dict[str, Any]:
 @app.post("/api/factory/stop/{session_id}")
 def stop_factory(session_id: str) -> Dict[str, Any]:
     """Cooperatively cancel an active factory pipeline session."""
+    _require_writable_mode()
     with _SESSIONS_LOCK:
         session = SESSIONS.get(session_id)
     if not session:
@@ -684,6 +1160,7 @@ def stop_factory(session_id: str) -> Dict[str, Any]:
 
 @app.post("/api/factory/approve/{session_id}")
 def approve_command(session_id: str, decision: ApprovalDecision) -> Dict[str, Any]:
+    _require_writable_mode()
     with _SESSIONS_LOCK:
         session = SESSIONS.get(session_id)
     if not session:
@@ -780,8 +1257,14 @@ __all__ = [
     "AUTH_COOKIE_MAX_AGE_SEC",
     "AUTH_COOKIE_NAME",
     "AUTH_REALM",
+    "AgenticApprovePlanRequest",
+    "AgenticRunRequest",
     "ApprovalDecision",
     "COMMAND_APPROVAL_TIMEOUT_SEC",
+    "DEMO_DIFF",
+    "DEMO_FILES",
+    "DEMO_READONLY_MSG",
+    "DEMO_TERMINAL_DISABLED_MSG",
     "ExportBranchRequest",
     "FactoryRunRequest",
     "HOSTED_MISCONFIG_MSG",
@@ -798,43 +1281,65 @@ __all__ = [
     "StartFactoryRequest",
     "TERMINAL_TIMEOUT_SEC",
     "WorkspaceFixRequest",
+    "WorkspaceMkdirRequest",
+    "WorkspacePickNativeRequest",
     "WorkspaceSaveRequest",
+    "WorkspaceSelectRequest",
+    "_AGENTIC_LOCK",
     "_AUTH_COOKIE_SECRET",
+    "_BROWSE_SKIP_DIRS",
     "_FIX_LOCK",
     "_SESSIONS_LOCK",
+    "_browse_directories_sync",
+    "_build_breadcrumbs",
     "_check_request_auth",
     "_clear_workspace_sync",
     "_expire_stale_sessions_locked",
     "_find_blocked_command_pattern",
     "_get_app_password",
+    "_get_recent_workspaces_payload",
     "_is_allowed_host",
     "_is_allowed_origin",
+    "_is_demo_mode",
     "_is_factory_busy",
     "_is_hosted_deployment",
     "_is_hosted_misconfigured",
     "_is_https_request",
+    "_list_windows_drives",
     "_list_workspace_files",
     "_notify_expired_sessions",
     "_parse_host_header",
+    "_pick_native_folder_sync",
     "_prune_completed_sessions",
     "_require_factory_idle",
+    "_require_writable_mode",
     "_sign_auth_cookie",
     "_verify_auth_cookie",
     "_verify_basic_auth",
+    "_workspace_metadata_payload",
     "app",
+    "approve_agentic_plan",
     "approve_command",
+    "browse_workspace",
+    "demo_replay",
     "export_workspace_branch",
     "fix_workspace",
     "force_reset_factory",
     "get_active_factory",
+    "get_agentic_state",
     "get_diff",
     "get_file",
+    "get_knowledge_graph",
     "get_workspace",
     "health",
     "index",
     "logger",
+    "mkdir_workspace",
+    "pick_native_workspace",
     "reset_workspace",
+    "run_agentic_sdlc",
     "save_workspace_file",
+    "select_workspace",
     "start_factory",
     "stop_factory",
     "stream_factory",

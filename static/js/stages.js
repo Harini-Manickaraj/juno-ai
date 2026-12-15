@@ -8,6 +8,41 @@ export const STAGE_SHORT_NAMES = {
   writer: 'Writer',
   reviewer: 'Review'
 };
+export const STAGE_ACTIVE_LABELS = {
+  analyst: 'Writing requirements\u2026',
+  architect: 'Designing file layout\u2026',
+  developer: 'Writing code and tests\u2026',
+  qa_debugger: 'Running unit tests\u2026',
+  writer: 'Writing README\u2026',
+  reviewer: 'Reviewing code\u2026'
+};
+
+export function formatFriendlyError(rawError, httpStatus = null) {
+  const text = String(rawError || '').trim();
+  const upper = text.toUpperCase();
+  if (text && (upper.includes('JUNO_APP_PASSWORD') || upper.includes('MISCONFIGURED'))) {
+    return text;
+  }
+  if (
+    httpStatus === 429 ||
+    upper.includes('429') ||
+    upper.includes('RESOURCE_EXHAUSTED') ||
+    upper.includes('QUOTA EXCEEDED') ||
+    upper.includes('RATE LIMIT')
+  ) {
+    return 'Gemini quota reached. Try again after quota reset or check API billing.';
+  }
+  if (
+    httpStatus === 503 ||
+    upper.includes('503') ||
+    upper.includes('UNAVAILABLE') ||
+    upper.includes('HIGH DEMAND') ||
+    upper.includes('OVERLOADED')
+  ) {
+    return 'Gemini service is temporarily busy (503). Please wait a moment and try again.';
+  }
+  return text || (httpStatus ? `Request failed (HTTP ${httpStatus}).` : 'An unexpected error occurred.');
+}
 
 export function formatTokens(tokens) {
   const n = Number(tokens || 0);
@@ -88,8 +123,9 @@ export function resetStagePills(state) {
     state.currentStageIndex = 0;
     state.completedStagesCount = 0;
     state.stageStepCounts = {};
+    state.stageStatusOverrides = {};
   }
-  STAGE_KEYS.forEach((key) => setStageState(key, '', 'Pending', undefined, 0));
+  STAGE_KEYS.forEach((key) => setStageState(key, '', 'Waiting', undefined, 0));
   const stageBar = document.getElementById('statusBarStage');
   if (stageBar) stageBar.textContent = `Stage 0/${STAGE_KEYS.length}`;
   const checklistProg = document.getElementById('checklistProgress');
@@ -103,17 +139,20 @@ export function updateStageHeaderProgress(state) {
   if (!currentStageKey || !currentStageIndex) return;
 
   const steps = (state.stageStepCounts && state.stageStepCounts[currentStageKey]) || 0;
-  const shortName = STAGE_SHORT_NAMES[currentStageKey] || currentStageKey;
+  const activeText =
+    (state.stageStatusOverrides && state.stageStatusOverrides[currentStageKey]) ||
+    STAGE_ACTIVE_LABELS[currentStageKey] ||
+    'Working\u2026';
   const stepLabel = `${steps} ${steps === 1 ? 'step' : 'steps'}`;
   const badge = document.getElementById('statusBadge');
   if (badge) {
-    badge.textContent = `Stage ${currentStageIndex}/${STAGE_KEYS.length} \u00b7 ${shortName} \u00b7 ${stepLabel}`;
+    badge.textContent = `Stage ${currentStageIndex}/${STAGE_KEYS.length} \u00b7 ${activeText} (${stepLabel})`;
     badge.className = 'badge running';
   }
   const activePill = document.getElementById('pill-' + currentStageKey);
   if (activePill && activePill.classList.contains('active')) {
     const meta = activePill.querySelector('.stage-meta');
-    if (meta) meta.textContent = `${stepLabel}\u2026`;
+    if (meta) meta.textContent = activeText;
   }
   const slice = 100 / STAGE_KEYS.length;
   const basePct = (currentStageIndex - 1) * slice;

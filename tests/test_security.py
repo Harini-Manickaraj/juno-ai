@@ -1033,28 +1033,17 @@ class TestAppWidePasswordAuth(unittest.TestCase):
             self.assertEqual(bad_ws.exception.code, 1008)
 
     def test_hosted_mode_without_valid_password_returns_503(self):
-        """Hosted mode allows open demo access when JUNO_APP_PASSWORD is unset, unless JUNO_REQUIRE_AUTH=1 or password <12 chars."""
+        """Hosted deployments must return 503 / WS 1008 when JUNO_APP_PASSWORD is unset or <12 chars unless JUNO_DEMO_MODE=1."""
         from starlette.websockets import WebSocketDisconnect
 
         client = TestClient(web_server.app)
         expected_msg = "Server misconfigured: JUNO_APP_PASSWORD must be set for public/hosted deployments"
 
-        # Open demo deployments on Render/hosted PORT work directly when JUNO_APP_PASSWORD is unset
-        for open_patch in (
-            {"RENDER": "true", "JUNO_APP_PASSWORD": "", "JUNO_REQUIRE_AUTH": ""},
-            {"PORT": "10000", "JUNO_APP_PASSWORD": "", "JUNO_REQUIRE_AUTH": ""},
-            {"PORT": "10000", "JUNO_ALLOW_UNAUTHENTICATED": "1", "JUNO_APP_PASSWORD": ""},
-        ):
-            with patch.dict("os.environ", open_patch):
-                open_res = client.get("/")
-                self.assertEqual(open_res.status_code, 200)
-                self.assertIn(web_server.SESSION_TOKEN, open_res.text)
-
-        # Explicit JUNO_REQUIRE_AUTH=1 without password or a weak (<12-char) password blocks with 503 / 1008
         for env_patch in (
-            {"RENDER": "true", "JUNO_APP_PASSWORD": "", "JUNO_REQUIRE_AUTH": "1"},
-            {"RENDER": "true", "JUNO_APP_PASSWORD": "short-pw"},
-            {"PORT": "10000", "JUNO_APP_PASSWORD": "", "JUNO_REQUIRE_AUTH": "1", "JUNO_ALLOW_UNAUTHENTICATED": ""},
+            {"RENDER": "true", "JUNO_APP_PASSWORD": "", "JUNO_DEMO_MODE": ""},
+            {"PORT": "10000", "JUNO_APP_PASSWORD": "", "JUNO_DEMO_MODE": ""},
+            {"RENDER": "true", "JUNO_APP_PASSWORD": "short-pw", "JUNO_DEMO_MODE": ""},
+            {"PORT": "10000", "JUNO_APP_PASSWORD": "short-pw", "JUNO_DEMO_MODE": ""},
         ):
             with patch.dict("os.environ", env_patch):
                 root_res = client.get("/")
@@ -1062,13 +1051,21 @@ class TestAppWidePasswordAuth(unittest.TestCase):
                 self.assertIn(expected_msg, root_res.text)
                 self.assertNotIn(web_server.SESSION_TOKEN, root_res.text)
 
-                api_res = client.post(
-                    "/api/factory/start",
-                    json={"prompt": "Build app"},
-                    headers={"X-Juno-Token": web_server.SESSION_TOKEN},
-                )
-                self.assertEqual(api_res.status_code, 503)
-                self.assertIn(expected_msg, api_res.json()["detail"])
+                health_res = client.get("/api/health")
+                self.assertEqual(health_res.status_code, 503)
+                self.assertIn(expected_msg, health_res.json()["detail"])
+
+                for mut_path, payload in (
+                    ("/api/build", {"prompt": "Build app"}),
+                    ("/api/factory/start", {"prompt": "Build app"}),
+                ):
+                    api_res = client.post(
+                        mut_path,
+                        json=payload,
+                        headers={"X-Juno-Token": web_server.SESSION_TOKEN},
+                    )
+                    self.assertEqual(api_res.status_code, 503)
+                    self.assertIn(expected_msg, api_res.json()["detail"])
 
                 with self.assertRaises(WebSocketDisconnect) as ws_ctx:
                     with client.websocket_connect(
@@ -1077,6 +1074,111 @@ class TestAppWidePasswordAuth(unittest.TestCase):
                     ):
                         pass
                 self.assertEqual(ws_ctx.exception.code, 1008)
+
+    def test_demo_mode_allows_readonly_replay_and_blocks_mutations_and_terminal(self):
+        """JUNO_DEMO_MODE=1 allows read-only UI/replay while blocking mutations (403) and WS terminal (1008)."""
+        from starlette.websockets import WebSocketDisconnect
+
+        client = TestClient(web_server.app)
+
+        for env_patch in (
+            {"RENDER": "true", "JUNO_DEMO_MODE": "1", "JUNO_APP_PASSWORD": "", "GEMINI_API_KEY": "secret-live-key"},
+            {"PORT": "10000", "JUNO_DEMO_MODE": "1", "JUNO_APP_PASSWORD": "strong-app-password-99"},
+        ):
+            with patch.dict("os.environ", env_patch), patch("google.genai.Client") as mock_genai:
+                root_res = client.get("/")
+                self.assertEqual(root_res.status_code, 200)
+                self.assertIn("Play Verified Demo Run", root_res.text)
+                self.assertIn("Public Demo Mode", root_res.text)
+
+                js_res = client.get("/static/app.js")
+                self.assertEqual(js_res.status_code, 200)
+
+                health_res = client.get("/api/health")
+                self.assertEqual(health_res.status_code, 200)
+                health_json = health_res.json()
+                self.assertTrue(health_json["demo_mode"])
+                self.assertFalse(health_json["auth_required"])
+                self.assertFalse(health_json["api_key_configured"])
+
+                ws_res = client.get("/api/workspace")
+                self.assertEqual(ws_res.status_code, 200)
+                ws_files = ws_res.json()["files"]
+                self.assertIn("password_checker.py", ws_files)
+                self.assertIn("test_password_checker.py", ws_files)
+                self.assertIn(".factory/01_requirements.md", ws_files)
+                self.assertIn(".factory/06_review.md", ws_files)
+                self.assertEqual(client.get("/api/workspace/files").status_code, 200)
+                browse_res = client.get("/api/workspace/browse")
+                self.assertEqual(browse_res.status_code, 200)
+                self.assertIn("directories", browse_res.json())
+
+                file_res = client.get("/api/file", params={"path": "password_checker.py"})
+                self.assertEqual(file_res.status_code, 200)
+                self.assertIn("def check_strength", file_res.json()["content"])
+
+                replay_res = client.get("/api/demo/replay")
+                self.assertEqual(replay_res.status_code, 200)
+                replay = replay_res.json()
+                self.assertTrue(replay["demo_mode"])
+                self.assertEqual(len(replay["stages"]), 6)
+                for expected_file in (
+                    ".factory/01_requirements.md",
+                    ".factory/02_architecture.md",
+                    ".factory/03_tasks.md",
+                    ".factory/04_qa_report.md",
+                    ".factory/05_traceability.md",
+                    ".factory/06_review.md",
+                    "password_checker.py",
+                    "test_password_checker.py",
+                ):
+                    self.assertIn(expected_file, replay["files"])
+                stage_statuses = [s["status"] for s in replay["stages"]]
+                self.assertEqual(
+                    stage_statuses,
+                    [
+                        "Writing requirements\u2026",
+                        "Designing file layout\u2026",
+                        "Writing code and tests\u2026",
+                        "Running unit tests\u2026",
+                        "Writing README\u2026",
+                        "Reviewing code\u2026",
+                    ],
+                )
+
+                for mut_path, payload in (
+                    ("/api/build", {"prompt": "Build app"}),
+                    ("/api/iterate", {"prompt": "Edit app"}),
+                    ("/api/quick-fix", {"error_output": "AssertionError"}),
+                    ("/api/workspace/write", {"path": "a.py", "content": "x=1"}),
+                    ("/api/workspace/save", {"path": "a.py", "content": "x=1"}),
+                    ("/api/workspace/fix", {"error_output": "AssertionError"}),
+                    ("/api/workspace/export-branch", {"branch_name": "demo/test"}),
+                    ("/api/workspace/select", {"path": str(self._temp_dir), "create_if_missing": False}),
+                    ("/api/workspace/pick-native", {}),
+                    ("/api/workspace/mkdir", {"parent": str(self._temp_dir), "name": "sub"}),
+                    ("/api/undo", {}),
+                    ("/api/rollback", {}),
+                    ("/api/reset", {}),
+                    ("/api/factory/start", {"prompt": "Build app"}),
+                ):
+                    mut_res = client.post(
+                        mut_path,
+                        json=payload,
+                        headers={"X-Juno-Token": web_server.SESSION_TOKEN},
+                    )
+                    self.assertEqual(mut_res.status_code, 403, f"Expected 403 for {mut_path}")
+                    self.assertEqual(mut_res.json()["detail"], "Demo mode is read-only")
+
+                with self.assertRaises(WebSocketDisconnect) as ws_ctx:
+                    with client.websocket_connect(
+                        f"/ws/terminal?token={web_server.SESSION_TOKEN}",
+                        headers={"Origin": "http://127.0.0.1:8000"},
+                    ):
+                        pass
+                self.assertEqual(ws_ctx.exception.code, 1008)
+                self.assertEqual(ws_ctx.exception.reason, "Terminal disabled in demo mode")
+                mock_genai.assert_not_called()
 
     def test_juno_app_password_and_secrets_stripped_from_subprocesses(self):
         """JUNO_APP_PASSWORD, GEMINI_API_KEY, and GITHUB_TOKEN must be stripped in tools and WS terminal."""
@@ -1126,6 +1228,61 @@ class TestAppWidePasswordAuth(unittest.TestCase):
             self.assertIn("GITHUB_TOKEN=STRIPPED", collected)
             for secret_val in secrets_env.values():
                 self.assertNotIn(secret_val, collected)
+
+    def test_workspace_switcher_security_csrf_and_sensitive_path_blocks(self):
+        """Workspace switcher enforces X-Juno-Token CSRF, demo 403, and blocks .git/.env paths."""
+        client = TestClient(web_server.app)
+        headers = {"X-Juno-Token": web_server.SESSION_TOKEN}
+
+        # Missing session token -> 403 on workspace mutations
+        for path, payload in (
+            ("/api/workspace/select", {"path": str(self._temp_dir)}),
+            ("/api/workspace/pick-native", {}),
+            ("/api/workspace/mkdir", {"parent": str(self._temp_dir), "name": "ok"}),
+        ):
+            res = client.post(path, json=payload)
+            self.assertEqual(res.status_code, 403, f"Expected 403 without token on {path}")
+
+        # Sensitive .git / .env directories cannot be browsed, created, or selected
+        git_dir = self._temp_dir / ".git"
+        git_dir.mkdir(exist_ok=True)
+        env_dir = self._temp_dir / ".env"
+        env_dir.mkdir(exist_ok=True)
+        for bad_dir in (git_dir, env_dir):
+            self.assertEqual(
+                client.get("/api/workspace/browse", params={"path": str(bad_dir)}).status_code,
+                403,
+            )
+            self.assertEqual(
+                client.post(
+                    "/api/workspace/select",
+                    headers=headers,
+                    json={"path": str(bad_dir), "create_if_missing": False},
+                ).status_code,
+                400,
+            )
+        for bad_name in (".git", ".env", ".env.local", "../escape", "a/b"):
+            self.assertEqual(
+                client.post(
+                    "/api/workspace/mkdir",
+                    headers=headers,
+                    json={"parent": str(self._temp_dir), "name": bad_name},
+                ).status_code,
+                400,
+            )
+
+        # Direct call check for _require_writable_mode() under JUNO_DEMO_MODE=1
+        with patch.dict("os.environ", {"JUNO_DEMO_MODE": "1"}):
+            demo_browse = client.get("/api/workspace/browse", params={"path": str(self._temp_dir)})
+            self.assertEqual(demo_browse.status_code, 200)
+            for mut_path, payload in (
+                ("/api/workspace/select", {"path": str(self._temp_dir)}),
+                ("/api/workspace/pick-native", {}),
+            ):
+                mut_res = client.post(mut_path, headers=headers, json=payload)
+                self.assertEqual(mut_res.status_code, 403)
+                self.assertEqual(mut_res.json()["detail"], "Demo mode is read-only")
+
 
 if __name__ == "__main__":
     unittest.main()

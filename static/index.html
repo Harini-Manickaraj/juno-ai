@@ -34,6 +34,13 @@
         <span id="healthApiKey" class="health-pill" title="Gemini API Key Status">API Key …</span>
         <span id="healthGit" class="health-pill" title="Git Availability Status">Git …</span>
       </div>
+      <button type="button" id="openFolderBtn" class="title-btn open-folder-btn" title="Open Project Folder (Switch Workspace)">
+        <svg class="folder-icon-svg" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+          <path d="M1.75 3.5A1.25 1.25 0 0 1 3 2.25h3.1l1.35 1.5H13a1.25 1.25 0 0 1 1.25 1.25v7.25A1.25 1.25 0 0 1 13 13.5H3a1.25 1.25 0 0 1-1.25-1.25V3.5z"/>
+        </svg>
+        <span>Open Folder</span>
+        <span id="activeWorkspaceBadge" class="workspace-badge" title="Active workspace directory">workspace</span>
+      </button>
     </div>
 
     <div class="title-center">
@@ -83,6 +90,11 @@
       </div>
     </div>
   </header>
+
+  <div id="demoModeBanner" class="demo-mode-banner" role="region" aria-label="Public Demo Mode" hidden>
+    <span class="demo-mode-text">Public Demo Mode &mdash; Replay a verified run safely; live terminal and API keys are disabled</span>
+    <button type="button" id="playDemoReplayBtn" class="btn-primary btn-xs">Play Verified Demo Run</button>
+  </div>
 
   <div class="ide-shell">
     <aside id="leftSidebar" class="left-sidebar" aria-label="Workspace Explorer">
@@ -262,6 +274,24 @@
           <div id="sessionPromptText" class="prompt-card-text"></div>
         </div>
 
+        <div id="agenticLoopCard" class="agentic-loop-card" aria-label="Agentic SDLC Harness">
+          <div class="agentic-card-header">
+            <span class="checklist-title">Agentic SDLC</span>
+            <span id="kgBadge" class="kg-badge" title="Code Knowledge Graph stats">KG: 0n &middot; 0e</span>
+          </div>
+          <div id="artifactPillsRow" class="artifact-pills-row" aria-label="Artifact States">
+            <span id="art-intent" class="artifact-pill missing" title="intent.md">intent.md</span>
+            <span id="art-spec" class="artifact-pill missing" title="spec.md">spec.md</span>
+            <span id="art-plan" class="artifact-pill missing" title="plan.md">plan.md</span>
+            <span id="art-review" class="artifact-pill missing" title="REVIEW.md">REVIEW.md</span>
+          </div>
+          <div class="agentic-controls-row">
+            <button type="button" id="agenticPlanBtn" class="btn-xs ghost-btn" title="Draft plan.md without modifying source code (mode=plan_only)">Plan Mode</button>
+            <button type="button" id="agenticApprovePlanBtn" class="btn-xs" title="Approve plan.md and resume execution" disabled>Approve Plan</button>
+            <button type="button" id="agenticAutoBtn" class="btn-primary btn-xs" title="Run non-linear Agentic SDLC loop (mode=auto)">Auto Loop</button>
+          </div>
+        </div>
+
         <div id="stageChecklistCard" class="stage-checklist-card" aria-label="SDLC Pipeline Stages">
           <div class="checklist-header">
             <span class="checklist-title">6-Stage SDLC Pipeline</span>
@@ -271,32 +301,32 @@
             <div id="pill-analyst" class="stage-pill">
               <span class="stage-icon" aria-hidden="true"></span>
               <span class="stage-title">1. Product Analyst</span>
-              <span class="stage-meta">Pending</span>
+              <span class="stage-meta">Waiting</span>
             </div>
             <div id="pill-architect" class="stage-pill">
               <span class="stage-icon" aria-hidden="true"></span>
               <span class="stage-title">2. System Architect</span>
-              <span class="stage-meta">Pending</span>
+              <span class="stage-meta">Waiting</span>
             </div>
             <div id="pill-developer" class="stage-pill">
               <span class="stage-icon" aria-hidden="true"></span>
               <span class="stage-title">3. Senior Developer</span>
-              <span class="stage-meta">Pending</span>
+              <span class="stage-meta">Waiting</span>
             </div>
             <div id="pill-qa_debugger" class="stage-pill">
               <span class="stage-icon" aria-hidden="true"></span>
               <span class="stage-title">4. QA &amp; Debugger</span>
-              <span class="stage-meta">Pending</span>
+              <span class="stage-meta">Waiting</span>
             </div>
             <div id="pill-writer" class="stage-pill">
               <span class="stage-icon" aria-hidden="true"></span>
               <span class="stage-title">5. Technical Writer</span>
-              <span class="stage-meta">Pending</span>
+              <span class="stage-meta">Waiting</span>
             </div>
             <div id="pill-reviewer" class="stage-pill">
               <span class="stage-icon" aria-hidden="true"></span>
               <span class="stage-title">6. Code Reviewer</span>
-              <span class="stage-meta">Pending</span>
+              <span class="stage-meta">Waiting</span>
             </div>
           </div>
         </div>
@@ -393,5 +423,73 @@
       </form>
     </div>
   </div>
+
+  <div id="folderPickerModal" class="modal-backdrop" hidden>
+    <div class="modal-dialog folder-modal-dialog" role="dialog" aria-modal="true" aria-labelledby="folderPickerModalTitle">
+      <div class="folder-modal-header">
+        <div class="folder-modal-title-group">
+          <svg class="folder-icon-svg" viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+            <path d="M1.75 3.5A1.25 1.25 0 0 1 3 2.25h3.1l1.35 1.5H13a1.25 1.25 0 0 1 1.25 1.25v7.25A1.25 1.25 0 0 1 13 13.5H3a1.25 1.25 0 0 1-1.25-1.25V3.5z"/>
+          </svg>
+          <h3 id="folderPickerModalTitle">Open Project Folder</h3>
+        </div>
+        <button type="button" id="folderPickerCloseBtn" class="icon-only-btn" title="Close" aria-label="Close Open Folder dialog">
+          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+            <path d="M4 4l8 8M12 4l-8 8"/>
+          </svg>
+        </button>
+      </div>
+
+      <div class="folder-modal-top-actions">
+        <button type="button" id="browseNativeFolderBtn" class="btn-xs folder-native-btn" title="Open native OS folder picker dialog">
+          Browse OS Folder&hellip;
+        </button>
+        <button type="button" id="folderUpBtn" class="btn-xs ghost-btn" title="Go to parent directory (..)">
+          &uarr; Up (..)
+        </button>
+        <button type="button" id="folderNewBtn" class="btn-xs ghost-btn" title="Create a new subfolder in the current directory">
+          + New Folder
+        </button>
+      </div>
+
+      <div class="folder-path-input-row">
+        <input id="folderPathInput" type="text" placeholder="Enter or paste local project folder path..." aria-label="Selected folder path" autocomplete="off" />
+        <button type="button" id="folderGoBtn" class="btn-xs">Go</button>
+      </div>
+
+      <div id="folderBreadcrumbs" class="folder-breadcrumbs" aria-label="Directory Breadcrumbs"></div>
+
+      <div id="folderNewRow" class="folder-new-row" hidden>
+        <input id="folderNewInput" type="text" placeholder="New folder name (e.g. my-project)" aria-label="New folder name" autocomplete="off" />
+        <button type="button" id="folderNewCreateBtn" class="btn-primary btn-xs">Create</button>
+        <button type="button" id="folderNewCancelBtn" class="btn-xs ghost-btn">Cancel</button>
+      </div>
+
+      <div id="folderPickerBanner" class="folder-picker-banner" role="status" aria-live="polite" hidden></div>
+
+      <div class="folder-browser-grid">
+        <div class="folder-browser-pane">
+          <div class="folder-pane-label">Subdirectories</div>
+          <div id="folderList" class="folder-list" role="listbox" aria-label="Subdirectories"></div>
+        </div>
+        <div class="folder-recent-pane">
+          <div class="folder-pane-label">Recent Workspaces</div>
+          <div id="recentWorkspacesList" class="recent-workspaces-list" role="list"></div>
+        </div>
+      </div>
+
+      <div class="folder-modal-footer">
+        <label class="checkbox-label folder-create-check">
+          <input type="checkbox" id="folderCreateIfMissing" /> Create folder if missing
+        </label>
+        <div class="modal-actions">
+          <button type="button" id="folderPickerCancelBtn" class="ghost-btn">Cancel</button>
+          <button type="button" id="folderSelectPrimaryBtn" class="btn-primary">Open Selected Folder</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toastContainer" class="toast-container" aria-live="polite" aria-atomic="true"></div>
 </body>
 </html>

@@ -18,10 +18,12 @@ from fastapi import WebSocket, WebSocketDisconnect
 
 from server.security import (
     AUTH_COOKIE_NAME,
+    DEMO_TERMINAL_DISABLED_MSG,
     _check_request_auth,
     _get_app_password,
     _is_allowed_host,
     _is_allowed_origin,
+    _is_demo_mode,
     _is_hosted_misconfigured,
 )
 import tools
@@ -46,6 +48,9 @@ async def handle_terminal_websocket(
 ) -> None:
     """Interactive WebSocket terminal scoped to WORKSPACE_DIR with scrubbed env and timeout."""
     active_logger = log or logging.getLogger("juno.web_server")
+    if _is_demo_mode():
+        await websocket.close(code=1008, reason=DEMO_TERMINAL_DISABLED_MSG)
+        return
     host = websocket.headers.get("host")
     origin = websocket.headers.get("origin")
     if not _is_allowed_host(host) or not _is_allowed_origin(origin, host):
@@ -206,7 +211,8 @@ async def handle_terminal_websocket(
                     await out_queue.put({"type": "exit", "code": -1})
                     continue
 
-                tools.WORKSPACE_DIR.mkdir(parents=True, exist_ok=True)
+                ws_dir = tools.get_workspace_dir()
+                ws_dir.mkdir(parents=True, exist_ok=True)
                 safe_env = tools._make_safe_env()
                 for sensitive_key in tools._SENSITIVE_ENV_EXACT:
                     safe_env.pop(sensitive_key, None)
@@ -225,7 +231,7 @@ async def handle_terminal_websocket(
 
                 popen_kwargs: Dict[str, Any] = {
                     "shell": term_shell,
-                    "cwd": str(tools.WORKSPACE_DIR),
+                    "cwd": str(ws_dir),
                     "stdin": subprocess.PIPE,
                     "stdout": subprocess.PIPE,
                     "stderr": subprocess.STDOUT,

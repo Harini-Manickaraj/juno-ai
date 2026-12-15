@@ -1,0 +1,926 @@
+"""AST-based Code Knowledge Graph for dependency-aware agents and targeted test selection."""
+
+from __future__ import annotations
+
+import ast
+import json
+import os
+from pathlib import Path
+import re
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+
+from tooling.sandbox import _is_env_name, get_workspace_dir
+
+IGNORED_DIRS = frozenset({
+    ".git",
+    ".venv",
+    "venv",
+    "__pycache__",
+    "node_modules",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".mypy_cache",
+})
+
+REQ_MARKER_RE = re.compile(r"\bREQ-\d+[A-Za-z0-9_-]*\b")
+REQUIREMENT_DOC_PATHS = (
+    ".factory/01_requirements.md",
+    "intent.md",
+    "spec.md",
+    ".factory/intent.md",
+    ".factory/spec.md",
+)
+KNOWLEDGE_GRAPH_REL_PATH = ".factory/knowledge_graph.json"
+
+NODE_KINDS = ("file", "class", "function", "test_case", "requirement")
+EDGE_TYPES = ("DEFINES", "IMPORTS", "CALLS", "TESTS", "TRACES_TO")
+
+
+def _is_test_filename(rel_posix: str) -> bool:
+    """Return True if `rel_posix` looks like a Python test module."""
+    p = Path(rel_posix)
+    name = p.name.lower()
+    if name.startswith("test_") and name.endswith(".py"):
+        return True
+    if name.endswith("_test.py"):
+        return True
+    return any(part.lower() in {"test", "tests"} for part in p.parts[:-1])
+
+
+def _normalize_rel_path(raw: str) -> str:
+    """Normalize a workspace-relative path string to POSIX form without leading `./`."""
+    cleaned = str(raw or "").strip().replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned.strip("/")
+
+
+def _format_signature(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
+    """Build a compact readable signature for a function or method AST node."""
+    args = node.args
+    parts: List[str] = []
+    for a in args.posonlyargs:
+        parts.append(a.arg)
+    if args.posonlyargs:
+        parts.append("/")
+    for a in args.args:
+        parts.append(a.arg)
+    if args.vararg:
+        parts.append(f"*{args.vararg.arg}")
+    elif args.kwonlyargs:
+        parts.append("*")
+    for a in args.kwonlyargs:
+        parts.append(a.arg)
+    if args.kwarg:
+        parts.append(f"**{args.kwarg.arg}")
+    prefix = "async def " if isinstance(node, ast.AsyncFunctionDef) else "def "
+    return f"{prefix}{node.name}({', '.join(parts)})"
+
+
+def _dotted_name(node: ast.AST) -> Optional[str]:
+    """Return dotted attribute chain for `Name` / `Attribute` AST expressions."""
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        base = _dotted_name(node.value)
+        if base:
+            return f"{base}.{node.attr}"
+        return node.attr
+    return None
+
+
+class CodeKnowledgeGraph:
+    """AST-based dependency, call, test-impact, and requirement traceability graph."""
+
+    def __init__(self, workspace_dir: Optional[Path | str] = None) -> None:
+        self.workspace_dir: Path = (
+            Path(workspace_dir).expanduser().resolve()
+            if workspace_dir is not None
+            else get_workspace_dir().resolve()
+        )
+        self.nodes: Dict[str, Dict[str, Any]] = {}
+        self.edges: List[Dict[str, str]] = []
+        self._edge_keys: Set[Tuple[str, str, str]] = set()
+        self._outgoing: Dict[str, List[Dict[str, str]]] = {}
+        self._incoming: Dict[str, List[Dict[str, str]]] = {}
+
+    @property
+    def storage_path(self) -> Path:
+        return self.workspace_dir / KNOWLEDGE_GRAPH_REL_PATH
+
+    def clear(self) -> None:
+        self.nodes.clear()
+        self.edges.clear()
+        self._edge_keys.clear()
+        self._outgoing.clear()
+        self._incoming.clear()
+
+    def add_node(self, node_id: str, **attrs: Any) -> Dict[str, Any]:
+        existing = self.nodes.get(node_id)
+        if existing is not None:
+            existing.update(attrs)
+            return existing
+        record = {"id": node_id, **attrs}
+        self.nodes[node_id] = record
+        return record
+
+    def add_edge(self, source: str, target: str, edge_type: str) -> None:
+        if source not in self.nodes or target not in self.nodes:
+            return
+        key = (source, target, edge_type)
+        if key in self._edge_keys:
+            return
+        self._edge_keys.add(key)
+        edge = {"source": source, "target": target, "type": edge_type}
+        self.edges.append(edge)
+        self._outgoing.setdefault(source, []).append(edge)
+        self._incoming.setdefault(target, []).append(edge)
+
+    def build(self, *, persist: bool = True) -> "CodeKnowledgeGraph":
+        """Scan the workspace filesystem and build the complete AST knowledge graph."""
+        files: Dict[str, str] = {}
+        if self.workspace_dir.is_dir():
+            for root, dirs, filenames in os.walk(self.workspace_dir):
+                root_path = Path(root)
+                dirs[:] = sorted(
+                    d
+                    for d in dirs
+                    if d not in IGNORED_DIRS
+                    and not (root_path / d).is_symlink()
+                    and not _is_env_name(d)
+                )
+                for fname in sorted(filenames):
+                    fpath = root_path / fname
+                    if fpath.is_symlink() or _is_env_name(fname):
+                        continue
+                    rel = fpath.relative_to(self.workspace_dir).as_posix()
+                    if fname.endswith(".py") or rel in REQUIREMENT_DOC_PATHS or rel.startswith(".factory/"):
+                        try:
+                            raw = fpath.read_bytes()
+                            if b"\x00" in raw[:1024]:
+                                continue
+                            files[rel] = raw.decode("utf-8", errors="replace")
+                        except OSError:
+                            continue
+
+        self.build_from_sources(files)
+        if persist:
+            self.save()
+        return self
+
+    @classmethod
+    def from_workspace(
+        cls,
+        workspace_dir: Optional[Path | str] = None,
+        *,
+        persist: bool = False,
+    ) -> "CodeKnowledgeGraph":
+        """Build a `CodeKnowledgeGraph` for `workspace_dir` (defaulting to active workspace)."""
+        return cls(workspace_dir=workspace_dir).build(persist=persist)
+
+    def build_from_sources(self, files: Dict[str, str]) -> "CodeKnowledgeGraph":
+        """Construct the knowledge graph from an in-memory `{rel_posix_path: text}` map."""
+        self.clear()
+
+        norm_files: Dict[str, str] = {}
+        for raw_rel, content in sorted(files.items()):
+            rel = _normalize_rel_path(raw_rel)
+            if rel:
+                norm_files[rel] = content
+
+        # 1. Extract requirement nodes from .factory/01_requirements.md, intent.md, spec.md
+        self._extract_requirements(norm_files)
+
+        # 2. Index Python modules and extract file/class/function/test_case nodes
+        py_files: Dict[str, str] = {
+            rel: text
+            for rel, text in norm_files.items()
+            if rel.endswith(".py")
+            and not rel.startswith(".factory/")
+            and not any(part in IGNORED_DIRS for part in Path(rel).parts)
+        }
+        module_map = self._build_module_index(py_files.keys())
+
+        parsed_trees: Dict[str, ast.Module] = {}
+        symbol_index: Dict[str, Dict[str, str]] = {}
+        file_req_mentions: Dict[str, Set[str]] = {}
+
+        for rel, source in py_files.items():
+            is_test = _is_test_filename(rel)
+            self.add_node(
+                f"file:{rel}",
+                kind="file",
+                name=Path(rel).name,
+                path=rel,
+                is_test=is_test,
+                lines=len(source.splitlines()),
+            )
+            file_req_mentions[rel] = set(REQ_MARKER_RE.findall(source))
+            try:
+                tree = ast.parse(source, filename=rel)
+            except SyntaxError:
+                continue
+            parsed_trees[rel] = tree
+            symbol_index[rel] = self._extract_file_symbols(rel, tree, is_test=is_test)
+
+        # 3. Extract IMPORTS, CALLS, TESTS, and TRACES_TO edges
+        import_tables: Dict[str, Dict[str, Tuple[str, Optional[str]]]] = {}
+        for rel, tree in parsed_trees.items():
+            imports = self._extract_imports(rel, tree, module_map, symbol_index)
+            import_tables[rel] = imports
+
+        for rel, tree in parsed_trees.items():
+            self._extract_calls_and_tests(
+                rel=rel,
+                tree=tree,
+                is_test=_is_test_filename(rel),
+                imports=import_tables.get(rel, {}),
+                symbol_index=symbol_index,
+            )
+
+        self._extract_requirement_traces(norm_files, py_files, parsed_trees, file_req_mentions)
+        return self
+
+    def _extract_requirements(self, norm_files: Dict[str, str]) -> None:
+        for req_rel in REQUIREMENT_DOC_PATHS:
+            text = norm_files.get(req_rel)
+            if not text:
+                continue
+            for line_no, line in enumerate(text.splitlines(), start=1):
+                for req_id in REQ_MARKER_RE.findall(line):
+                    node_id = f"requirement:{req_id}"
+                    if node_id not in self.nodes:
+                        self.add_node(
+                            node_id,
+                            kind="requirement",
+                            name=req_id,
+                            path=req_rel,
+                            lineno=line_no,
+                            text=line.strip()[:200],
+                        )
+
+    @staticmethod
+    def _build_module_index(rel_paths: Iterable[str]) -> Dict[str, str]:
+        """Map Python dotted module names (`pkg.mod`, `pkg`) to workspace relative file paths."""
+        mapping: Dict[str, str] = {}
+        for rel in rel_paths:
+            p = Path(rel)
+            parts = list(p.with_suffix("").parts)
+            if not parts:
+                continue
+            if parts[-1] == "__init__" and len(parts) > 1:
+                mod_name = ".".join(parts[:-1])
+                mapping[mod_name] = rel
+                mapping[".".join(parts)] = rel
+            else:
+                mod_name = ".".join(parts)
+                mapping[mod_name] = rel
+        return mapping
+
+    def _extract_file_symbols(self, rel: str, tree: ast.Module, *, is_test: bool) -> Dict[str, str]:
+        """Register class/function/test_case nodes and DEFINES edges for one Python file."""
+        file_node = f"file:{rel}"
+        local_symbols: Dict[str, str] = {}
+
+        for stmt in tree.body:
+            if isinstance(stmt, ast.ClassDef):
+                cls_id = f"class:{rel}::{stmt.name}"
+                self.add_node(
+                    cls_id,
+                    kind="class",
+                    name=stmt.name,
+                    qualname=stmt.name,
+                    path=rel,
+                    lineno=stmt.lineno,
+                    end_lineno=getattr(stmt, "end_lineno", stmt.lineno),
+                    docstring=(ast.get_docstring(stmt) or "").splitlines()[0][:160]
+                    if ast.get_docstring(stmt)
+                    else "",
+                )
+                self.add_edge(file_node, cls_id, "DEFINES")
+                local_symbols[stmt.name] = cls_id
+
+                is_test_cls = is_test or stmt.name.startswith("Test")
+                for member in stmt.body:
+                    if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        qual = f"{stmt.name}.{member.name}"
+                        kind = "test_case" if (is_test_cls and member.name.startswith("test_")) else "function"
+                        fn_id = f"{kind}:{rel}::{qual}"
+                        self.add_node(
+                            fn_id,
+                            kind=kind,
+                            name=member.name,
+                            qualname=qual,
+                            path=rel,
+                            lineno=member.lineno,
+                            end_lineno=getattr(member, "end_lineno", member.lineno),
+                            signature=_format_signature(member),
+                            docstring=(ast.get_docstring(member) or "").splitlines()[0][:160]
+                            if ast.get_docstring(member)
+                            else "",
+                        )
+                        self.add_edge(file_node, fn_id, "DEFINES")
+                        self.add_edge(cls_id, fn_id, "DEFINES")
+                        local_symbols[qual] = fn_id
+
+            elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                kind = "test_case" if (is_test or stmt.name.startswith("test_")) and is_test else "function"
+                fn_id = f"{kind}:{rel}::{stmt.name}"
+                self.add_node(
+                    fn_id,
+                    kind=kind,
+                    name=stmt.name,
+                    qualname=stmt.name,
+                    path=rel,
+                    lineno=stmt.lineno,
+                    end_lineno=getattr(stmt, "end_lineno", stmt.lineno),
+                    signature=_format_signature(stmt),
+                    docstring=(ast.get_docstring(stmt) or "").splitlines()[0][:160]
+                    if ast.get_docstring(stmt)
+                    else "",
+                )
+                self.add_edge(file_node, fn_id, "DEFINES")
+                local_symbols[stmt.name] = fn_id
+
+        return local_symbols
+
+    def _resolve_import_module(
+        self,
+        current_rel: str,
+        module_name: Optional[str],
+        level: int,
+        module_map: Dict[str, str],
+    ) -> Optional[str]:
+        if level > 0:
+            pkg_parts = list(Path(current_rel).parent.parts)
+            up = level - 1
+            if up > len(pkg_parts):
+                return None
+            base_parts = pkg_parts[: len(pkg_parts) - up] if up else pkg_parts
+            if module_name:
+                candidate = ".".join([*base_parts, *module_name.split(".")])
+            else:
+                candidate = ".".join(base_parts)
+            return module_map.get(candidate)
+        if not module_name:
+            return None
+        if module_name in module_map:
+            return module_map[module_name]
+        # Walk prefix in case `import pkg.sub.attr` refers to symbol inside `pkg.sub`
+        parts = module_name.split(".")
+        while len(parts) > 1:
+            parts.pop()
+            cand = ".".join(parts)
+            if cand in module_map:
+                return module_map[cand]
+        return None
+
+    def _extract_imports(
+        self,
+        rel: str,
+        tree: ast.Module,
+        module_map: Dict[str, str],
+        symbol_index: Dict[str, Dict[str, str]],
+    ) -> Dict[str, Tuple[str, Optional[str]]]:
+        """Emit IMPORTS edges and return `{local_alias: (target_rel, target_symbol_id)}`."""
+        src_file = f"file:{rel}"
+        alias_map: Dict[str, Tuple[str, Optional[str]]] = {}
+        is_test_src = _is_test_filename(rel)
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    target_rel = self._resolve_import_module(rel, alias.name, 0, module_map)
+                    if target_rel and target_rel != rel:
+                        self.add_edge(src_file, f"file:{target_rel}", "IMPORTS")
+                        if is_test_src and not _is_test_filename(target_rel):
+                            self.add_edge(src_file, f"file:{target_rel}", "TESTS")
+                        local_name = alias.asname or alias.name.split(".")[0]
+                        alias_map[local_name] = (target_rel, None)
+
+            elif isinstance(node, ast.ImportFrom):
+                base_rel = self._resolve_import_module(rel, node.module, node.level, module_map)
+                for alias in node.names:
+                    if alias.name == "*":
+                        if base_rel and base_rel != rel:
+                            self.add_edge(src_file, f"file:{base_rel}", "IMPORTS")
+                            if is_test_src and not _is_test_filename(base_rel):
+                                self.add_edge(src_file, f"file:{base_rel}", "TESTS")
+                        continue
+
+                    target_rel = base_rel
+                    target_sym_id: Optional[str] = None
+                    if target_rel and target_rel in symbol_index:
+                        target_sym_id = symbol_index[target_rel].get(alias.name)
+                    if target_rel is None and node.module:
+                        # e.g. `from pkg import submod`
+                        submod_name = f"{node.module}.{alias.name}" if node.level == 0 else alias.name
+                        target_rel = self._resolve_import_module(rel, submod_name, node.level, module_map)
+                    elif target_rel is None and node.level > 0:
+                        target_rel = self._resolve_import_module(rel, alias.name, node.level, module_map)
+
+                    if target_rel and target_rel != rel:
+                        self.add_edge(src_file, f"file:{target_rel}", "IMPORTS")
+                        if is_test_src and not _is_test_filename(target_rel):
+                            self.add_edge(src_file, f"file:{target_rel}", "TESTS")
+                        local_name = alias.asname or alias.name
+                        alias_map[local_name] = (target_rel, target_sym_id)
+
+        return alias_map
+
+    def _resolve_call_target(
+        self,
+        call_node: ast.Call,
+        rel: str,
+        class_name: Optional[str],
+        local_vars: Dict[str, str],
+        imports: Dict[str, Tuple[str, Optional[str]]],
+        symbol_index: Dict[str, Dict[str, str]],
+    ) -> Optional[str]:
+        dotted = _dotted_name(call_node.func)
+        if not dotted:
+            return None
+        parts = dotted.split(".")
+        local_syms = symbol_index.get(rel, {})
+
+        if len(parts) == 1:
+            name = parts[0]
+            if class_name and f"{class_name}.{name}" in local_syms:
+                return local_syms[f"{class_name}.{name}"]
+            if name in local_syms:
+                return local_syms[name]
+            imp = imports.get(name)
+            if imp:
+                target_rel, target_sym = imp
+                if target_sym:
+                    return target_sym
+                return f"file:{target_rel}"
+            return None
+
+        head, tail = parts[0], parts[1]
+        if head in {"self", "cls"} and class_name:
+            return local_syms.get(f"{class_name}.{tail}")
+
+        if head in local_vars:
+            cls_id = local_vars[head]
+            cls_node = self.nodes.get(cls_id)
+            if cls_node:
+                cls_rel = cls_node["path"]
+                cls_qname = cls_node["qualname"]
+                return symbol_index.get(cls_rel, {}).get(f"{cls_qname}.{tail}")
+
+        imp = imports.get(head)
+        if imp:
+            target_rel, target_sym = imp
+            if target_sym and target_sym.startswith("class:"):
+                cls_node = self.nodes.get(target_sym)
+                if cls_node:
+                    return symbol_index.get(target_rel, {}).get(f"{cls_node['qualname']}.{tail}")
+            target_syms = symbol_index.get(target_rel, {})
+            if tail in target_syms:
+                return target_syms[tail]
+            if len(parts) >= 3 and f"{tail}.{parts[2]}" in target_syms:
+                return target_syms[f"{tail}.{parts[2]}"]
+            return f"file:{target_rel}"
+
+        if head in local_syms and local_syms[head].startswith("class:"):
+            return local_syms.get(f"{head}.{tail}")
+
+        return None
+
+    def _collect_local_var_classes(
+        self,
+        stmts: List[ast.stmt],
+        rel: str,
+        imports: Dict[str, Tuple[str, Optional[str]]],
+        symbol_index: Dict[str, Dict[str, str]],
+    ) -> Dict[str, str]:
+        """Track simple `var = ClassName(...)` bindings inside a scope for method resolution."""
+        local_vars: Dict[str, str] = {}
+        local_syms = symbol_index.get(rel, {})
+        for stmt in stmts:
+            for node in ast.walk(stmt):
+                if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+                    ctor = _dotted_name(node.value.func)
+                    if not ctor:
+                        continue
+                    cls_id: Optional[str] = None
+                    if ctor in local_syms and local_syms[ctor].startswith("class:"):
+                        cls_id = local_syms[ctor]
+                    elif ctor in imports:
+                        _, sym_id = imports[ctor]
+                        if sym_id and sym_id.startswith("class:"):
+                            cls_id = sym_id
+                    if cls_id:
+                        for target in node.targets:
+                            if isinstance(target, ast.Name):
+                                local_vars[target.id] = cls_id
+        return local_vars
+
+    def _walk_scope_calls(
+        self,
+        caller_id: str,
+        body: List[ast.stmt],
+        rel: str,
+        class_name: Optional[str],
+        is_test_caller: bool,
+        imports: Dict[str, Tuple[str, Optional[str]]],
+        symbol_index: Dict[str, Dict[str, str]],
+    ) -> None:
+        local_vars = self._collect_local_var_classes(body, rel, imports, symbol_index)
+        file_src_id = f"file:{rel}"
+        for stmt in body:
+            for node in ast.walk(stmt):
+                if not isinstance(node, ast.Call):
+                    continue
+                target_id = self._resolve_call_target(
+                    node,
+                    rel=rel,
+                    class_name=class_name,
+                    local_vars=local_vars,
+                    imports=imports,
+                    symbol_index=symbol_index,
+                )
+                if not target_id or target_id == caller_id:
+                    continue
+                self.add_edge(caller_id, target_id, "CALLS")
+                if is_test_caller:
+                    target_node = self.nodes.get(target_id)
+                    if target_node and not _is_test_filename(target_node.get("path", "")):
+                        self.add_edge(caller_id, target_id, "TESTS")
+                        target_path = target_node.get("path")
+                        if target_path:
+                            self.add_edge(file_src_id, f"file:{target_path}", "TESTS")
+
+    def _extract_calls_and_tests(
+        self,
+        *,
+        rel: str,
+        tree: ast.Module,
+        is_test: bool,
+        imports: Dict[str, Tuple[str, Optional[str]]],
+        symbol_index: Dict[str, Dict[str, str]],
+    ) -> None:
+        file_id = f"file:{rel}"
+        local_syms = symbol_index.get(rel, {})
+
+        top_level_stmts = [
+            s
+            for s in tree.body
+            if not isinstance(s, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+        ]
+        if top_level_stmts:
+            self._walk_scope_calls(
+                caller_id=file_id,
+                body=top_level_stmts,
+                rel=rel,
+                class_name=None,
+                is_test_caller=is_test,
+                imports=imports,
+                symbol_index=symbol_index,
+            )
+
+        for stmt in tree.body:
+            if isinstance(stmt, ast.ClassDef):
+                is_test_cls = is_test or stmt.name.startswith("Test")
+                for member in stmt.body:
+                    if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        qual = f"{stmt.name}.{member.name}"
+                        caller_id = local_syms.get(qual)
+                        if caller_id:
+                            self._walk_scope_calls(
+                                caller_id=caller_id,
+                                body=member.body,
+                                rel=rel,
+                                class_name=stmt.name,
+                                is_test_caller=is_test_cls and member.name.startswith("test_"),
+                                imports=imports,
+                                symbol_index=symbol_index,
+                            )
+            elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                caller_id = local_syms.get(stmt.name)
+                if caller_id:
+                    self._walk_scope_calls(
+                        caller_id=caller_id,
+                        body=stmt.body,
+                        rel=rel,
+                        class_name=None,
+                        is_test_caller=is_test and stmt.name.startswith("test_"),
+                        imports=imports,
+                        symbol_index=symbol_index,
+                    )
+
+    def _extract_requirement_traces(
+        self,
+        norm_files: Dict[str, str],
+        py_files: Dict[str, str],
+        parsed_trees: Dict[str, ast.Module],
+        file_req_mentions: Dict[str, Set[str]],
+    ) -> None:
+        if not any(n["kind"] == "requirement" for n in self.nodes.values()):
+            return
+
+        # Trace symbol docstrings and `test_req_<N>` names in Python files
+        for rel, tree in parsed_trees.items():
+            file_id = f"file:{rel}"
+            for req_id in sorted(file_req_mentions.get(rel, set())):
+                req_node_id = f"requirement:{req_id}"
+                if req_node_id in self.nodes:
+                    self.add_edge(file_id, req_node_id, "TRACES_TO")
+
+            lines = py_files.get(rel, "").splitlines()
+            for node in ast.walk(tree):
+                if not isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                node_id = self._find_symbol_node_id(rel, node)
+                if not node_id:
+                    continue
+                start = max(0, node.lineno - 1)
+                end = min(len(lines), getattr(node, "end_lineno", node.lineno))
+                snippet = "\n".join(lines[start:end])
+                doc = ast.get_docstring(node) or ""
+                corpus = f"{node.name}\n{doc}\n{snippet}"
+                for req_id in REQ_MARKER_RE.findall(corpus):
+                    req_node_id = f"requirement:{req_id}"
+                    if req_node_id in self.nodes:
+                        self.add_edge(node_id, req_node_id, "TRACES_TO")
+                # Also match `test_req_1` / `req_1` style function names
+                for m in re.finditer(r"(?:^|_)req_(\d+)(?:_|$)", node.name, re.IGNORECASE):
+                    req_node_id = f"requirement:REQ-{m.group(1)}"
+                    if req_node_id in self.nodes:
+                        self.add_edge(node_id, req_node_id, "TRACES_TO")
+
+        # Trace markdown task/arch links where a line cites both REQ-N and a workspace file
+        known_files = [n["path"] for n in self.nodes.values() if n["kind"] == "file"]
+        for doc_rel, doc_text in norm_files.items():
+            if not doc_rel.endswith(".md") or doc_rel in REQUIREMENT_DOC_PATHS:
+                continue
+            for line in doc_text.splitlines():
+                reqs_on_line = REQ_MARKER_RE.findall(line)
+                if not reqs_on_line:
+                    continue
+                for fpath in known_files:
+                    if fpath in line or Path(fpath).name in line:
+                        for req_id in reqs_on_line:
+                            req_node_id = f"requirement:{req_id}"
+                            if req_node_id in self.nodes:
+                                self.add_edge(f"file:{fpath}", req_node_id, "TRACES_TO")
+
+    def _find_symbol_node_id(self, rel: str, ast_node: ast.AST) -> Optional[str]:
+        lineno = getattr(ast_node, "lineno", None)
+        name = getattr(ast_node, "name", None)
+        if lineno is None or name is None:
+            return None
+        for nid, attrs in self.nodes.items():
+            if attrs.get("path") == rel and attrs.get("name") == name and attrs.get("lineno") == lineno:
+                return nid
+        return None
+
+    def impacted_tests(self, changed_files: List[str], *, include_cases: bool = False) -> List[str]:
+        """Return sorted direct and transitive test files (or cases) affected by `changed_files`."""
+        seed_nodes: Set[str] = set()
+        for raw_path in changed_files:
+            rel = _normalize_rel_path(raw_path)
+            if not rel:
+                continue
+            file_id = f"file:{rel}"
+            if file_id in self.nodes:
+                seed_nodes.add(file_id)
+                for edge in self._outgoing.get(file_id, []):
+                    if edge["type"] == "DEFINES":
+                        seed_nodes.add(edge["target"])
+            # Also match requirement nodes if a requirement doc was edited
+            for nid, attrs in self.nodes.items():
+                if attrs.get("kind") == "requirement" and attrs.get("path") == rel:
+                    seed_nodes.add(nid)
+
+        if not seed_nodes:
+            return []
+
+        visited: Set[str] = set(seed_nodes)
+        queue: List[str] = list(seed_nodes)
+        impacted_test_files: Set[str] = set()
+        impacted_test_cases: Set[str] = set()
+
+        while queue:
+            curr = queue.pop(0)
+            curr_node = self.nodes.get(curr, {})
+            kind = curr_node.get("kind")
+            if kind == "file" and curr_node.get("is_test"):
+                impacted_test_files.add(curr_node["path"])
+            elif kind == "test_case":
+                impacted_test_cases.add(f"{curr_node['path']}::{curr_node['qualname']}")
+                if curr_node.get("path"):
+                    impacted_test_files.add(curr_node["path"])
+
+            # Reverse-traverse incoming dependencies (dependents, callers, tests, tracers)
+            for edge in self._incoming.get(curr, []):
+                if edge["type"] in {"IMPORTS", "CALLS", "TESTS", "TRACES_TO", "DEFINES"}:
+                    dep = edge["source"]
+                    if dep not in visited:
+                        visited.add(dep)
+                        queue.append(dep)
+
+        if include_cases:
+            return sorted(impacted_test_cases or impacted_test_files)
+        return sorted(impacted_test_files)
+
+    def _resolve_target_nodes(self, target: str) -> List[str]:
+        cleaned = str(target or "").strip()
+        if not cleaned:
+            return []
+        if cleaned in self.nodes:
+            return [cleaned]
+
+        norm_path = _normalize_rel_path(cleaned)
+        matches: List[str] = []
+        for nid, attrs in self.nodes.items():
+            if (
+                attrs.get("path") == norm_path
+                or attrs.get("name") == cleaned
+                or attrs.get("qualname") == cleaned
+            ):
+                matches.append(nid)
+        return sorted(matches)
+
+    def get_subgraph_context(
+        self,
+        targets: List[str],
+        depth: int = 1,
+        max_chars: int = 6000,
+    ) -> str:
+        """Format a compact, token-budgeted dependency slice around `targets`."""
+        budget = max(120, int(max_chars))
+        seed_ids: List[str] = []
+        seen_seeds: Set[str] = set()
+        for t in targets:
+            for nid in self._resolve_target_nodes(t):
+                if nid not in seen_seeds:
+                    seen_seeds.add(nid)
+                    seed_ids.append(nid)
+
+        if not seed_ids:
+            msg = "No matching files, symbols, or requirements found in the knowledge graph."
+            return msg[:budget]
+
+        hop_limit = max(0, int(depth))
+        visited_depth: Dict[str, int] = {nid: 0 for nid in seed_ids}
+        frontier: List[str] = list(seed_ids)
+
+        while frontier:
+            curr = frontier.pop(0)
+            d = visited_depth[curr]
+            if d >= hop_limit:
+                continue
+            neighbors = [e["target"] for e in self._outgoing.get(curr, [])] + [
+                e["source"] for e in self._incoming.get(curr, [])
+            ]
+            for nb in neighbors:
+                if nb not in visited_depth:
+                    visited_depth[nb] = d + 1
+                    frontier.append(nb)
+
+        ordered_nodes = sorted(
+            visited_depth.keys(),
+            key=lambda nid: (visited_depth[nid], self.nodes[nid].get("kind", ""), nid),
+        )
+
+        lines: List[str] = [
+            f"### Knowledge Graph Subgraph (targets={len(seed_ids)}, depth={hop_limit}, nodes={len(ordered_nodes)})",
+        ]
+
+        for nid in ordered_nodes:
+            node = self.nodes[nid]
+            kind = node.get("kind", "node")
+            if kind == "file":
+                tag = "test-file" if node.get("is_test") else "file"
+                header = f"- [{tag}] `{node.get('path')}`"
+            elif kind == "requirement":
+                header = f"- [requirement] `{node.get('name')}` ({node.get('path')}:{node.get('lineno')}) — {node.get('text', '')}"
+            elif kind in {"function", "test_case"}:
+                header = f"- [{kind}] `{node.get('path')}:{node.get('lineno')}` `{node.get('signature') or node.get('qualname')}`"
+            else:
+                header = f"- [{kind}] `{node.get('path')}:{node.get('lineno')}` `{node.get('qualname') or node.get('name')}`"
+            lines.append(header)
+
+            out_edges = [e for e in self._outgoing.get(nid, []) if e["target"] in visited_depth]
+            in_edges = [e for e in self._incoming.get(nid, []) if e["source"] in visited_depth]
+
+            for etype, label in (
+                ("DEFINES", "defines"),
+                ("IMPORTS", "imports"),
+                ("CALLS", "calls"),
+                ("TESTS", "tests"),
+                ("TRACES_TO", "traces_to"),
+            ):
+                targets_for_type = [self._short_label(e["target"]) for e in out_edges if e["type"] == etype]
+                if targets_for_type:
+                    lines.append(f"  - {label}: {', '.join(sorted(set(targets_for_type))[:12])}")
+
+            for etype, label in (
+                ("CALLS", "called_by"),
+                ("IMPORTS", "imported_by"),
+                ("TESTS", "tested_by"),
+                ("TRACES_TO", "traced_by"),
+            ):
+                sources_for_type = [self._short_label(e["source"]) for e in in_edges if e["type"] == etype]
+                if sources_for_type:
+                    lines.append(f"  - {label}: {', '.join(sorted(set(sources_for_type))[:12])}")
+
+        text = "\n".join(lines)
+        if len(text) <= budget:
+            return text
+
+        footer = f"\n... [truncated to {budget} chars]"
+        cutoff = max(0, budget - len(footer))
+        trimmed = text[:cutoff]
+        last_nl = trimmed.rfind("\n")
+        if last_nl > cutoff // 2:
+            trimmed = trimmed[:last_nl]
+        result = trimmed.rstrip() + footer
+        return result[:budget]
+
+    def _short_label(self, node_id: str) -> str:
+        node = self.nodes.get(node_id)
+        if not node:
+            return node_id
+        kind = node.get("kind")
+        if kind == "file":
+            return node.get("path", node_id)
+        if kind == "requirement":
+            return node.get("name", node_id)
+        return f"{node.get('path')}:{node.get('qualname') or node.get('name')}"
+
+    def summary_stats(self) -> Dict[str, Any]:
+        """Return node counts, edge counts, and unlinked requirements/symbols."""
+        nodes_by_kind: Dict[str, int] = {k: 0 for k in NODE_KINDS}
+        for node in self.nodes.values():
+            kind = node.get("kind", "other")
+            nodes_by_kind[kind] = nodes_by_kind.get(kind, 0) + 1
+
+        edges_by_type: Dict[str, int] = {e: 0 for e in EDGE_TYPES}
+        for edge in self.edges:
+            etype = edge.get("type", "OTHER")
+            edges_by_type[etype] = edges_by_type.get(etype, 0) + 1
+
+        unlinked_requirements: List[str] = []
+        unlinked_symbols: List[str] = []
+
+        for nid, node in sorted(self.nodes.items()):
+            kind = node.get("kind")
+            incoming = self._incoming.get(nid, [])
+            if kind == "requirement":
+                if not any(e["type"] == "TRACES_TO" for e in incoming):
+                    unlinked_requirements.append(node.get("name", nid))
+            elif kind in {"class", "function"}:
+                path = node.get("path", "")
+                if _is_test_filename(path):
+                    continue
+                has_link = any(e["type"] in {"TESTS", "CALLS", "TRACES_TO"} for e in incoming)
+                if not has_link:
+                    unlinked_symbols.append(f"{path}::{node.get('qualname') or node.get('name')}")
+
+        return {
+            "workspace": str(self.workspace_dir),
+            "node_count": len(self.nodes),
+            "edge_count": len(self.edges),
+            "nodes_by_kind": nodes_by_kind,
+            "edges_by_type": edges_by_type,
+            "unlinked_requirements": unlinked_requirements,
+            "unlinked_symbols": unlinked_symbols,
+        }
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "workspace": str(self.workspace_dir),
+            "stats": self.summary_stats(),
+            "nodes": [self.nodes[k] for k in sorted(self.nodes)],
+            "edges": list(self.edges),
+        }
+
+    def save(self, output_path: Optional[Path] = None) -> Path:
+        """Persist the knowledge graph JSON to `.factory/knowledge_graph.json`."""
+        target = output_path or self.storage_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(self.to_dict(), indent=2) + "\n", encoding="utf-8")
+        return target
+
+    @classmethod
+    def load(cls, workspace_dir: Optional[Path | str] = None) -> "CodeKnowledgeGraph":
+        """Load persisted `.factory/knowledge_graph.json`, or build if missing."""
+        graph = cls(workspace_dir=workspace_dir)
+        if not graph.storage_path.is_file():
+            return graph.build(persist=False)
+        try:
+            data = json.loads(graph.storage_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return graph.build(persist=False)
+        for node in data.get("nodes", []):
+            nid = node.get("id")
+            if nid:
+                graph.add_node(nid, **{k: v for k, v in node.items() if k != "id"})
+        for edge in data.get("edges", []):
+            src, dst, etype = edge.get("source"), edge.get("target"), edge.get("type")
+            if src and dst and etype:
+                graph.add_edge(src, dst, etype)
+        return graph

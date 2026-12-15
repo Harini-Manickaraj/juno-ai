@@ -213,13 +213,13 @@ export function updateCursorStatus(activeFile) {
   cursorEl.textContent = `Ln ${ln}, Col ${col}`;
 }
 
-export function updateBreadcrumb(activeFile) {
+export function updateBreadcrumb(activeFile, workspaceName = 'workspace') {
   const el = document.getElementById('editorBreadcrumb');
   if (!el) return;
   el.innerHTML = '';
   const rootSpan = document.createElement('span');
   rootSpan.className = 'crumb-muted';
-  rootSpan.textContent = 'workspace';
+  rootSpan.textContent = workspaceName || 'workspace';
   el.appendChild(rootSpan);
 
   if (!activeFile) {
@@ -678,7 +678,8 @@ export function renderFileTree(ctx) {
   }
 
   if (sourceFiles.length > 0) {
-    const wsSection = createFolderSection('group:workspace', 'workspace/', 0, ctx.collapsedFolders);
+    const rootLabel = `${ctx.workspaceName || 'workspace'}/`;
+    const wsSection = createFolderSection('group:workspace', rootLabel, 0, ctx.collapsedFolders);
     renderWorkspaceBranch(wsSection.children, sourceFiles, '', 1, ctx);
     tree.appendChild(wsSection.wrapper);
   }

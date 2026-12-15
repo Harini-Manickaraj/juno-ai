@@ -9,7 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from fastapi.testclient import TestClient
 from google.genai import types
@@ -1040,6 +1040,9 @@ class TestAgenticSoftwareFactory(IsolatedWorkspaceTestCase):
             self.assertIn(stage_id, html)
         self.assertIn("6. Code Reviewer", html)
         self.assertIn('id="artifactPreview"', html)
+        self.assertIn('id="demoModeBanner"', html)
+        self.assertIn('id="playDemoReplayBtn"', html)
+        self.assertNotIn('>Pending<', html)
 
         render_js = (root / "static" / "js" / "render.js").read_text(encoding="utf-8")
         stages_js = (root / "static" / "js" / "stages.js").read_text(encoding="utf-8")
@@ -1049,6 +1052,8 @@ class TestAgenticSoftwareFactory(IsolatedWorkspaceTestCase):
         self.assertIn("traceability-table", render_js)
         self.assertIn("total_tokens", stages_js)
         self.assertIn("elapsed_sec", stages_js)
+        self.assertIn("STAGE_ACTIVE_LABELS", stages_js)
+        self.assertIn("formatFriendlyError", stages_js)
 
         node_bin = shutil.which("node")
         if node_bin:
@@ -1057,9 +1062,14 @@ class TestAgenticSoftwareFactory(IsolatedWorkspaceTestCase):
             script = (
                 "import assert from 'node:assert/strict';\n"
                 "import { renderTraceabilityHtml, renderReviewFindingsHtml, escapeHtml } from './static/js/render.js';\n"
-                "import { STAGE_KEYS, formatStageMeta } from './static/js/stages.js';\n"
+                "import { STAGE_KEYS, STAGE_ACTIVE_LABELS, formatStageMeta, formatFriendlyError } from './static/js/stages.js';\n"
                 "assert.equal(STAGE_KEYS.length, 6);\n"
                 "assert.equal(STAGE_KEYS[5], 'reviewer');\n"
+                "assert.equal(STAGE_ACTIVE_LABELS.analyst, 'Writing requirements\\u2026');\n"
+                "assert.equal(STAGE_ACTIVE_LABELS.reviewer, 'Reviewing code\\u2026');\n"
+                "assert.ok(formatFriendlyError('429 RESOURCE_EXHAUSTED', 429).includes('Gemini quota reached'));\n"
+                "assert.ok(formatFriendlyError('503 UNAVAILABLE', 503).includes('temporarily busy'));\n"
+                "assert.ok(formatFriendlyError('Server misconfigured: JUNO_APP_PASSWORD', 503).includes('JUNO_APP_PASSWORD'));\n"
                 "const meta = formatStageMeta({ steps_used: 4, total_tokens: 1520, elapsed_sec: 3.4 });\n"
                 "assert.ok(meta.includes('4 steps') && meta.includes('1,520 tok') && meta.includes('3.4s'), meta);\n"
                 "const traceMd = '# Matrix\\n| FR | Tasks | Tests | Status |\\n| :--- | :---: | :---: | :---: |\\n| FR-1 <script>alert(1)</script> | Yes | Yes | COVERED |\\n| FR-2 \"quote\" | No | No | GAP |\\n';\n"
@@ -1575,6 +1585,198 @@ class TestPhase3ExportIntegrations(unittest.TestCase):
             )
         self.assertEqual(err_resp.status_code, 400)
         self.assertEqual(err_resp.json(), {"detail": "Invalid branch name"})
+
+
+class TestDynamicWorkspaceSwitcher(unittest.TestCase):
+    """Tests for dynamic workspace switching, folder browsing, native picker fallback, and UI wiring."""
+
+    def setUp(self):
+        import tooling
+        import tooling.sandbox
+
+        self._orig_tools_ws = tools.WORKSPACE_DIR
+        self._orig_sandbox_ws = tooling.sandbox.WORKSPACE_DIR
+        self._orig_tooling_ws = tooling.WORKSPACE_DIR
+        self._orig_recent_file = tools.RECENT_WORKSPACES_FILE
+
+        self._sandbox_root = Path(tempfile.mkdtemp(prefix="juno_ws_switch_")).resolve()
+        self._recent_file = self._sandbox_root / ".factory" / "recent_workspaces.json"
+        tools.RECENT_WORKSPACES_FILE = self._recent_file
+        tooling.sandbox.RECENT_WORKSPACES_FILE = self._recent_file
+
+        self._proj_a = self._sandbox_root / "project_alpha"
+        self._proj_b = self._sandbox_root / "project_beta"
+        self._proj_a.mkdir(parents=True, exist_ok=True)
+        self._proj_b.mkdir(parents=True, exist_ok=True)
+        (self._proj_a / "app_alpha.py").write_text("VALUE = 'alpha'\n", encoding="utf-8")
+        (self._proj_b / "nested").mkdir(parents=True, exist_ok=True)
+        (self._proj_b / "nested" / "app_beta.py").write_text("VALUE = 'beta'\n", encoding="utf-8")
+        tools.set_workspace_dir(self._proj_a, persist_recent=False)
+
+    def tearDown(self):
+        import tooling
+        import tooling.sandbox
+
+        tools.WORKSPACE_DIR = self._orig_tools_ws
+        tooling.sandbox.WORKSPACE_DIR = self._orig_sandbox_ws
+        tooling.WORKSPACE_DIR = self._orig_tooling_ws
+        tools.RECENT_WORKSPACES_FILE = self._orig_recent_file
+        tooling.sandbox.RECENT_WORKSPACES_FILE = self._orig_recent_file
+        shutil.rmtree(self._sandbox_root, onerror=tools._rm_readonly)
+
+    def test_browse_workspace_lists_subdirs_parent_and_drives(self):
+        (self._proj_a / "sub_one").mkdir()
+        (self._proj_a / "sub_two").mkdir()
+        (self._proj_a / "ignored_file.txt").write_text("hi", encoding="utf-8")
+
+        client = TestClient(web_server.app)
+        res = client.get("/api/workspace/browse", params={"path": str(self._proj_a)})
+        self.assertEqual(res.status_code, 200)
+        body = res.json()
+        self.assertEqual(body["path"], str(self._proj_a))
+        self.assertEqual(body["parent"], str(self._proj_a.parent))
+        self.assertEqual([d["name"] for d in body["directories"]], ["sub_one", "sub_two"])
+        self.assertTrue(body["breadcrumbs"])
+        self.assertEqual(body["breadcrumbs"][-1]["path"], str(self._proj_a))
+
+        if os.name == "nt":
+            drives_res = client.get("/api/workspace/browse", params={"path": "__drives__"})
+            self.assertEqual(drives_res.status_code, 200)
+            drives_body = drives_res.json()
+            self.assertTrue(drives_body["at_top_level"])
+            self.assertIsNone(drives_body["parent"])
+            self.assertTrue(drives_body["drives"])
+
+        missing_res = client.get(
+            "/api/workspace/browse",
+            params={"path": str(self._sandbox_root / "does_not_exist")},
+        )
+        self.assertEqual(missing_res.status_code, 400)
+
+    def test_select_workspace_switches_dir_reloads_files_and_persists_recent(self):
+        import tooling.sandbox
+
+        client = TestClient(web_server.app)
+        headers = {"X-Juno-Token": web_server.SESSION_TOKEN}
+
+        # Initial workspace A
+        ws_a = client.get("/api/workspace")
+        self.assertEqual(ws_a.status_code, 200)
+        self.assertEqual(ws_a.json()["files"], ["app_alpha.py"])
+        self.assertEqual(ws_a.json()["workspace_path"], str(self._proj_a))
+
+        # Selecting missing dir with create_if_missing=False fails cleanly
+        missing_target = self._sandbox_root / "new_project_created"
+        fail_res = client.post(
+            "/api/workspace/select",
+            headers=headers,
+            json={"path": str(missing_target), "create_if_missing": False},
+        )
+        self.assertEqual(fail_res.status_code, 400)
+        self.assertFalse(missing_target.exists())
+
+        # Switch to project_beta -> reloads files, updates WORKSPACE_DIR everywhere, persists recent
+        sel_b = client.post(
+            "/api/workspace/select",
+            headers=headers,
+            json={"path": str(self._proj_b), "create_if_missing": False},
+        )
+        self.assertEqual(sel_b.status_code, 200)
+        b_data = sel_b.json()
+        self.assertTrue(b_data["ok"])
+        self.assertEqual(b_data["workspace_path"], str(self._proj_b))
+        self.assertEqual(b_data["workspace_name"], "project_beta")
+        self.assertEqual(b_data["files"], ["nested/app_beta.py"])
+        self.assertEqual(tools.WORKSPACE_DIR, self._proj_b)
+        self.assertEqual(tooling.sandbox.WORKSPACE_DIR, self._proj_b)
+        self.assertEqual(tools.get_workspace_dir(), self._proj_b)
+
+        # /api/workspace and /api/file now serve project_beta
+        self.assertEqual(client.get("/api/workspace").json()["files"], ["nested/app_beta.py"])
+        file_res = client.get("/api/file", params={"path": "nested/app_beta.py"})
+        self.assertEqual(file_res.status_code, 200)
+        self.assertIn("beta", file_res.json()["content"])
+
+        # Recent workspaces persisted in .factory/recent_workspaces.json
+        self.assertTrue(self._recent_file.is_file())
+        saved_recent = json.loads(self._recent_file.read_text(encoding="utf-8"))
+        self.assertEqual(saved_recent[0], str(self._proj_b))
+
+        # Selecting missing dir with create_if_missing=True creates it and switches
+        sel_c = client.post(
+            "/api/workspace/select",
+            headers=headers,
+            json={"path": str(missing_target), "create_if_missing": True},
+        )
+        self.assertEqual(sel_c.status_code, 200)
+        self.assertTrue(missing_target.is_dir())
+        self.assertEqual(sel_c.json()["files"], [])
+        self.assertEqual(tools.get_workspace_dir(), missing_target)
+
+        # Terminal WS cwd reflects the switched workspace
+        with client.websocket_connect(
+            f"/ws/terminal?token={web_server.SESSION_TOKEN}",
+            headers={"Origin": "http://127.0.0.1:8000"},
+        ) as ws:
+            ws.send_json({"type": "start", "command": "python -c \"import os; print(os.getcwd())\""})
+            out = []
+            while True:
+                msg = ws.receive_json()
+                if msg["type"] == "output":
+                    out.append(msg["data"])
+                elif msg["type"] == "exit":
+                    break
+        self.assertIn(missing_target.name, "".join(out))
+
+    def test_mkdir_and_pick_native_with_headless_fallback(self):
+        client = TestClient(web_server.app)
+        headers = {"X-Juno-Token": web_server.SESSION_TOKEN}
+
+        mk_res = client.post(
+            "/api/workspace/mkdir",
+            headers=headers,
+            json={"parent": str(self._proj_a), "name": "fresh_sub"},
+        )
+        self.assertEqual(mk_res.status_code, 200)
+        self.assertTrue((self._proj_a / "fresh_sub").is_dir())
+
+        with patch("tkinter.Tk", side_effect=RuntimeError("no display")):
+            headless_res = client.post("/api/workspace/pick-native", headers=headers, json={})
+        self.assertEqual(headless_res.status_code, 200)
+        self.assertFalse(headless_res.json()["available"])
+        self.assertIsNone(headless_res.json()["path"])
+
+        mock_root = MagicMock()
+        with patch("tkinter.Tk", return_value=mock_root), patch(
+            "tkinter.filedialog.askdirectory", return_value=str(self._proj_b)
+        ):
+            picked_res = client.post("/api/workspace/pick-native", headers=headers, json={})
+        self.assertEqual(picked_res.status_code, 200)
+        self.assertTrue(picked_res.json()["ok"])
+        self.assertTrue(picked_res.json()["available"])
+        self.assertEqual(picked_res.json()["path"], str(self._proj_b))
+
+    def test_frontend_folder_picker_modal_elements_present(self):
+        root = Path(__file__).resolve().parent.parent
+        html = (root / "static" / "index.html").read_text(encoding="utf-8")
+        app_js = (root / "static" / "app.js").read_text(encoding="utf-8")
+        for dom_id in (
+            "openFolderBtn",
+            "activeWorkspaceBadge",
+            "folderPickerModal",
+            "browseNativeFolderBtn",
+            "folderUpBtn",
+            "folderNewBtn",
+            "folderPathInput",
+            "folderBreadcrumbs",
+            "folderList",
+            "recentWorkspacesList",
+            "folderSelectPrimaryBtn",
+            "toastContainer",
+        ):
+            self.assertIn(dom_id, html)
+            self.assertIn(dom_id, app_js)
+
 
 if __name__ == "__main__":
     unittest.main()

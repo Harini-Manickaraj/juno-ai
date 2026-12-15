@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import difflib
+import json
 import logging
 import os
 from pathlib import Path
@@ -55,8 +56,11 @@ _SAFE_ENV_ALLOWLIST = frozenset({
 })
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-WORKSPACE_DIR = (BASE_DIR / "workspace").resolve()
+DEFAULT_WORKSPACE_DIR = (BASE_DIR / "workspace").resolve()
+WORKSPACE_DIR = DEFAULT_WORKSPACE_DIR
 WORKSPACE_DIR.mkdir(parents=True, exist_ok=True)
+RECENT_WORKSPACES_FILE = (BASE_DIR / ".factory" / "recent_workspaces.json").resolve()
+_WORKSPACE_LOCK = threading.RLock()
 
 
 def _tools_attr(name: str, default: Any) -> Any:
@@ -69,7 +73,108 @@ def _tools_attr(name: str, default: Any) -> Any:
 
 def get_workspace_dir() -> Path:
     """Return the active workspace directory, honoring `tools.WORKSPACE_DIR` overrides."""
-    return Path(_tools_attr("WORKSPACE_DIR", WORKSPACE_DIR))
+    with _WORKSPACE_LOCK:
+        return Path(_tools_attr("WORKSPACE_DIR", WORKSPACE_DIR))
+
+
+def get_recent_workspaces_file() -> Path:
+    """Return the path to `.factory/recent_workspaces.json`, honoring `tools` overrides."""
+    return Path(_tools_attr("RECENT_WORKSPACES_FILE", RECENT_WORKSPACES_FILE))
+
+
+def load_recent_workspaces(limit: int = 12) -> list[str]:
+    """Load persisted recent workspace directory paths from `.factory/recent_workspaces.json`."""
+    recent_file = get_recent_workspaces_file()
+    with _WORKSPACE_LOCK:
+        if not recent_file.is_file():
+            return []
+        try:
+            raw = json.loads(recent_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return []
+    entries = raw.get("recent", []) if isinstance(raw, dict) else raw
+    if not isinstance(entries, list):
+        return []
+    seen: set[str] = set()
+    cleaned: list[str] = []
+    for item in entries:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        norm = os.path.normcase(item.strip())
+        if norm in seen:
+            continue
+        seen.add(norm)
+        cleaned.append(item.strip())
+        if len(cleaned) >= max(1, int(limit)):
+            break
+    return cleaned
+
+
+def save_recent_workspaces(paths: list[str], limit: int = 12) -> list[str]:
+    """Persist recent workspace directory paths to `.factory/recent_workspaces.json`."""
+    recent_file = get_recent_workspaces_file()
+    seen: set[str] = set()
+    cleaned: list[str] = []
+    for item in paths:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        val = str(Path(item.strip()).expanduser().resolve())
+        norm = os.path.normcase(val)
+        if norm in seen:
+            continue
+        seen.add(norm)
+        cleaned.append(val)
+        if len(cleaned) >= max(1, int(limit)):
+            break
+    with _WORKSPACE_LOCK:
+        recent_file.parent.mkdir(parents=True, exist_ok=True)
+        recent_file.write_text(json.dumps(cleaned, indent=2) + "\n", encoding="utf-8")
+    return cleaned
+
+
+def record_recent_workspace(workspace_path: str | Path, limit: int = 12) -> list[str]:
+    """Move `workspace_path` to the front of `.factory/recent_workspaces.json`."""
+    resolved = str(Path(workspace_path).expanduser().resolve())
+    existing = load_recent_workspaces(limit=limit)
+    return save_recent_workspaces([resolved, *existing], limit=limit)
+
+
+def set_workspace_dir(
+    new_path: str | Path,
+    *,
+    create_if_missing: bool = False,
+    persist_recent: bool = True,
+) -> Path:
+    """Validate and switch the active workspace directory across sandbox, tools, and tooling."""
+    global WORKSPACE_DIR
+
+    raw_str = str(new_path).strip()
+    if not raw_str:
+        raise ValueError("Workspace path cannot be empty.")
+
+    target = Path(raw_str).expanduser().resolve()
+    if _is_env_name(target.name) or target.name.rstrip(". ").casefold() == ".git":
+        raise ValueError(f"Access denied: Cannot select '{target.name}' as a workspace directory.")
+
+    if target.exists():
+        if not target.is_dir():
+            raise ValueError(f"Selected path is not a directory: '{target}'.")
+    else:
+        if not create_if_missing:
+            raise FileNotFoundError(f"Directory does not exist: '{target}'.")
+        target.mkdir(parents=True, exist_ok=True)
+
+    with _WORKSPACE_LOCK:
+        WORKSPACE_DIR = target
+        tools_mod = sys.modules.get("tools")
+        if tools_mod is not None:
+            tools_mod.WORKSPACE_DIR = target
+        tooling_mod = sys.modules.get("tooling")
+        if tooling_mod is not None:
+            tooling_mod.WORKSPACE_DIR = target
+        if persist_recent:
+            record_recent_workspace(target)
+    return target
 
 
 def _make_safe_env() -> dict[str, str]:

@@ -47,6 +47,15 @@ STAGE_ORDER = [
     ("reviewer", "Stage 6: Code Review"),
 ]
 
+STAGE_PROGRESS_LABELS = {
+    "analyst": "Writing requirements\u2026",
+    "architect": "Designing file layout\u2026",
+    "developer": "Writing code and tests\u2026",
+    "qa_debugger": "Running unit tests\u2026",
+    "writer": "Writing README\u2026",
+    "reviewer": "Reviewing code\u2026",
+}
+
 
 @dataclass
 class FactoryPipelineResult:
@@ -131,6 +140,7 @@ def run_software_factory(
             "stage_index": idx,
             "stage_key": stage_key,
             "stage_title": stage_title,
+            "progress_text": STAGE_PROGRESS_LABELS.get(stage_key, "Working\u2026"),
         })
 
         agent = agents[stage_key]
@@ -187,7 +197,7 @@ def run_software_factory(
             qa_pre_tests, qa_pre_asserts = _count_tests_and_assertions()
 
         if stage_key == "qa_debugger":
-            test_files = list(tools.WORKSPACE_DIR.glob("test_*.py"))
+            test_files = _iter_workspace_test_files()
             workspace_files = _list_generated_files()
             files_listing = "\n".join(f"- {f}" for f in workspace_files) or "(none)"
             code_snapshot = "\n\n".join(
@@ -399,7 +409,7 @@ def run_software_factory(
                     _write_qa_report(verify_out)
                     emit({"type": "qa_feedback_loop_start",
                           "stage_key": stage_key,
-                          "detail": "QA tests still failing — invoking bounded Developer repair pass."})
+                          "detail": "Tests failed \u2014 fixing code without touching tests\u2026"})
 
                     tasks_md = _read_workspace_text(".factory/03_tasks.md")
                     qa_report = _read_workspace_text(".factory/04_qa_report.md")
@@ -505,7 +515,7 @@ def run_software_factory(
                 emit({
                     "type": "code_review_fix_start",
                     "stage_key": stage_key,
-                    "detail": "Blocking review finding detected — invoking bounded Developer fix pass.",
+                    "detail": "Reviewer found an issue, fixing it\u2026",
                 })
                 dev_fix_prompt = (
                     f"Original Project Request:\n{user_request}\n\n"
@@ -892,6 +902,7 @@ def main() -> None:
 __all__ = [
     "FactoryPipelineResult",
     "STAGE_ORDER",
+    "STAGE_PROGRESS_LABELS",
     "_SHADOW_NAMES",
     "_build_fallback_readme",
     "_build_stage_prompt",

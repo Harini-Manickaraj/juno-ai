@@ -1,5 +1,6 @@
 import { apiFetch, getSessionToken } from './api.js';
 import { addFeedText, isSpecFile } from './render.js';
+import { formatFriendlyError } from './stages.js';
 import { parseUnittestSummary } from './unittest_parser.js';
 
 export function createTerminalController(deps) {
@@ -298,7 +299,7 @@ export function createTerminalController(deps) {
       if (!res.ok) {
         statusEl.textContent = `Fix Failed (${res.status})`;
         statusEl.className = 'runner-status fail';
-        addFeedText('AI Fix Error:', data.detail || 'Quick fix failed.', 'err');
+        addFeedText('AI Fix Error:', formatFriendlyError(data.detail || 'Quick fix failed.', res.status), 'err');
         fixBtn.disabled = false;
         fixBtn.textContent = 'Ask AI to Fix';
         return;

@@ -90,3 +90,96 @@ export async function exportWorkspaceBranch(payload) {
   }
   return data;
 }
+
+export async function browseWorkspaceFolders(path = '') {
+  const qs = path ? `?path=${encodeURIComponent(path)}` : '';
+  const res = await apiFetch(`/api/workspace/browse${qs}`);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error((data && data.detail) || `Failed to browse folder (HTTP ${res.status})`);
+  }
+  return data;
+}
+
+export async function pickNativeWorkspaceFolder(initialDir = '') {
+  const res = await apiFetch('/api/workspace/pick-native', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ initial_dir: initialDir || '' })
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error((data && data.detail) || `Native folder picker failed (HTTP ${res.status})`);
+  }
+  return data;
+}
+
+export async function createWorkspaceSubfolder(parent, name) {
+  const res = await apiFetch('/api/workspace/mkdir', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ parent: parent || '', name })
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error((data && data.detail) || `Create folder failed (HTTP ${res.status})`);
+  }
+  return data;
+}
+
+export async function selectWorkspaceFolder(path, createIfMissing = false) {
+  const res = await apiFetch('/api/workspace/select', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path, create_if_missing: Boolean(createIfMissing) })
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error((data && data.detail) || `Switch workspace failed (HTTP ${res.status})`);
+  }
+  return data;
+}
+
+export async function fetchAgenticState() {
+  const res = await apiFetch('/api/agentic/state');
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error((data && data.detail) || `Failed to load agentic state (HTTP ${res.status})`);
+  }
+  return data;
+}
+
+export async function fetchKnowledgeGraph() {
+  const res = await apiFetch('/api/knowledge-graph');
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error((data && data.detail) || `Failed to load knowledge graph (HTTP ${res.status})`);
+  }
+  return data;
+}
+
+export async function runAgenticLoop(payload) {
+  const res = await apiFetch('/api/agentic/run', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload || {})
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error((data && data.detail) || `Agentic run failed (HTTP ${res.status})`);
+  }
+  return data;
+}
+
+export async function approveAgenticPlan(payload = {}) {
+  const res = await apiFetch('/api/agentic/approve-plan', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload || {})
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error((data && data.detail) || `Approve plan failed (HTTP ${res.status})`);
+  }
+  return data;
+}

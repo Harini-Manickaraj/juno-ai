@@ -9,7 +9,7 @@ import hmac
 import os
 import secrets
 import time
-from typing import Callable, Optional
+from typing import Callable, Literal, Optional
 from urllib.parse import urlparse
 
 from fastapi import FastAPI, Request
@@ -29,6 +29,8 @@ AUTH_COOKIE_NAME = "juno_auth"
 AUTH_COOKIE_MAX_AGE_SEC = 12 * 3600
 AUTH_REALM = "Juno AI Workbench"
 HOSTED_MISCONFIG_MSG = "Server misconfigured: JUNO_APP_PASSWORD must be set for public/hosted deployments"
+DEMO_READONLY_MSG = "Demo mode is read-only"
+DEMO_TERMINAL_DISABLED_MSG = "Terminal disabled in demo mode"
 _AUTH_COOKIE_SECRET = secrets.token_bytes(32)
 PREVIEW_CSP = (
     "sandbox allow-scripts; default-src 'none'; "
@@ -61,6 +63,32 @@ class WorkspaceFixRequest(BaseModel):
     target_file: str = ""
 
 
+class WorkspaceSelectRequest(BaseModel):
+    path: str
+    create_if_missing: bool = False
+
+
+class WorkspaceMkdirRequest(BaseModel):
+    parent: str = ""
+    name: str
+
+
+class WorkspacePickNativeRequest(BaseModel):
+    initial_dir: str = ""
+
+
+class AgenticRunRequest(BaseModel):
+    prompt: str
+    mode: Literal["auto", "plan_only", "execute"] = "auto"
+    max_steps: int = 24
+
+
+class AgenticApprovePlanRequest(BaseModel):
+    resume: bool = True
+    prompt: str = ""
+    max_steps: int = 24
+
+
 class ExportBranchRequest(BaseModel):
     branch_name: str
     commit_message: str = ""
@@ -76,10 +104,13 @@ def _get_app_password() -> str:
     return os.getenv("JUNO_APP_PASSWORD", "").strip()
 
 
+def _is_demo_mode() -> bool:
+    """Return True when safe read-only public demo mode (JUNO_DEMO_MODE=1) is enabled."""
+    return os.getenv("JUNO_DEMO_MODE", "").strip().lower() in {"1", "true", "yes"}
+
+
 def _is_hosted_deployment() -> bool:
-    """Return True when running in a hosted/non-local environment without explicit opt-out."""
-    if os.getenv("JUNO_ALLOW_UNAUTHENTICATED", "").strip() == "1":
-        return False
+    """Return True when running in a hosted/non-local environment."""
     render_val = os.getenv("RENDER", "").strip().lower()
     if render_val in {"1", "true", "yes"}:
         return True
@@ -89,13 +120,12 @@ def _is_hosted_deployment() -> bool:
 
 
 def _is_hosted_misconfigured() -> bool:
-    """Return True when hosted mode has a weak (<12-char) password or JUNO_REQUIRE_AUTH=1 without a valid password."""
+    """Return True when hosted mode lacks a >=12-char JUNO_APP_PASSWORD and is not in demo mode."""
+    if _is_demo_mode():
+        return False
     if not _is_hosted_deployment():
         return False
-    password = _get_app_password()
-    if password:
-        return len(password) < APP_PASSWORD_MIN_LEN
-    return os.getenv("JUNO_REQUIRE_AUTH", "").strip() == "1"
+    return len(_get_app_password()) < APP_PASSWORD_MIN_LEN
 
 
 def _verify_basic_auth(auth_header: Optional[str], expected_password: str) -> bool:
@@ -297,6 +327,8 @@ def register_security_middlewares(
             if not _is_allowed_origin(origin, host):
                 return JSONResponse({"detail": "Forbidden: Cross-origin request blocked."}, status_code=403)
             if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+                if _is_demo_mode():
+                    return JSONResponse({"detail": DEMO_READONLY_MSG}, status_code=403)
                 provided = (request.headers.get("x-juno-token") or "").strip()
                 expected_token = get_session_token()
                 if not provided or not secrets.compare_digest(provided, expected_token):
@@ -308,7 +340,7 @@ def register_security_middlewares(
 
     @app.middleware("http")
     async def app_auth_middleware(request: Request, call_next):
-        """Enforce hosted startup guard and HTTP Basic Auth + signed `juno_auth` cookie across routes."""
+        """Enforce hosted startup guard, demo read-only rules, and Basic Auth + cookie."""
         if _is_hosted_misconfigured():
             if request.url.path.startswith("/api/"):
                 return JSONResponse(
@@ -322,6 +354,28 @@ def register_security_middlewares(
                 media_type="text/plain",
                 headers={"Cache-Control": "no-store"},
             )
+
+        if _is_demo_mode():
+            path = request.url.path
+            if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+                if path.startswith("/api/"):
+                    return await call_next(request)
+                return JSONResponse({"detail": DEMO_READONLY_MSG}, status_code=403)
+            if request.method in {"GET", "HEAD"} and (
+                path == "/"
+                or path.startswith("/static/")
+                or path == "/api/health"
+                or path == "/api/demo/replay"
+                or path == "/api/workspace"
+                or path.startswith("/api/workspace/")
+                or path == "/api/knowledge-graph"
+                or path == "/api/agentic/state"
+                or path == "/api/file"
+                or path == "/api/diff"
+                or path == "/api/factory/active"
+                or path.startswith("/workspace-preview/")
+            ):
+                return await call_next(request)
 
         expected_password = _get_app_password()
         if not expected_password:
