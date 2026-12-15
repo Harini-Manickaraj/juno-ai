@@ -11,6 +11,12 @@ import time
 import unittest
 from unittest.mock import MagicMock, patch
 
+try:
+    import tkinter
+    import tkinter.filedialog  # noqa: F401
+except Exception:
+    tkinter = None
+
 from fastapi.testclient import TestClient
 from google.genai import types
 
@@ -1728,6 +1734,7 @@ class TestDynamicWorkspaceSwitcher(unittest.TestCase):
                     break
         self.assertIn(missing_target.name, "".join(out))
 
+    @unittest.skipIf(tkinter is None, "tkinter not available in headless environment")
     def test_mkdir_and_pick_native_with_headless_fallback(self):
         client = TestClient(web_server.app)
         headers = {"X-Juno-Token": web_server.SESSION_TOKEN}

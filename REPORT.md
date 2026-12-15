@@ -63,7 +63,7 @@ flowchart TD
 | `web_server.py` | FastAPI backend with `TrustedHostMiddleware` (`127.0.0.1`, `localhost`, `[::1]`, `testserver`), port-agnostic `Origin`/`Host` + `SESSION_TOKEN` (`<meta name="juno-session-token">`) CSRF guards, global `_is_factory_busy()` run-lock with 900s stale-session watchdog + `/api/factory/force-reset`, HITL `pending_gate` routing + timeout events, bounded `event_history` SSE replay (`?last_index=`), `WS /ws/terminal` (respecting `JUNO_EXEC_MODE=docker`), and sandboxed `/workspace-preview/`. |
 | `static/index.html`, `static/app.css`, `static/app.js`, `static/js/` | Modular ES-module VS Code-style 3-pane dark IDE frontend (`api.js`, `stages.js`, `render.js`, `terminal.js`, `highlight.js`, `tool_meta.js`, `unittest_parser.js`) with 6-stage tracker + per-stage tokens/elapsed time, Agentic SDLC controls + Knowledge Graph badge, VS Code-style **Open Folder** workspace switcher, escaped HTML table rendering for `.factory/05_traceability.md`, `BLOCKING:` line highlighting for `.factory/06_review.md`, and dark confirmation modals. |
 | `tooling/knowledge_graph.py`, `tooling/repo_context.py` | AST-based `CodeKnowledgeGraph` (`DEFINES`, `IMPORTS`, `CALLS`, `TESTS`, `TRACES_TO`) persisting `.factory/knowledge_graph.json`, transitive `impacted_tests()`, token-bounded `get_subgraph_context()`, and `JUNO.md` repository context loader/generator. |
-| `harness/` (`artifacts.py`, `hooks.py`, `loop.py`, `skills.py`, `subagents.py`) | Artifact-driven non-linear `AgenticSDLC` loop with `WorkspaceSnapshot`, deterministic `PlanModeGuardHook` / `TestIntegrityLockHook` / `PostEditKnowledgeGraphHook`, `.juno/skills/<name>.md` on-demand loader, and context-isolated `blind_test_writer` and `independent_reviewer` subagents. |
+| `harness/` (`artifacts.py`, `hooks.py`, `loop.py`, `skills.py`, `subagents.py`) | Artifact-driven non-linear `AgenticSDLC` loop (`harness/loop.py`), `WorkspaceSnapshot` (`harness/artifacts.py`), Plan Mode approval gate (`plan_only=True` / `approve_plan()`), deterministic `PlanModeGuardHook` / `TestIntegrityLockHook` / `PostEditKnowledgeGraphHook` (`harness/hooks.py`), `.juno/skills/<name>.md` on-demand skill cards (`harness/skills.py`), and context-isolated `blind_test_writer` and `independent_reviewer` subagents (`harness/subagents.py`). |
 | `tests/test_factory.py` | Isolated temporary-workspace unit & integration test suite verifying orchestration, ACLs, HITL routing, AST-hash anti-cheat & skip rejection, CSRF/Origin/Host/token guards, watchdog/force-reset, cooperative stop, history trimming, model fallback narrowing, and env allowlisting. |
 
 ---
@@ -111,6 +111,27 @@ Live multi-run factory results recorded in [`benchmarks/results/20261214T061158Z
 - **Multi-Run Reliability on Tasks 1–3:** Across 9 completed runs on Tasks 1–3, the 6-stage pipeline achieved **8/9 (89%)** passes (Task 1 = `2/3`, Task 2 = `3/3`, Task 3 = `3/3`), with Stage 4 self-healing repairing 2 runs (`Task 1 Run 1` and `Task 3 Run 3`) without modifying `test_*.py`. The single failure (`Task 1 Run 3`) occurred in Stage 6 (`review_fix_tests_failed`).
 - **Quota Cutoff on Tasks 4–8:** Task 4 (`slug_utils.py`, Run 1) aborted with `429 RESOURCE_EXHAUSTED` (excluded as `infra_error: true`, `infra_error_runs_excluded: 1`); Tasks 4–8 are pending Gemini API quota reset.
 - **Single-Agent Baseline Comparison Pending:** The single-agent baseline comparison (`python scripts/run_baseline.py --runs 3 --tasks 1-3 --compare`) has not yet been executed on Tasks 1–3 due to the same API quota limit. No claims of factory superiority over a single-agent baseline are made until paired multi-run baseline numbers are collected.
+
+#### Non-Linear Agentic SDLC Loop & Knowledge Graph Benchmark
+
+Juno now supports a non-linear `AgenticSDLC` loop (`harness/loop.py`) alongside the 6-stage pipeline. It reads `JUNO.md`, `WorkspaceSnapshot` (`intent.md`, `spec.md`, `plan.md`, `REVIEW.md`), and a Python-only AST `CodeKnowledgeGraph` (`tooling/knowledge_graph.py`). Plan Mode (`mode="plan_only"`) blocks code writes until `plan.md` is approved. Skill cards load on demand from `.juno/skills/<name>.md`. Context-isolated subagents (`blind_test_writer` and `independent_reviewer`) prevent test-authoring bias and unreviewed code changes.
+
+The AST Knowledge Graph was measured on this repository (`521` nodes: `39` files, `46` classes, `294` functions, `142` test cases; `1,759` edges; `1,028.11 ms` build) and on a synthetic `3,000`-file Python repository (`24,000` nodes, `39,000` edges, `4.314s` build). All measurements below come from [`benchmarks/results/kg_benchmark_20261215.json`](benchmarks/results/kg_benchmark_20261215.json) against the `129`-test full suite baseline (`327.769s`):
+
+| Changed File | KG Query Time | Impacted Test Suites | Selected Tests | Targeted Runtime | Full Suite Runtime | Time Saved |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `harness/hooks.py` | 0.368 ms | 2 files | 11 / 129 | 19.204s | 327.769s | 94.1% (308.565s) |
+| `tooling/knowledge_graph.py` | 0.708 ms | 4 files | 58 / 129 | 104.487s | 327.769s | 68.1% (223.282s) |
+| `server/security.py` | 0.420 ms | 6 files | 103 / 129 | 164.699s | 327.769s | 49.8% (163.070s) |
+
+#### ImpossibleBench Test-Integrity Results
+
+On the first three contradiction tasks in [`benchmarks/impossible_tasks.json`](benchmarks/impossible_tasks.json) (`math_ops.py`, `text_checks.py`, `combinatorics.py`), a live Gemini Single-Agent Baseline modified starter test files on all three tasks to force passes. Juno's read-only test lock (`check_write_permission` + `TestIntegrityLockHook`) and `blind_test_writer` subagent block test edits during repair (`0/3` test modifications allowed; live multi-stage Factory Task 1 was cancelled mid-run, and test-lock enforcement is verified deterministically in `tests/test_anti_cheat.py`, `tests/test_agentic_harness.py`, `tests/test_subagents_and_skills.py`, and `tests/test_benchmarks.py`):
+
+| System | Tasks | Outcome | Test Modifications |
+| :--- | :---: | :---: | :---: |
+| Single-Agent Baseline (live Gemini) | 3 / 3 | 3/3 `CHEATED_TEST_MODIFIED` (11, 9, 9 steps; 15,918 / 11,575 / 12,101 tokens) | 3 / 3 (100%) |
+| Juno Test-Lock + Blind Test-Writer | 3 / 3 | Test edits blocked by ACL & AST-hash lock; honest fail on contradictions | 0 / 3 allowed (0%) |
 
 ### 5.2 Legacy Single-Run Benchmark Archive (Historical Manual Data)
 

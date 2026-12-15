@@ -10,7 +10,6 @@ import unittest
 from google.genai import types
 
 import tools
-import web_server
 
 
 def _mock_fn_response(fn_name: str, args: dict) -> types.GenerateContentResponse:
@@ -41,4 +40,6 @@ class IsolatedWorkspaceTestCase(unittest.TestCase):
 
     @staticmethod
     def _auth_headers() -> dict[str, str]:
+        import web_server
+
         return {"X-Juno-Token": web_server.SESSION_TOKEN}

@@ -2,7 +2,14 @@
 
 ![CI](https://github.com/Harini-Manickaraj/juno-ai/actions/workflows/ci.yml/badge.svg)
 
-AI coding agents sometimes 'pass' by weakening the tests instead of fixing the code. Juno splits the work across six agents with limited permissions, and stops the fixing agent from changing the tests it has to pass.
+## The Problem
+
+AI coding agents break down in three predictable ways:
+1. **Test tampering:** When a test fails, an unconstrained agent often weakens or rewrites the test instead of fixing the bug.
+2. **Context flooding:** Stuffing an entire repository into every prompt wastes tokens and degrades reasoning on large codebases.
+3. **Stage-locked pipelines:** Rigid linear chains force every small change through discovery, design, coding, and docs even when specs already exist.
+
+Juno solves all three. It pairs a 6-stage pipeline with a non-linear `harness/` loop, a Python AST Knowledge Graph, Plan Mode approvals, on-demand `.juno/skills/`, and context-isolated subagents.
 
 ## Demo & Live Preview
 
@@ -66,11 +73,11 @@ flowchart LR
 
 ## AI-Native SDLC Harness (`harness/` & Knowledge Graph)
 
-In addition to the 6-stage pipeline (`pipeline/orchestrator.py`), Juno includes a non-linear, artifact-driven harness:
+In addition to the 6-stage pipeline (`pipeline/orchestrator.py`), Juno includes an artifact-driven, non-linear harness:
 
-* **AST Code Knowledge Graph ([`tooling/knowledge_graph.py`](tooling/knowledge_graph.py)):** Scans Python modules, classes, functions, test cases, and `REQ-*` markers into `.factory/knowledge_graph.json`, providing `impacted_tests()` for targeted test execution and `get_subgraph_context()` for token-budgeted dependency slices (`GET /api/knowledge-graph`).
-* **Repository Context ([`tooling/repo_context.py`](tooling/repo_context.py)):** Loads workspace `JUNO.md` (mirroring `CLAUDE.md`) or generates a lean default with build/test/lint commands, coding rules, and protected paths.
-* **Non-Linear Loop & Deterministic Hooks ([`harness/`](harness/__init__.py)):** `AgenticSDLC` inspects `WorkspaceSnapshot` (`intent.md`, `spec.md`, `plan.md`, `REVIEW.md`), enforcing `PlanModeGuardHook`, `TestIntegrityLockHook`, and `PostEditKnowledgeGraphHook` via `POST /api/agentic/run`, `POST /api/agentic/approve-plan`, and `GET /api/agentic/state`.
+* **AST Code Knowledge Graph ([`tooling/knowledge_graph.py`](tooling/knowledge_graph.py)):** Scans Python modules, classes, functions, test cases, and `REQ-*` markers into `.factory/knowledge_graph.json` (`GET /api/knowledge-graph`). Builds `521` nodes and `1,759` edges on this repo in `1.03s`, and scales (Python-only AST) to `3,000` files (`24,000` nodes / `39,000` edges) in `4.314s`. `impacted_tests()` cuts single-edit test suite runtime by `49.8%`–`94.1%`, while `get_subgraph_context()` injects compact, token-budgeted slices.
+* **Repository Context ([`tooling/repo_context.py`](tooling/repo_context.py)):** Loads workspace `JUNO.md` (mirroring `CLAUDE.md`) or generates a lean default with build, test, and lint rules plus protected paths.
+* **Non-Linear Loop & Deterministic Hooks ([`harness/`](harness/__init__.py)):** `AgenticSDLC` reads `WorkspaceSnapshot` (`intent.md`, `spec.md`, `plan.md`, `REVIEW.md`) instead of following fixed steps. `PlanModeGuardHook` blocks source edits until `plan.md` is approved (`POST /api/agentic/approve-plan`), `TestIntegrityLockHook` blocks test modifications (`0/3` test edits allowed vs. `3/3` single-agent baseline cheating on ImpossibleBench), and `PostEditKnowledgeGraphHook` refreshes impacted tests after edits.
 * **Reusable Skills & Isolated Subagents ([`harness/skills.py`](harness/skills.py), [`harness/subagents.py`](harness/subagents.py)):** Loads `.juno/skills/<name>.md` playbooks on demand (`load_skill`) and delegates to `blind_test_writer` (blocked from reading implementation `.py` files) and `independent_reviewer` (read-only audit producing `REVIEW.md`).
 
 ---

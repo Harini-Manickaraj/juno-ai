@@ -37,14 +37,11 @@ EDGE_TYPES = ("DEFINES", "IMPORTS", "CALLS", "TESTS", "TRACES_TO")
 
 
 def _is_test_filename(rel_posix: str) -> bool:
-    """Return True if `rel_posix` looks like a Python test module."""
-    p = Path(rel_posix)
-    name = p.name.lower()
-    if name.startswith("test_") and name.endswith(".py"):
-        return True
-    if name.endswith("_test.py"):
-        return True
-    return any(part.lower() in {"test", "tests"} for part in p.parts[:-1])
+    """Return True if `rel_posix` is a Python test module (`test_*.py` or `*_test.py`)."""
+    name = Path(rel_posix).name.lower()
+    if not name.endswith(".py"):
+        return False
+    return name.startswith("test_") or name.endswith("_test.py")
 
 
 def _normalize_rel_path(raw: str) -> str:
@@ -713,13 +710,29 @@ class CodeKnowledgeGraph:
                 if curr_node.get("path"):
                     impacted_test_files.add(curr_node["path"])
 
-            # Reverse-traverse incoming dependencies (dependents, callers, tests, tracers)
+            # Reverse-traverse incoming dependencies without bubbling arbitrary symbol calls
+            # up to unrelated symbols in container files.
             for edge in self._incoming.get(curr, []):
-                if edge["type"] in {"IMPORTS", "CALLS", "TESTS", "TRACES_TO", "DEFINES"}:
-                    dep = edge["source"]
+                etype = edge["type"]
+                dep = edge["source"]
+                if etype in {"CALLS", "TESTS", "TRACES_TO"}:
                     if dep not in visited:
                         visited.add(dep)
                         queue.append(dep)
+                elif etype == "DEFINES" and kind == "test_case":
+                    if dep not in visited:
+                        visited.add(dep)
+                        queue.append(dep)
+                elif etype == "IMPORTS":
+                    dep_node = self.nodes.get(dep, {})
+                    dep_path = dep_node.get("path", "")
+                    is_reexport_facade = dep_path.endswith("__init__.py") or dep_path == "tools.py"
+                    # Propagate file-level IMPORTS directly to test files or re-export facades;
+                    # non-test application modules propagate through actual CALLS/TESTS edges.
+                    if dep_node.get("is_test") or is_reexport_facade:
+                        if dep not in visited:
+                            visited.add(dep)
+                            queue.append(dep)
 
         if include_cases:
             return sorted(impacted_test_cases or impacted_test_files)
@@ -851,8 +864,9 @@ class CodeKnowledgeGraph:
             return node.get("name", node_id)
         return f"{node.get('path')}:{node.get('qualname') or node.get('name')}"
 
-    def summary_stats(self) -> Dict[str, Any]:
-        """Return node counts, edge counts, and unlinked requirements/symbols."""
+    def summary_stats(self, max_items: int = 20) -> Dict[str, Any]:
+        """Return node/edge counts and capped unlinked requirements/symbols lists."""
+        limit = max(0, int(max_items))
         nodes_by_kind: Dict[str, int] = {k: 0 for k in NODE_KINDS}
         for node in self.nodes.values():
             kind = node.get("kind", "other")
@@ -863,31 +877,49 @@ class CodeKnowledgeGraph:
             etype = edge.get("type", "OTHER")
             edges_by_type[etype] = edges_by_type.get(etype, 0) + 1
 
-        unlinked_requirements: List[str] = []
-        unlinked_symbols: List[str] = []
+        all_unlinked_requirements: List[str] = []
+        all_unlinked_symbols: List[str] = []
 
         for nid, node in sorted(self.nodes.items()):
             kind = node.get("kind")
             incoming = self._incoming.get(nid, [])
             if kind == "requirement":
                 if not any(e["type"] == "TRACES_TO" for e in incoming):
-                    unlinked_requirements.append(node.get("name", nid))
+                    all_unlinked_requirements.append(node.get("name", nid))
             elif kind in {"class", "function"}:
                 path = node.get("path", "")
                 if _is_test_filename(path):
                     continue
                 has_link = any(e["type"] in {"TESTS", "CALLS", "TRACES_TO"} for e in incoming)
                 if not has_link:
-                    unlinked_symbols.append(f"{path}::{node.get('qualname') or node.get('name')}")
+                    all_unlinked_symbols.append(f"{path}::{node.get('qualname') or node.get('name')}")
+
+        capped_requirements = all_unlinked_requirements[:limit]
+        capped_symbols = all_unlinked_symbols[:limit]
+        remaining_requirements = max(0, len(all_unlinked_requirements) - len(capped_requirements))
+        remaining_symbols = max(0, len(all_unlinked_symbols) - len(capped_symbols))
+        remaining_total = remaining_requirements + remaining_symbols
+        total_nodes = len(self.nodes)
+        total_edges = len(self.edges)
 
         return {
             "workspace": str(self.workspace_dir),
-            "node_count": len(self.nodes),
-            "edge_count": len(self.edges),
+            "node_count": total_nodes,
+            "edge_count": total_edges,
+            "total_nodes": total_nodes,
+            "total_edges": total_edges,
             "nodes_by_kind": nodes_by_kind,
             "edges_by_type": edges_by_type,
-            "unlinked_requirements": unlinked_requirements,
-            "unlinked_symbols": unlinked_symbols,
+            "unlinked_count": len(all_unlinked_requirements) + len(all_unlinked_symbols),
+            "unlinked_requirements_count": len(all_unlinked_requirements),
+            "unlinked_symbols_count": len(all_unlinked_symbols),
+            "unlinked_requirements": capped_requirements,
+            "unlinked_symbols": capped_symbols,
+            "max_items": limit,
+            "truncated": remaining_total > 0,
+            "remaining": remaining_total,
+            "remaining_requirements": remaining_requirements,
+            "remaining_symbols": remaining_symbols,
         }
 
     def to_dict(self) -> Dict[str, Any]:

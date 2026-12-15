@@ -136,6 +136,10 @@ class TestKnowledgeGraphAndRepoContext(IsolatedWorkspaceTestCase):
         stats = kg.summary_stats()
         self.assertGreater(stats["node_count"], 0)
         self.assertGreater(stats["edge_count"], 0)
+        self.assertEqual(stats["total_nodes"], stats["node_count"])
+        self.assertEqual(stats["total_edges"], stats["edge_count"])
+        self.assertFalse(stats["truncated"])
+        self.assertEqual(stats["remaining"], 0)
         self.assertIn("REQ-3", stats["unlinked_requirements"])
         self.assertIn("REQ-4", stats["unlinked_requirements"])
         self.assertIn("core.py::orphan_helper", stats["unlinked_symbols"])
@@ -145,6 +149,30 @@ class TestKnowledgeGraphAndRepoContext(IsolatedWorkspaceTestCase):
         reloaded = CodeKnowledgeGraph.load(self._temp_dir)
         self.assertEqual(set(reloaded.nodes.keys()), set(kg.nodes.keys()))
         self.assertEqual(len(reloaded.edges), len(kg.edges))
+
+    def test_summary_stats_caps_large_unlinked_lists_with_exact_counts(self):
+        sources = {
+            ".factory/01_requirements.md": "\n".join(f"- REQ-{i}: Requirement {i}" for i in range(1, 31)),
+        }
+        for i in range(1, 61):
+            sources[f"mod_{i:02d}.py"] = f"def orphan_{i:02d}():\n    return {i}\n"
+
+        kg = CodeKnowledgeGraph(self._temp_dir).build_from_sources(sources)
+        stats = kg.summary_stats(max_items=20)
+
+        self.assertEqual(stats["total_nodes"], len(kg.nodes))
+        self.assertEqual(stats["total_edges"], len(kg.edges))
+        self.assertEqual(stats["nodes_by_kind"]["requirement"], 30)
+        self.assertEqual(stats["nodes_by_kind"]["function"], 60)
+        self.assertEqual(stats["unlinked_requirements_count"], 30)
+        self.assertEqual(stats["unlinked_symbols_count"], 60)
+        self.assertEqual(stats["unlinked_count"], 90)
+        self.assertEqual(len(stats["unlinked_requirements"]), 20)
+        self.assertEqual(len(stats["unlinked_symbols"]), 20)
+        self.assertTrue(stats["truncated"])
+        self.assertEqual(stats["remaining_requirements"], 10)
+        self.assertEqual(stats["remaining_symbols"], 40)
+        self.assertEqual(stats["remaining"], 50)
 
     def test_transitive_impacted_tests(self):
         self._seed_multi_module_workspace(self._temp_dir)

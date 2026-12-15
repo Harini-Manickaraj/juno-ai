@@ -1,0 +1,89 @@
+{
+  "benchmark": "Juno AI Real-Repository CodeKnowledgeGraph & Targeted Test Selection",
+  "generated_at_utc": "2026-12-15T16:07:00+00:00",
+  "repo": "aivar_software_factory",
+  "repo_stats": {
+    "node_count": 521,
+    "edge_count": 1759,
+    "nodes_by_kind": {
+      "file": 39,
+      "class": 46,
+      "function": 294,
+      "test_case": 142,
+      "requirement": 0
+    },
+    "edges_by_type": {
+      "DEFINES": 713,
+      "IMPORTS": 119,
+      "CALLS": 693,
+      "TESTS": 234,
+      "TRACES_TO": 0
+    },
+    "unlinked_symbols_count": 100
+  },
+  "build_ms": 1028.11,
+  "full_suite": {
+    "ran_tests": 129,
+    "elapsed_sec": 327.769,
+    "returncode": 0
+  },
+  "per_edit": [
+    {
+      "changed_file": "tooling/knowledge_graph.py",
+      "query_ms": 0.708,
+      "impacted_test_files": [
+        "tests/test_agentic_harness.py",
+        "tests/test_factory.py",
+        "tests/test_knowledge_graph.py",
+        "tests/test_subagents_and_skills.py"
+      ],
+      "selected_tests": 58,
+      "total_tests": 129,
+      "targeted_sec": 104.487,
+      "full_suite_sec": 327.769,
+      "time_saved_sec": 223.282,
+      "time_saved_pct": 68.1,
+      "returncode": 0
+    },
+    {
+      "changed_file": "server/security.py",
+      "query_ms": 0.42,
+      "impacted_test_files": [
+        "tests/test_agentic_harness.py",
+        "tests/test_export_branch.py",
+        "tests/test_factory.py",
+        "tests/test_knowledge_graph.py",
+        "tests/test_security.py",
+        "tests/test_subagents_and_skills.py"
+      ],
+      "selected_tests": 103,
+      "total_tests": 129,
+      "targeted_sec": 164.699,
+      "full_suite_sec": 327.769,
+      "time_saved_sec": 163.07,
+      "time_saved_pct": 49.8,
+      "returncode": 0
+    },
+    {
+      "changed_file": "harness/hooks.py",
+      "query_ms": 0.368,
+      "impacted_test_files": [
+        "tests/test_agentic_harness.py",
+        "tests/test_subagents_and_skills.py"
+      ],
+      "selected_tests": 11,
+      "total_tests": 129,
+      "targeted_sec": 19.204,
+      "full_suite_sec": 327.769,
+      "time_saved_sec": 308.565,
+      "time_saved_pct": 94.1,
+      "returncode": 0
+    }
+  ],
+  "scale_3000_files": {
+    "files": 3000,
+    "build_sec": 4.314,
+    "total_nodes": 24000,
+    "total_edges": 39000
+  }
+}

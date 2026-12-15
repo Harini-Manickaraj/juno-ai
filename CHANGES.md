@@ -26,4 +26,13 @@ The six core engineering improvements below summarize the major reliability, sec
 
 ## 6. Reproducible Multi-Run & Baseline Benchmark Harness
 - Updated `scripts/run_benchmarks.py` (`--runs`, `--tasks`, infra-error exclusion, medians and `[min, max]` ranges) across 8 tasks including multi-file packages, iterate planted-bug repair, and FastAPI endpoints.
-- Added `scripts/run_baseline.py` (`--compare`) to run the same tasks and total step budget against a single-agent baseline for side-by-side comparison.
+- Added `scripts/run_baseline.py` (`--compare`) and `scripts/run_cheating_benchmark.py` (`benchmarks/impossible_tasks.json`) to compare single-agent baselines against Juno's test-integrity protections.
+
+## 7. AI-Native SDLC Harness, AST Knowledge Graph & `JUNO.md`
+- Added Python-only `CodeKnowledgeGraph` (`tooling/knowledge_graph.py`) to index files, classes, functions, test cases, and `REQ-*` markers into `.factory/knowledge_graph.json`, with `impacted_tests()` (49.8%–94.1% test-time savings on this repo) and token-bounded `get_subgraph_context()`.
+- Added `JUNO.md` loader/generator (`tooling/repo_context.py`) and read-only `GET /api/knowledge-graph`.
+- Added non-linear `AgenticSDLC` (`harness/loop.py`), `WorkspaceSnapshot` (`harness/artifacts.py`), deterministic hooks (`PlanModeGuardHook`, `TestIntegrityLockHook`, `PostEditKnowledgeGraphHook` in `harness/hooks.py`), on-demand `.juno/skills/<name>.md` loader (`harness/skills.py`), and context-isolated `blind_test_writer` / `independent_reviewer` subagents (`harness/subagents.py`) wired to `/api/agentic/*` routes and UI controls.
+
+## 8. Dynamic Project Folder Switcher & Hosted Env Hardening
+- Added runtime workspace switching (`tooling/sandbox.py`), folder browser/picker endpoints (`/api/workspace/browse`, `/api/workspace/pick-native`, `/api/workspace/mkdir`, `/api/workspace/select`), `.factory/recent_workspaces.json` persistence, and a VS Code-style **Open Folder** modal in the UI.
+- Hardened `load_app_env()` (`tooling/sandbox.py`) and `get_gemini_api_key()` so platform env vars (`GEMINI_API_KEY` or `GOOGLE_API_KEY` fallback, even with surrounding quotes) work cleanly on hosted Render deployments without a `.env` file on disk.
