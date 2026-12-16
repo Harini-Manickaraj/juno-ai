@@ -277,7 +277,7 @@
         <div id="agenticLoopCard" class="agentic-loop-card" aria-label="Agentic SDLC Harness">
           <div class="agentic-card-header">
             <span class="checklist-title">Agentic SDLC</span>
-            <span id="kgBadge" class="kg-badge" title="Code Knowledge Graph stats">KG: 0n &middot; 0e</span>
+            <button type="button" id="kgBadge" class="kg-badge" title="Inspect Knowledge Graph, Blast Radius &amp; Traceability">KG: 0n &middot; 0e</button>
           </div>
           <div id="artifactPillsRow" class="artifact-pills-row" aria-label="Artifact States">
             <span id="art-intent" class="artifact-pill missing" title="intent.md">intent.md</span>
@@ -289,6 +289,10 @@
             <button type="button" id="agenticPlanBtn" class="btn-xs ghost-btn" title="Draft plan.md without modifying source code (mode=plan_only)">Plan Mode</button>
             <button type="button" id="agenticApprovePlanBtn" class="btn-xs" title="Approve plan.md and resume execution" disabled>Approve Plan</button>
             <button type="button" id="agenticAutoBtn" class="btn-primary btn-xs" title="Run non-linear Agentic SDLC loop (mode=auto)">Auto Loop</button>
+          </div>
+          <div id="taskRewindRow" class="task-rewind-row" hidden>
+            <select id="taskCheckpointSelect" class="task-checkpoint-select" aria-label="Task Checkpoint"></select>
+            <button type="button" id="rewindTaskBtn" class="btn-xs ghost-btn" title="Rewind workspace to selected task checkpoint">Rewind</button>
           </div>
         </div>
 
@@ -331,12 +335,28 @@
           </div>
         </div>
 
+        <div id="agentTraceCard" class="agent-trace-card" aria-label="Agent Trace" hidden>
+          <div class="checklist-header">
+            <span class="checklist-title">Agent Trace</span>
+            <span id="agentTraceTotals" class="checklist-progress">0 steps &middot; 0 tok &middot; $0.0000</span>
+          </div>
+          <div class="agent-trace-wrap">
+            <table class="agent-trace-table">
+              <thead>
+                <tr><th>Agent</th><th>Model</th><th>Steps</th><th>Tokens</th><th>Cost</th></tr>
+              </thead>
+              <tbody id="agentTraceBody"></tbody>
+            </table>
+          </div>
+        </div>
+
         <div id="feed" class="feed"></div>
       </div>
 
       <div class="docked-composer">
         <div class="composer-box">
-          <textarea id="promptInput" rows="2" placeholder="Ask Juno to build or modify a project..."></textarea>
+          <div id="slashMenu" class="slash-menu" role="listbox" aria-label="Slash Commands" hidden></div>
+          <textarea id="promptInput" rows="2" placeholder="Ask Juno to build or type / for commands (/plan, /test, /blast-radius, /rewind, /help)..."></textarea>
           <div class="composer-options">
             <label class="checkbox-label"><input type="checkbox" id="autoApprove" /> Auto-approve QA</label>
             <label class="checkbox-label"><input type="checkbox" id="pauseAfterSpec" /> Spec Review</label>
@@ -486,6 +506,41 @@
           <button type="button" id="folderPickerCancelBtn" class="ghost-btn">Cancel</button>
           <button type="button" id="folderSelectPrimaryBtn" class="btn-primary">Open Selected Folder</button>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="kgModal" class="modal-backdrop" hidden>
+    <div class="modal-dialog kg-modal-dialog" role="dialog" aria-modal="true" aria-labelledby="kgModalTitle">
+      <div class="folder-modal-header">
+        <div class="folder-modal-title-group">
+          <h3 id="kgModalTitle">Knowledge Graph &amp; Blast Radius</h3>
+        </div>
+        <button type="button" id="kgModalCloseBtn" class="icon-only-btn" title="Close" aria-label="Close Knowledge Graph dialog">
+          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+            <path d="M4 4l8 8M12 4l-8 8"/>
+          </svg>
+        </button>
+      </div>
+
+      <div id="kgSummaryCounts" class="kg-summary-counts" aria-label="Knowledge Graph Counts"></div>
+
+      <div class="kg-section">
+        <div class="kg-section-header">
+          <label for="kgFileSelect" class="kg-section-title">Blast Radius Analysis</label>
+          <div class="kg-file-controls">
+            <select id="kgFileSelect" class="task-checkpoint-select" aria-label="Select Python file"></select>
+            <button type="button" id="kgRefreshBtn" class="btn-xs ghost-btn">Refresh</button>
+          </div>
+        </div>
+        <div id="kgBlastRadiusView" class="kg-blast-view">Select a Python file to inspect dependents and impacted tests.</div>
+      </div>
+
+      <div class="kg-section">
+        <div class="kg-section-header">
+          <span class="kg-section-title">Requirement &rarr; Code &rarr; Test Traceability</span>
+        </div>
+        <div id="kgTraceabilityView" class="kg-trace-view">No requirements indexed yet.</div>
       </div>
     </div>
   </div>

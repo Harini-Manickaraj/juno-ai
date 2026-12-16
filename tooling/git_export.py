@@ -22,9 +22,9 @@ from tooling.sandbox import (
 )
 
 
-def _git(*args: str) -> subprocess.CompletedProcess:
+def _git(*args: str, workspace_dir: Optional[Path] = None) -> subprocess.CompletedProcess:
     """Runs git pinned strictly to workspace/.git so it can never walk up to the parent repo."""
-    ws_dir = get_workspace_dir()
+    ws_dir = Path(workspace_dir).resolve() if workspace_dir is not None else get_workspace_dir()
     git_dir = ws_dir / ".git"
     env = {
         **_tools_attr("_make_safe_env", _make_safe_env)(),
@@ -40,13 +40,32 @@ def _git(*args: str) -> subprocess.CompletedProcess:
     )
 
 
-def _ensure_workspace_git() -> None:
+def _call_ws_git(git_fn, *args: str, workspace_dir: Optional[Path] = None) -> subprocess.CompletedProcess:
+    if workspace_dir is not None and git_fn is _git:
+        return git_fn(*args, workspace_dir=workspace_dir)
+    if workspace_dir is None:
+        return git_fn(*args)
+    env = {
+        **_tools_attr("_make_safe_env", _make_safe_env)(),
+        "GIT_DIR": str(Path(workspace_dir).resolve() / ".git"),
+        "GIT_WORK_TREE": str(Path(workspace_dir).resolve()),
+    }
+    return subprocess.run(
+        ["git", *args],
+        cwd=str(Path(workspace_dir).resolve()),
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+
+
+def _ensure_workspace_git(workspace_dir: Optional[Path] = None) -> None:
     """Initializes or repairs a local Git repository inside workspace/ for automatic checkpoints."""
-    ws_dir = get_workspace_dir()
+    ws_dir = Path(workspace_dir).resolve() if workspace_dir is not None else get_workspace_dir()
     git_dir = ws_dir / ".git"
     git_fn = _tools_attr("_git", _git)
     if git_dir.exists():
-        probe = git_fn("rev-parse", "--is-inside-work-tree")
+        probe = _call_ws_git(git_fn, "rev-parse", "--is-inside-work-tree", workspace_dir=workspace_dir)
         if probe.returncode == 0 and probe.stdout.strip() == "true":
             return
         # Broken or empty .git directory left behind by partial cleanup -> wipe and re-init
@@ -55,21 +74,21 @@ def _ensure_workspace_git() -> None:
         else:
             git_dir.unlink()
 
-    git_fn("init")
-    git_fn("config", "user.email", "agent@juno.local")
-    git_fn("config", "user.name", "Juno Agent")
-    git_fn("config", "core.autocrlf", "false")
-    git_fn("add", "-A")
-    git_fn("commit", "-m", "checkpoint: initial workspace", "--allow-empty")
+    _call_ws_git(git_fn, "init", workspace_dir=workspace_dir)
+    _call_ws_git(git_fn, "config", "user.email", "agent@juno.local", workspace_dir=workspace_dir)
+    _call_ws_git(git_fn, "config", "user.name", "Juno Agent", workspace_dir=workspace_dir)
+    _call_ws_git(git_fn, "config", "core.autocrlf", "false", workspace_dir=workspace_dir)
+    _call_ws_git(git_fn, "add", "-A", workspace_dir=workspace_dir)
+    _call_ws_git(git_fn, "commit", "-m", "checkpoint: initial workspace", "--allow-empty", workspace_dir=workspace_dir)
 
 
-def checkpoint_workspace(label: str) -> None:
+def checkpoint_workspace(label: str, workspace_dir: Optional[Path] = None) -> None:
     """Commits a workspace snapshot pinned strictly to workspace/.git."""
-    _ensure_workspace_git()
+    _ensure_workspace_git(workspace_dir=workspace_dir)
     git_fn = _tools_attr("_git", _git)
-    git_fn("add", "-A")
+    _call_ws_git(git_fn, "add", "-A", workspace_dir=workspace_dir)
     # Always commit (even if empty on 'before') so every mutation has a 1:1 before/after pair
-    git_fn("commit", "-m", f"checkpoint: {label}", "--allow-empty")
+    _call_ws_git(git_fn, "commit", "-m", f"checkpoint: {label}", "--allow-empty", workspace_dir=workspace_dir)
 
 
 def undo_last_checkpoint() -> str:
@@ -100,36 +119,46 @@ def undo_last_checkpoint() -> str:
     return f"Rolled back workspace to checkpoint: {commits[steps_back]}"
 
 
-def get_head_commit() -> str | None:
+def get_head_commit(workspace_dir: Optional[Path] = None) -> str | None:
     """Return the current HEAD commit SHA inside workspace/.git, or None if unavailable."""
-    git_dir = get_workspace_dir() / ".git"
+    ws_dir = Path(workspace_dir).resolve() if workspace_dir is not None else get_workspace_dir()
+    git_dir = ws_dir / ".git"
     if not git_dir.exists():
         return None
-    res = _tools_attr("_git", _git)("rev-parse", "HEAD")
+    res = _call_ws_git(_tools_attr("_git", _git), "rev-parse", "HEAD", workspace_dir=workspace_dir)
     if res.returncode != 0:
         return None
     return res.stdout.strip() or None
 
 
-def rollback_to_commit(commit_hash: str, exclude_factory: bool = True) -> str:
+def rollback_to_commit(
+    commit_hash: str,
+    exclude_factory: bool = True,
+    *,
+    exclude_juno: bool = False,
+    workspace_dir: Optional[Path] = None,
+) -> str:
     """Atomically roll back workspace to `commit_hash` and clean untracked files."""
     if not commit_hash or not re.fullmatch(r"[0-9a-fA-F]{7,40}", commit_hash):
         raise ValueError(f"Invalid commit hash: {commit_hash!r}")
-    git_dir = get_workspace_dir() / ".git"
+    ws_dir = Path(workspace_dir).resolve() if workspace_dir is not None else get_workspace_dir()
+    git_dir = ws_dir / ".git"
     if not git_dir.exists():
         return "Nothing to roll back: workspace git repository is uninitialized."
     git_fn = _tools_attr("_git", _git)
-    probe = git_fn("rev-parse", "--is-inside-work-tree")
+    probe = _call_ws_git(git_fn, "rev-parse", "--is-inside-work-tree", workspace_dir=workspace_dir)
     if probe.returncode != 0 or probe.stdout.strip() != "true":
         return "Nothing to roll back: workspace checkpoint repository is uninitialized."
 
-    reset_res = git_fn("reset", "--hard", commit_hash)
+    reset_res = _call_ws_git(git_fn, "reset", "--hard", commit_hash, workspace_dir=workspace_dir)
     if reset_res.returncode != 0:
         raise RuntimeError(f"git reset failed: {reset_res.stderr.strip()}")
     clean_args = ["clean", "-fd"]
     if exclude_factory:
         clean_args.extend(["-e", ".factory/", "-e", ".factory"])
-    git_fn(*clean_args)
+    if exclude_juno:
+        clean_args.extend(["-e", ".juno/", "-e", ".juno"])
+    _call_ws_git(git_fn, *clean_args, workspace_dir=workspace_dir)
     return f"Rolled back workspace to commit {commit_hash[:12]}"
 
 

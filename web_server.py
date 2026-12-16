@@ -29,6 +29,10 @@ tools.load_app_env()
 import pipeline.orchestrator  # noqa: E402
 from pipeline.orchestrator import STAGE_ORDER, run_software_factory  # noqa: E402
 from server.demo_replay import DEMO_DIFF, DEMO_FILES, get_demo_replay_payload  # noqa: E402
+from server.slash_commands import (  # noqa: E402
+    execute_slash_command,
+    parse_slash_command,
+)
 from server.security import (  # noqa: E402
     ALLOWED_HOST_NAMES,
     ALLOWED_LOCAL_HOSTNAMES,
@@ -47,10 +51,12 @@ from server.security import (  # noqa: E402
     ApprovalDecision,
     ExportBranchRequest,
     FactoryRunRequest,
+    SlashCommandRequest,
     StartFactoryRequest,
     WorkspaceFixRequest,
     WorkspaceMkdirRequest,
     WorkspacePickNativeRequest,
+    WorkspaceRewindRequest,
     WorkspaceSaveRequest,
     WorkspaceSelectRequest,
     _check_request_auth,
@@ -70,6 +76,8 @@ from server.security import (  # noqa: E402
 from server.terminal_ws import _find_blocked_command_pattern, handle_terminal_websocket  # noqa: E402
 from harness.artifacts import inspect_workspace_snapshot  # noqa: E402
 from harness.loop import AgenticSDLC  # noqa: E402
+from harness.planner import TaskGraph  # noqa: E402
+from tooling.git_export import rollback_to_commit  # noqa: E402
 from tooling.knowledge_graph import CodeKnowledgeGraph  # noqa: E402
 from tooling.repo_context import load_repo_context  # noqa: E402
 
@@ -568,7 +576,44 @@ async def get_knowledge_graph() -> Dict[str, Any]:
         payload["workspace_name"] = ws.name or str(ws)
         payload["graph_file_exists"] = graph.storage_path.is_file()
         payload["juno_md"] = juno_md
+        payload["traceability"] = graph.get_requirement_traceability()
+        payload["python_files"] = sorted(
+            n["path"]
+            for n in graph.nodes.values()
+            if n.get("kind") == "file" and n.get("path")
+        )
         return payload
+
+    return await asyncio.to_thread(_collect)
+
+
+@app.get("/api/workspace/knowledge-graph/blast-radius")
+async def get_knowledge_graph_blast_radius(file: str = "") -> Dict[str, Any]:
+    """Return blast-radius dependents, impacted tests, and REQ-* links for a workspace Python file."""
+    raw_file = (file or "").strip()
+    if not raw_file:
+        raise HTTPException(status_code=400, detail="Query parameter 'file' is required.")
+
+    try:
+        safe = tools._safe_path(raw_file)
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    ws = tools.get_workspace_dir().resolve()
+    rel_path = safe.relative_to(ws).as_posix()
+
+    def _collect() -> Dict[str, Any]:
+        demo = _is_demo_mode()
+        has_disk_files = bool(_list_workspace_files()) if demo else True
+        if demo and not has_disk_files:
+            graph = CodeKnowledgeGraph(workspace_dir=ws).build_from_sources(DEMO_FILES)
+        else:
+            graph = CodeKnowledgeGraph.from_workspace(ws, persist=False)
+        blast = graph.get_blast_radius(rel_path)
+        blast["workspace_path"] = str(ws)
+        blast["workspace_name"] = ws.name or str(ws)
+        blast["stats"] = graph.summary_stats()
+        return blast
 
     return await asyncio.to_thread(_collect)
 
@@ -585,6 +630,22 @@ async def get_agentic_state() -> Dict[str, Any]:
         return inspect_workspace_snapshot(ws).to_dict()
 
     return await asyncio.to_thread(_collect)
+
+
+def _record_completed_agentic_session(prompt_text: str, result_dict: Dict[str, Any]) -> str:
+    """Store a completed AgenticSDLC run trace in SESSIONS for `/api/factory/trace/{session_id}`."""
+    session_id = str(uuid.uuid4())
+    with _SESSIONS_LOCK:
+        SESSIONS[session_id] = {
+            "prompt": prompt_text,
+            "iterate": False,
+            "status": str(result_dict.get("status") or "completed"),
+            "error": result_dict.get("error"),
+            "done": True,
+            "trace": result_dict.get("trace") or {"agents": [], "totals": {}},
+        }
+    _prune_completed_sessions()
+    return session_id
 
 
 @app.post("/api/agentic/run")
@@ -620,9 +681,12 @@ async def run_agentic_sdlc(req: AgenticRunRequest) -> Dict[str, Any]:
             mode=req.mode,
             plan_only=(req.mode == "plan_only"),
             max_steps=bounded_steps,
+            use_planner=req.use_planner,
         )
         result = await asyncio.to_thread(harness.run, prompt_text)
-        return result.to_dict()
+        payload = result.to_dict()
+        payload["session_id"] = _record_completed_agentic_session(prompt_text, payload)
+        return payload
     finally:
         _AGENTIC_LOCK.release()
 
@@ -656,6 +720,9 @@ async def approve_agentic_plan(req: Optional[AgenticApprovePlanRequest] = None) 
             res = await asyncio.to_thread(harness.resume, prompt_override or None)
             payload = res.to_dict()
             payload["resumed"] = True
+            payload["session_id"] = _record_completed_agentic_session(
+                prompt_override or snapshot.pending_prompt, payload
+            )
             return payload
         return {
             "ok": True,
@@ -665,6 +732,54 @@ async def approve_agentic_plan(req: Optional[AgenticApprovePlanRequest] = None) 
         }
     finally:
         _AGENTIC_LOCK.release()
+
+
+@app.post("/api/slash")
+async def run_slash_command(req: SlashCommandRequest) -> Dict[str, Any]:
+    """Parse and execute a Claude-Code-style slash command from the workbench prompt bar."""
+    _require_writable_mode()
+    try:
+        parsed = parse_slash_command(req.command)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if parsed.mutating:
+        _require_factory_idle()
+        if parsed.name == "plan" and not tools.get_gemini_api_key():
+            raise HTTPException(
+                status_code=400,
+                detail="GEMINI_API_KEY is missing in environment or .env",
+            )
+
+    ws = tools.get_workspace_dir().resolve()
+    locked = False
+    if parsed.name == "plan":
+        if not _AGENTIC_LOCK.acquire(blocking=False):
+            raise HTTPException(
+                status_code=409,
+                detail="An agentic SDLC run is already in progress.",
+            )
+        locked = True
+
+    try:
+        result = await asyncio.to_thread(
+            execute_slash_command,
+            req.command,
+            workspace_dir=ws,
+            max_steps=max(1, min(100, int(req.max_steps))),
+        )
+        if parsed.name == "plan" and isinstance(result, dict) and result.get("trace"):
+            result["session_id"] = _record_completed_agentic_session(parsed.arg, result)
+        return result
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    finally:
+        if locked:
+            _AGENTIC_LOCK.release()
 
 
 @app.get("/api/workspace/browse")
@@ -793,6 +908,78 @@ def undo_checkpoint() -> Dict[str, Any]:
     _require_factory_idle()
     msg = tools.undo_last_checkpoint()
     return {"message": msg, "files": _list_workspace_files()}
+
+
+@app.post("/api/workspace/rewind")
+def rewind_workspace(req: WorkspaceRewindRequest) -> Dict[str, Any]:
+    """Rewind the active workspace to a selected task checkpoint commit."""
+    _require_writable_mode()
+    _require_factory_idle()
+    ws = tools.get_workspace_dir().resolve()
+    task_id = req.task_id.strip()
+    target_commit = req.commit_hash.strip()
+
+    graph: Optional[TaskGraph] = None
+    if TaskGraph.exists(ws):
+        try:
+            graph = TaskGraph.load(ws)
+        except Exception:
+            graph = None
+
+    if task_id:
+        if graph is None:
+            raise HTTPException(status_code=404, detail="No task graph found in active workspace.")
+        try:
+            node = graph.get_node(task_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found.") from exc
+        if not target_commit:
+            target_commit = (node.checkpoint_commit or "").strip()
+        if not target_commit:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Task '{task_id}' does not have a checkpoint commit.",
+            )
+
+    if not target_commit:
+        raise HTTPException(
+            status_code=400,
+            detail="Either commit_hash or task_id with a checkpoint_commit is required.",
+        )
+
+    try:
+        message = rollback_to_commit(
+            target_commit,
+            exclude_factory=True,
+            exclude_juno=True,
+            workspace_dir=ws,
+        )
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if graph is not None:
+        if task_id:
+            graph.rewind_to_task(task_id, persist=True)
+        else:
+            matching = next(
+                (
+                    n
+                    for n in graph.nodes
+                    if n.checkpoint_commit and n.checkpoint_commit.startswith(target_commit)
+                ),
+                None,
+            )
+            if matching is not None:
+                graph.rewind_to_task(matching.id, persist=True)
+
+    return {
+        "ok": True,
+        "message": message,
+        "commit_hash": target_commit,
+        "task_id": task_id or None,
+        "files": _list_workspace_files(),
+        "task_graph": graph.to_dict() if graph is not None else None,
+    }
 
 
 @app.post("/api/reset")
@@ -957,10 +1144,31 @@ async def start_factory(req: FactoryRunRequest) -> Dict[str, Any]:
         "next_index": 0,
         "subscribers": subscribers,
         "done": False,
+        "trace": {
+            "agents": [],
+            "totals": {
+                "steps": 0,
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "total_tokens": 0,
+                "estimated_cost_usd": 0.0,
+                "duration_s": 0.0,
+            },
+        },
     }
 
     def push_event(payload: Dict[str, Any]) -> None:
         session_state["last_activity"] = time.monotonic()
+        if isinstance(payload.get("trace"), dict):
+            session_state["trace"] = payload["trace"]
+        ev_type = payload.get("type")
+        if ev_type == "pipeline_done":
+            session_state["status"] = "completed"
+        elif ev_type == "pipeline_error":
+            session_state["status"] = "failed"
+            session_state["error"] = payload.get("error")
+        elif ev_type == "pipeline_cancelled":
+            session_state["status"] = "cancelled"
         if payload.get("type") == "spec_approval_required":
             spec_approval_event.clear()
             session_state["spec_approved"] = False
@@ -1098,11 +1306,41 @@ def get_active_factory() -> Dict[str, Any]:
                     "iterate": bool(state.get("iterate", False)),
                     "pending_gate": state.get("pending_gate"),
                     "last_event_index": state.get("next_index", 0) - 1,
+                    "trace": state.get("trace"),
                 }
                 break
     if expired:
         _notify_expired_sessions(expired)
     return active_payload or {"active": False, "session_id": None}
+
+
+@app.get("/api/factory/trace/{session_id}")
+def get_factory_trace(session_id: str) -> Dict[str, Any]:
+    """Return per-agent step, token, duration, and cost trace for a factory or agentic session."""
+    with _SESSIONS_LOCK:
+        session = SESSIONS.get(session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+    trace = session.get("trace") or {
+        "agents": [],
+        "totals": {
+            "steps": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "total_tokens": 0,
+            "estimated_cost_usd": 0.0,
+            "duration_s": 0.0,
+        },
+    }
+    return {
+        "ok": True,
+        "session_id": session_id,
+        "status": session.get("status", "running"),
+        "done": bool(session.get("done", False)),
+        "agents": trace.get("agents", []),
+        "totals": trace.get("totals", {}),
+        "trace": trace,
+    }
 
 
 @app.post("/api/factory/force-reset")
@@ -1287,11 +1525,13 @@ __all__ = [
     "SESSION_TOKEN",
     "SPEC_APPROVAL_TIMEOUT_SEC",
     "STATIC_DIR",
+    "SlashCommandRequest",
     "StartFactoryRequest",
     "TERMINAL_TIMEOUT_SEC",
     "WorkspaceFixRequest",
     "WorkspaceMkdirRequest",
     "WorkspacePickNativeRequest",
+    "WorkspaceRewindRequest",
     "WorkspaceSaveRequest",
     "WorkspaceSelectRequest",
     "_AGENTIC_LOCK",
@@ -1337,8 +1577,10 @@ __all__ = [
     "get_active_factory",
     "get_agentic_state",
     "get_diff",
+    "get_factory_trace",
     "get_file",
     "get_knowledge_graph",
+    "get_knowledge_graph_blast_radius",
     "get_workspace",
     "health",
     "index",
@@ -1346,7 +1588,9 @@ __all__ = [
     "mkdir_workspace",
     "pick_native_workspace",
     "reset_workspace",
+    "rewind_workspace",
     "run_agentic_sdlc",
+    "run_slash_command",
     "save_workspace_file",
     "select_workspace",
     "start_factory",

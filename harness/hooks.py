@@ -207,7 +207,8 @@ class PostEditKnowledgeGraphHook:
         if not should_refresh:
             return HookDecision(allowed=True)
 
-        kg = CodeKnowledgeGraph.from_workspace(ctx.workspace_dir, persist=True)
+        kg = CodeKnowledgeGraph.load(ctx.workspace_dir)
+        kg.update_incremental([target], persist=True)
         py_changed = [p for p in ctx.changed_files if p.endswith(".py")]
         impacted = kg.impacted_tests(py_changed or [target])
         ctx.last_impacted_tests = impacted

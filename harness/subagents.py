@@ -12,7 +12,12 @@ from typing import Any, Callable, Dict, List, Optional
 from google import genai
 from google.genai import types
 
-from agents.base_agent import MODEL_CHAIN, _truncate_output
+from agents.base_agent import (
+    MODEL_CHAIN,
+    _truncate_output,
+    estimate_cost_usd,
+    extract_usage_tokens,
+)
 from harness.skills import load_skill as load_markdown_skill
 from tooling.knowledge_graph import (
     IGNORED_DIRS,
@@ -75,6 +80,24 @@ class SubagentResult:
     blocked_actions: List[str] = field(default_factory=list)
     error: Optional[str] = None
     model_used: Optional[str] = None
+    input_tokens: int = 0
+    output_tokens: int = 0
+    estimated_cost_usd: float = 0.0
+
+    def to_trace_dict(self) -> Dict[str, Any]:
+        in_tok = self.input_tokens or (self.total_tokens if self.output_tokens == 0 else 0)
+        return {
+            "agent_role": self.role,
+            "model": self.model_used or "none",
+            "steps": self.steps_used,
+            "input_tokens": in_tok,
+            "output_tokens": self.output_tokens,
+            "total_tokens": self.total_tokens or (in_tok + self.output_tokens),
+            "estimated_cost_usd": self.estimated_cost_usd
+            if self.estimated_cost_usd
+            else estimate_cost_usd(self.model_used, in_tok, self.output_tokens),
+            "duration_s": round(float(self.elapsed_sec or 0.0), 2),
+        }
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -83,6 +106,9 @@ class SubagentResult:
             "summary": self.summary,
             "steps_used": self.steps_used,
             "total_tokens": self.total_tokens,
+            "input_tokens": self.input_tokens,
+            "output_tokens": self.output_tokens,
+            "estimated_cost_usd": self.estimated_cost_usd,
             "elapsed_sec": self.elapsed_sec,
             "files_written": list(self.files_written),
             "blocked_actions": list(self.blocked_actions),
@@ -442,6 +468,9 @@ def spawn_subagent(
 
     start_time = time.time()
     total_tokens = 0
+    input_tokens = 0
+    output_tokens = 0
+    total_cost_usd = 0.0
     steps_used = 0
     model_used: Optional[str] = None
     bounded_steps = max(1, int(max_steps))
@@ -453,9 +482,11 @@ def spawn_subagent(
         for step in range(1, bounded_steps + 1):
             steps_used = step
             response, model_used = _call_gemini(client, system_prompt, contents, tool_decls)
-            usage = getattr(response, "usage_metadata", None)
-            if usage:
-                total_tokens += getattr(usage, "total_token_count", 0) or 0
+            in_tok, out_tok, tot_tok = extract_usage_tokens(getattr(response, "usage_metadata", None))
+            input_tokens += in_tok
+            output_tokens += out_tok
+            total_tokens += tot_tok
+            total_cost_usd += estimate_cost_usd(model_used, in_tok, out_tok)
 
             candidate = response.candidates[0] if response.candidates else None
             if not candidate or not candidate.content:
@@ -514,6 +545,9 @@ def spawn_subagent(
             blocked_actions=blocked_actions,
             error=str(exc),
             model_used=model_used,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            estimated_cost_usd=round(total_cost_usd, 6),
         )
 
     if on_event:
@@ -534,4 +568,7 @@ def spawn_subagent(
         files_written=files_written,
         blocked_actions=blocked_actions,
         model_used=model_used,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        estimated_cost_usd=round(total_cost_usd, 6),
     )

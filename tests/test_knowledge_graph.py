@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 from pathlib import Path
@@ -273,6 +274,126 @@ class TestKnowledgeGraphAndRepoContext(IsolatedWorkspaceTestCase):
         ):
             unauth_res = client.get("/api/knowledge-graph")
             self.assertEqual(unauth_res.status_code, 401)
+
+    def test_incremental_update_reparses_only_modified_files_and_prunes_deleted(self):
+        self._seed_multi_module_workspace(self._temp_dir)
+        kg = CodeKnowledgeGraph.from_workspace(self._temp_dir, persist=True)
+        self.assertIn("core.py", kg.file_hashes)
+        self.assertTrue((self._temp_dir / ".juno" / "knowledge_graph.json").is_file())
+        persisted = json.loads((self._temp_dir / ".juno" / "knowledge_graph.json").read_text(encoding="utf-8"))
+        self.assertEqual(persisted["file_hashes"]["core.py"], kg.file_hashes["core.py"])
+
+        # Modify core.py (add sub_nums, remove orphan_helper) and delete other.py
+        (self._temp_dir / "core.py").write_text(
+            '"""Core primitives (REQ-1)."""\n\n'
+            "def add_nums(a: int, b: int) -> int:\n"
+            '    """Implements REQ-1 addition."""\n'
+            "    return a + b\n\n"
+            "def sub_nums(a: int, b: int) -> int:\n"
+            "    return a - b\n",
+            encoding="utf-8",
+        )
+        (self._temp_dir / "other.py").unlink()
+
+        reloaded = CodeKnowledgeGraph.load(self._temp_dir)
+        with patch("tooling.knowledge_graph.ast.parse", wraps=ast.parse) as mock_parse:
+            reloaded.update_incremental(persist=True)
+
+        # Only the 1 modified file (core.py) should be parsed
+        self.assertEqual(mock_parse.call_count, 1)
+        self.assertEqual(mock_parse.call_args.kwargs.get("filename"), "core.py")
+
+        self.assertIn("function:core.py::sub_nums", reloaded.nodes)
+        self.assertNotIn("function:core.py::orphan_helper", reloaded.nodes)
+        self.assertNotIn("file:other.py", reloaded.nodes)
+        self.assertNotIn("function:other.py::ping", reloaded.nodes)
+        self.assertNotIn("other.py", reloaded.file_hashes)
+        self.assertFalse(any(e["target"] == "function:other.py::ping" for e in reloaded.edges))
+        # Unchanged service.py nodes and edges remain preserved
+        self.assertIn("class:service.py::CalculatorService", reloaded.nodes)
+        self.assertEqual(reloaded.impacted_tests(["core.py"]), ["test_service.py"])
+
+        # Explicit changed_files list skips unchanged hashes and parses only dirty files
+        (self._temp_dir / "service.py").write_text(
+            (self._temp_dir / "service.py").read_text(encoding="utf-8") + "\n# trailing comment\n",
+            encoding="utf-8",
+        )
+        with patch("tooling.knowledge_graph.ast.parse", wraps=ast.parse) as mock_parse_explicit:
+            reloaded.update_incremental(["service.py", "core.py"], persist=True)
+            self.assertEqual(mock_parse_explicit.call_count, 1)
+            self.assertEqual(mock_parse_explicit.call_args.kwargs.get("filename"), "service.py")
+            # Re-running with no further edits parses 0 files
+            reloaded.update_incremental(["service.py", "core.py"], persist=False)
+            self.assertEqual(mock_parse_explicit.call_count, 1)
+
+    def test_api_blast_radius_dependents_traceability_and_security(self):
+        self._seed_multi_module_workspace(self._temp_dir)
+        client = TestClient(web_server.app)
+
+        res = client.get("/api/workspace/knowledge-graph/blast-radius", params={"file": "core.py"})
+        self.assertEqual(res.status_code, 200)
+        body = res.json()
+        self.assertEqual(body["target_file"], "core.py")
+        self.assertTrue(body["exists"])
+        sym_names = [s["name"] for s in body["defined_symbols"]]
+        self.assertIn("add_nums", sym_names)
+        self.assertEqual(body["direct_dependents"], ["service.py"])
+        self.assertEqual(body["transitive_dependents"], ["service.py", "test_service.py"])
+        self.assertEqual(body["impacted_tests"], ["test_service.py"])
+
+        req_map = {r["id"]: r for r in body["linked_requirements"]}
+        self.assertIn("REQ-1", req_map)
+        self.assertIn("core.py::add_nums", req_map["REQ-1"]["implementing_symbols"])
+        self.assertIn(
+            "test_service.py::TestCalculatorService.test_req_2_compute",
+            req_map["REQ-1"]["covering_tests"],
+        )
+
+        # Path traversal, .env, .git, and empty query rejections
+        self.assertEqual(
+            client.get("/api/workspace/knowledge-graph/blast-radius", params={"file": "../secret.py"}).status_code,
+            403,
+        )
+        self.assertEqual(
+            client.get("/api/workspace/knowledge-graph/blast-radius", params={"file": ".env"}).status_code,
+            403,
+        )
+        self.assertEqual(
+            client.get("/api/workspace/knowledge-graph/blast-radius", params={"file": ".git/config"}).status_code,
+            403,
+        )
+        self.assertEqual(
+            client.get("/api/workspace/knowledge-graph/blast-radius", params={"file": ""}).status_code,
+            400,
+        )
+
+        # Demo mode allows read-only blast radius, auth mode protects it
+        with patch.dict(
+            os.environ,
+            {"JUNO_DEMO_MODE": "1", "JUNO_APP_PASSWORD": "strong-app-password-99"},
+        ):
+            demo_res = client.get("/api/workspace/knowledge-graph/blast-radius", params={"file": "core.py"})
+            self.assertEqual(demo_res.status_code, 200)
+            self.assertEqual(demo_res.json()["impacted_tests"], ["test_service.py"])
+
+        with patch.dict(
+            os.environ,
+            {"JUNO_DEMO_MODE": "", "JUNO_APP_PASSWORD": "strong-app-password-99"},
+        ):
+            self.assertEqual(
+                client.get("/api/workspace/knowledge-graph/blast-radius", params={"file": "core.py"}).status_code,
+                401,
+            )
+
+        # Verify UI modal and API wiring exist
+        root = Path(__file__).resolve().parent.parent
+        html = (root / "static" / "index.html").read_text(encoding="utf-8")
+        app_js = (root / "static" / "app.js").read_text(encoding="utf-8")
+        api_js = (root / "static" / "js" / "api.js").read_text(encoding="utf-8")
+        for dom_id in ("kgModal", "kgFileSelect", "kgBlastRadiusView", "kgTraceabilityView"):
+            self.assertIn(dom_id, html)
+            self.assertIn(dom_id, app_js)
+        self.assertIn("/api/workspace/knowledge-graph/blast-radius", api_js)
 
 
 if __name__ == "__main__":

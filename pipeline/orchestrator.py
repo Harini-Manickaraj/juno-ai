@@ -9,7 +9,12 @@ import threading
 import time
 from typing import Any, Callable, Dict, List, Optional
 
-from agents.base_agent import AgentRunResult, SpecializedAgent, _unittest_passed
+from agents.base_agent import (
+    AgentRunResult,
+    SpecializedAgent,
+    _unittest_passed,
+    build_session_trace,
+)
 from agents.roles import create_sdlc_agents
 from pipeline.gates import (
     _SHADOW_NAMES,
@@ -66,6 +71,7 @@ class FactoryPipelineResult:
     total_tokens: int = 0
     total_elapsed_sec: float = 0.0
     failed_stage: Optional[str] = None
+    trace: Dict[str, Any] = field(default_factory=dict)
 
 
 def run_software_factory(
@@ -95,6 +101,7 @@ def run_software_factory(
     agents = create_sdlc_agents()
     pipeline_start = time.time()
     stage_results: List[AgentRunResult] = []
+    trace_entries: List[Dict[str, Any]] = []
     summaries: Dict[str, str] = {}
     is_iterate = iterate and (tools.WORKSPACE_DIR / ".factory" / "01_requirements.md").exists()
 
@@ -109,7 +116,8 @@ def run_software_factory(
         total_steps = sum(r.steps_used for r in stage_results)
         total_tokens = sum(r.total_tokens for r in stage_results)
         elapsed = round(time.time() - pipeline_start, 2)
-        emit({"type": "pipeline_cancelled", "stage": stage_title})
+        trace_snapshot = build_session_trace(trace_entries)
+        emit({"type": "pipeline_cancelled", "stage": stage_title, "trace": trace_snapshot})
         return FactoryPipelineResult(
             project_prompt=user_request,
             success=False,
@@ -118,6 +126,7 @@ def run_software_factory(
             total_tokens=total_tokens,
             total_elapsed_sec=elapsed,
             failed_stage=stage_title or "Cancelled",
+            trace=trace_snapshot,
         )
 
     if auto_approve_tests and confirm_fn is None:
@@ -160,6 +169,7 @@ def run_software_factory(
                 elapsed_sec=0.0,
             )
             stage_results.append(res)
+            trace_entries.append(res.to_trace_dict())
             emit({
                 "type": "stage_end",
                 "stage_index": idx,
@@ -172,6 +182,7 @@ def run_software_factory(
                 "elapsed_sec": 0.0,
                 "artifacts_touched": [],
                 "summary": res.summary,
+                "trace": build_session_trace(trace_entries),
             })
             continue
 
@@ -235,6 +246,7 @@ def run_software_factory(
                         )
                         _emit_traceability_report(stage_key, agent.role, res, emit)
                         stage_results.append(res)
+                        trace_entries.append(res.to_trace_dict())
                         summaries[stage_key] = res.summary
                         emit({
                             "type": "stage_end",
@@ -248,6 +260,7 @@ def run_software_factory(
                             "elapsed_sec": stage_elapsed,
                             "summary": res.summary,
                             "error": None,
+                            "trace": build_session_trace(trace_entries),
                         })
                         continue
 
@@ -366,7 +379,9 @@ def run_software_factory(
                 res.summary = f"{res.summary}\n{note}" if res.summary else note
 
         # ── QA post-processing: anti-cheat + bounded Dev feedback loop ────
+        qa_extra_traces: List[Dict[str, Any]] = []
         if stage_key == "qa_debugger" and not qa_command_denied:
+            qa_base_trace = res.to_trace_dict()
             cheat_msg = _check_anti_cheat_and_rollback(
                 qa_pre_ast_hashes,
                 qa_pre_tests,
@@ -435,6 +450,9 @@ def run_software_factory(
                     )
                     if _is_cancelled() or repair_res.error == "cancelled":
                         return _finish_cancelled(stage_title)
+                    repair_trace = repair_res.to_trace_dict()
+                    repair_trace["agent_role"] = "Senior Developer (QA Repair)"
+                    qa_extra_traces = [qa_base_trace, repair_trace]
                     emit({"type": "qa_feedback_loop_end",
                           "stage_key": stage_key,
                           "developer_success": repair_res.success,
@@ -493,7 +511,9 @@ def run_software_factory(
                 _emit_traceability_report(stage_key, agent.role, res, emit)
 
         # ── Code Reviewer post-processing: blocking findings -> fix + retest ─
+        reviewer_extra_traces: List[Dict[str, Any]] = []
         if stage_key == "reviewer":
+            rev_base_trace = res.to_trace_dict()
             review_file = tools.WORKSPACE_DIR / ".factory" / "06_review.md"
             if not review_file.exists():
                 review_file.parent.mkdir(parents=True, exist_ok=True)
@@ -538,6 +558,9 @@ def run_software_factory(
                 )
                 if _is_cancelled() or fix_res.error == "cancelled":
                     return _finish_cancelled(stage_title)
+                fix_trace = fix_res.to_trace_dict()
+                fix_trace["agent_role"] = "Senior Developer (Review Fix)"
+                reviewer_extra_traces = [rev_base_trace, fix_trace]
                 emit({
                     "type": "code_review_fix_end",
                     "stage_key": stage_key,
@@ -632,8 +655,14 @@ def run_software_factory(
                     total_tokens=res.total_tokens,
                     elapsed_sec=res.elapsed_sec,
                     error="spec_review_cancelled",
+                    model_used=res.model_used,
+                    input_tokens=res.input_tokens,
+                    output_tokens=res.output_tokens,
+                    estimated_cost_usd=res.estimated_cost_usd,
                 )
                 stage_results.append(cancel_res)
+                trace_entries.append(cancel_res.to_trace_dict())
+                trace_snapshot = build_session_trace(trace_entries)
                 summaries[stage_key] = cancel_res.summary
                 emit({
                     "type": "stage_end",
@@ -647,12 +676,13 @@ def run_software_factory(
                     "elapsed_sec": cancel_res.elapsed_sec,
                     "artifacts_touched": res.artifacts_touched,
                     "summary": cancel_res.summary,
+                    "trace": trace_snapshot,
                 })
                 total_steps = sum(r.steps_used for r in stage_results)
                 total_tokens = sum(r.total_tokens for r in stage_results)
                 elapsed = round(time.time() - pipeline_start, 2)
                 emit({"type": "pipeline_error", "failed_stage": stage_title,
-                      "error": cancel_res.error})
+                      "error": cancel_res.error, "trace": trace_snapshot})
                 return FactoryPipelineResult(
                     project_prompt=user_request,
                     success=False,
@@ -661,10 +691,18 @@ def run_software_factory(
                     total_tokens=total_tokens,
                     total_elapsed_sec=elapsed,
                     failed_stage=stage_title,
+                    trace=trace_snapshot,
                 )
             emit({"type": "spec_approved", "stage_key": stage_key})
 
         stage_results.append(res)
+        if qa_extra_traces:
+            trace_entries.extend(qa_extra_traces)
+        elif reviewer_extra_traces:
+            trace_entries.extend(reviewer_extra_traces)
+        else:
+            trace_entries.append(res.to_trace_dict())
+        trace_snapshot = build_session_trace(trace_entries)
         summaries[stage_key] = res.summary
 
         emit({
@@ -678,6 +716,7 @@ def run_software_factory(
             "elapsed_sec": res.elapsed_sec,
             "artifacts_touched": res.artifacts_touched,
             "summary": res.summary,
+            "trace": trace_snapshot,
         })
 
         if not res.success:
@@ -685,7 +724,7 @@ def run_software_factory(
             total_tokens = sum(r.total_tokens for r in stage_results)
             elapsed = round(time.time() - pipeline_start, 2)
             emit({"type": "pipeline_error", "failed_stage": stage_title,
-                  "error": res.error or res.summary})
+                  "error": res.error or res.summary, "trace": trace_snapshot})
             return FactoryPipelineResult(
                 project_prompt=user_request,
                 success=False,
@@ -694,11 +733,13 @@ def run_software_factory(
                 total_tokens=total_tokens,
                 total_elapsed_sec=elapsed,
                 failed_stage=stage_title,
+                trace=trace_snapshot,
             )
 
     total_steps = sum(r.steps_used for r in stage_results)
     total_tokens = sum(r.total_tokens for r in stage_results)
     elapsed = round(time.time() - pipeline_start, 2)
+    final_trace = build_session_trace(trace_entries)
 
     emit({
         "type": "pipeline_done",
@@ -706,6 +747,7 @@ def run_software_factory(
         "total_steps": total_steps,
         "total_tokens": total_tokens,
         "total_elapsed_sec": elapsed,
+        "trace": final_trace,
     })
 
     return FactoryPipelineResult(
@@ -715,6 +757,7 @@ def run_software_factory(
         total_steps=total_steps,
         total_tokens=total_tokens,
         total_elapsed_sec=elapsed,
+        trace=final_trace,
     )
 
 

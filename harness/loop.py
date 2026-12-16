@@ -6,16 +6,24 @@ from dataclasses import dataclass, field
 import hashlib
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from google import genai
 from google.genai import types
 
-from agents.base_agent import MODEL_CHAIN, _truncate_output, _unittest_passed
+from agents.base_agent import (
+    _truncate_output,
+    _unittest_passed,
+    build_session_trace,
+    call_gemini_with_retry,
+    estimate_cost_usd,
+    extract_usage_tokens,
+)
 from harness.artifacts import (
     AgenticStateStore,
     WorkspaceSnapshot,
@@ -27,8 +35,16 @@ from harness.hooks import (
     create_default_hook_registry,
     snapshot_workspace_test_hashes,
 )
+from harness.planner import (
+    TASK_GRAPH_REL_PATH,
+    TaskGraph,
+    TaskNode,
+    build_task_graph_for_prompt,
+    is_complex_request,
+)
 from harness.skills import load_skill as load_markdown_skill
 from harness.subagents import spawn_subagent
+from tooling.git_export import checkpoint_workspace, get_head_commit
 from tooling.knowledge_graph import CodeKnowledgeGraph, _normalize_rel_path
 from tooling.sandbox import (
     _is_env_name,
@@ -72,6 +88,11 @@ class AgenticRunResult:
     snapshot: Dict[str, Any] = field(default_factory=dict)
     error: Optional[str] = None
     model_used: Optional[str] = None
+    task_graph: Optional[Dict[str, Any]] = None
+    input_tokens: int = 0
+    output_tokens: int = 0
+    estimated_cost_usd: float = 0.0
+    trace: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -82,6 +103,9 @@ class AgenticRunResult:
             "summary": self.summary,
             "steps_used": self.steps_used,
             "total_tokens": self.total_tokens,
+            "input_tokens": self.input_tokens,
+            "output_tokens": self.output_tokens,
+            "estimated_cost_usd": self.estimated_cost_usd,
             "elapsed_sec": self.elapsed_sec,
             "artifacts_touched": list(self.artifacts_touched),
             "mode_history": list(self.mode_history),
@@ -89,6 +113,8 @@ class AgenticRunResult:
             "snapshot": dict(self.snapshot),
             "error": self.error,
             "model_used": self.model_used,
+            "task_graph": self.task_graph,
+            "trace": dict(self.trace),
         }
 
 
@@ -125,6 +151,8 @@ class AgenticSDLC:
         plan_only: bool = False,
         max_steps: int = 24,
         hook_registry: Optional[HookRegistry] = None,
+        use_planner: Optional[bool] = None,
+        task_graph: Optional[TaskGraph] = None,
     ) -> None:
         self.workspace_dir: Path = (
             Path(workspace_dir).expanduser().resolve()
@@ -135,6 +163,8 @@ class AgenticSDLC:
         self.plan_only = bool(plan_only or self.requested_mode in {"plan_only", "plan"})
         self.max_steps = max(1, int(max_steps))
         self.hook_registry = hook_registry or create_default_hook_registry()
+        self.use_planner: Optional[bool] = use_planner
+        self.task_graph: Optional[TaskGraph] = task_graph
 
         self.active_mode: str = "plan" if self.plan_only else "execute"
         self.plan_approved: bool = False
@@ -149,6 +179,10 @@ class AgenticSDLC:
         self._finish_status: str = "completed"
         self._last_model_used: Optional[str] = None
         self._events: List[Dict[str, Any]] = []
+        self._input_tokens: int = 0
+        self._output_tokens: int = 0
+        self._estimated_cost_usd: float = 0.0
+        self._subagent_traces: List[Dict[str, Any]] = []
 
     def _emit(
         self,
@@ -471,6 +505,7 @@ class AgenticSDLC:
                     max_steps=max_steps,
                     on_event=on_event,
                 )
+                self._subagent_traces.append(sub_res.to_trace_dict())
                 for fpath in sub_res.files_written:
                     if fpath not in self.changed_files:
                         self.changed_files.append(fpath)
@@ -524,28 +559,367 @@ class AgenticSDLC:
         contents: List[types.Content],
         tool_decls: List[types.Tool],
     ) -> types.GenerateContentResponse:
-        last_err: Optional[Exception] = None
-        for model_name in MODEL_CHAIN:
+        response, _model_name = call_gemini_with_retry(
+            client,
+            system_instruction=system_prompt,
+            contents=contents,
+            tool_config=tool_decls,
+            role="AgenticSDLC",
+            on_model_attempt=lambda m: setattr(self, "_last_model_used", m),
+        )
+        return response
+
+    def _run_verification_cmd(self, cmd: str) -> Tuple[bool, str]:
+        """Run a TaskNode's deterministic verification command inside `self.workspace_dir`."""
+        cleaned = (cmd or "").strip()
+        if not cleaned:
+            return True, ""
+        parts = shlex.split(cleaned, posix=True)
+        if not parts:
+            return True, ""
+        if parts[0].lower() in {"python", "python3"}:
+            parts[0] = sys.executable
+
+        timeout_sec = get_command_timeout(60)
+        try:
+            res = subprocess.run(
+                parts,
+                cwd=str(self.workspace_dir),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+                env=_make_safe_env(),
+            )
+            output = f"Exit Code: {res.returncode}\n"
+            if res.stdout:
+                output += f"STDOUT:\n{res.stdout}\n"
+            if res.stderr:
+                output += f"STDERR:\n{res.stderr}\n"
+        except subprocess.TimeoutExpired:
+            return False, f"Verification timed out after {timeout_sec} seconds."
+        except Exception as exc:
+            return False, f"Verification error: {exc}"
+
+        if "unittest" in parts:
+            return _unittest_passed(output), output.strip()
+        return res.returncode == 0, output.strip()
+
+    def _checkpoint_task(self, node: TaskNode) -> Optional[str]:
+        """Create a git checkpoint commit in `self.workspace_dir` for a completed TaskNode."""
+        checkpoint_workspace(f"task {node.id}: {node.title}", workspace_dir=self.workspace_dir)
+        return get_head_commit(workspace_dir=self.workspace_dir)
+
+    def _run_react_turns(
+        self,
+        client: genai.Client,
+        system_prompt: str,
+        contents: List[types.Content],
+        tool_map: Dict[str, Callable[..., str]],
+        tool_decls: List[types.Tool],
+        *,
+        max_steps_budget: int,
+        on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Tuple[int, int, str, bool]:
+        """Execute up to `max_steps_budget` ReAct turns; return (steps_used, tokens, summary, cancelled)."""
+        self._finished = False
+        self._finish_summary = ""
+        self._finish_status = "completed"
+        steps_used = 0
+        total_tokens = 0
+        final_summary = ""
+
+        for step in range(1, max(1, max_steps_budget) + 1):
+            if cancel_event is not None and cancel_event.is_set():
+                return steps_used, total_tokens, final_summary, True
+
+            steps_used = step
+            response = self._call_gemini(client, system_prompt, contents, tool_decls)
+            in_tok, out_tok, tot_tok = extract_usage_tokens(getattr(response, "usage_metadata", None))
+            self._input_tokens += in_tok
+            self._output_tokens += out_tok
+            total_tokens += tot_tok
+            self._estimated_cost_usd += estimate_cost_usd(self._last_model_used, in_tok, out_tok)
+
+            candidate = response.candidates[0] if response.candidates else None
+            if not candidate or not candidate.content:
+                break
+            contents.append(candidate.content)
+
+            fn_calls = [
+                p.function_call
+                for p in (candidate.content.parts or [])
+                if getattr(p, "function_call", None) is not None
+            ]
+
+            if not fn_calls:
+                text_parts = [
+                    p.text for p in (candidate.content.parts or []) if getattr(p, "text", None)
+                ]
+                final_summary = "\n".join(text_parts).strip()
+                break
+
+            response_parts: List[types.Part] = []
+            for fc in fn_calls:
+                fn_name = fc.name
+                fn_args = dict(fc.args) if fc.args else {}
+                self._emit(
+                    on_event,
+                    {
+                        "type": "tool_call",
+                        "mode": self.active_mode,
+                        "tool": fn_name,
+                        "args": fn_args,
+                    },
+                )
+                handler = tool_map.get(fn_name)
+                if handler is None:
+                    result_text = f"Error: Unknown tool '{fn_name}'."
+                else:
+                    try:
+                        result_text = handler(**fn_args)
+                    except TypeError as exc:
+                        result_text = f"Error calling '{fn_name}': {exc}"
+                self._emit(
+                    on_event,
+                    {
+                        "type": "tool_result",
+                        "mode": self.active_mode,
+                        "tool": fn_name,
+                        "output": result_text,
+                    },
+                )
+                response_parts.append(
+                    types.Part.from_function_response(
+                        name=fn_name,
+                        response={"result": result_text},
+                    )
+                )
+
+            contents.append(types.Content(role="user", parts=response_parts))
+            if self._finished:
+                final_summary = self._finish_summary
+                break
+
+        return steps_used, total_tokens, final_summary, False
+
+    def _resolve_task_graph(
+        self,
+        prompt: str,
+        snapshot: WorkspaceSnapshot,
+        *,
+        task_graph: Optional[TaskGraph] = None,
+        use_planner: Optional[bool] = None,
+    ) -> Tuple[Optional[TaskGraph], bool]:
+        """Resolve explicit, persisted (resumed), or newly decomposed TaskGraph when applicable."""
+        if task_graph is not None:
+            task_graph.workspace_dir = self.workspace_dir
+            task_graph.prepare_for_resume()
+            task_graph.save()
+            return task_graph, False
+        if self.task_graph is not None:
+            self.task_graph.workspace_dir = self.workspace_dir
+            self.task_graph.prepare_for_resume()
+            self.task_graph.save()
+            return self.task_graph, False
+
+        effective = self.use_planner if use_planner is None else use_planner
+        if effective is False:
+            return None, False
+
+        if TaskGraph.exists(self.workspace_dir):
             try:
-                self._last_model_used = model_name
-                return client.models.generate_content(
-                    model=model_name,
-                    contents=contents,
-                    config=types.GenerateContentConfig(
-                        system_instruction=system_prompt,
-                        tools=tool_decls if tool_decls else None,
-                        automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-                        temperature=0.2,
-                        http_options=types.HttpOptions(retry_options=types.HttpRetryOptions(attempts=1)),
-                    ),
+                loaded = TaskGraph.load(self.workspace_dir)
+                if not loaded.is_complete():
+                    loaded.prepare_for_resume()
+                    loaded.save()
+                    return loaded, True
+            except Exception:
+                pass
+
+        plan_text = ""
+        plan_info = snapshot.artifacts.get("plan.md")
+        if plan_info and plan_info.exists and plan_info.path:
+            plan_text = (self.workspace_dir / plan_info.path).read_text(encoding="utf-8", errors="replace")
+
+        if effective is True or (effective is None and is_complex_request(prompt, plan_text)):
+            built = build_task_graph_for_prompt(prompt, self.workspace_dir, plan_text=plan_text)
+            built.save()
+            return built, False
+        return None, False
+
+    def _build_node_prompt(self, graph: TaskGraph, node: TaskNode) -> str:
+        targets_str = ", ".join(node.target_files) if node.target_files else "(determine from context)"
+        deps_str = ", ".join(node.depends_on) if node.depends_on else "none"
+        err_note = f"\nPrevious Attempt Error:\n{node.last_error}\n" if node.last_error else ""
+        return (
+            f"Execute Task `{node.id}` ({node.title}) in `{self.active_mode}` mode.\n"
+            f"Overall Goal: {graph.goal}\n"
+            f"Description: {node.description}\n"
+            f"Target Files: {targets_str}\n"
+            f"Dependencies Completed: {deps_str}\n"
+            f"Verification Command: {node.verification_cmd or 'none'}\n"
+            f"{err_note}"
+            "Complete this task node using the workspace tools and call `finish_turn` when ready."
+        )
+
+    def _execute_task_graph(
+        self,
+        graph: TaskGraph,
+        client: genai.Client,
+        system_prompt: str,
+        tool_map: Dict[str, Callable[..., str]],
+        tool_decls: List[types.Tool],
+        *,
+        on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Tuple[int, int, str, str, Optional[str]]:
+        """Execute TaskGraph nodes in topological order with checkpoints and failure replanning."""
+        if self.active_mode == "plan":
+            self.plan_approved = True
+            self._transition_mode("execute", reason="task_graph_planned", on_event=on_event)
+
+        steps_used = 0
+        total_tokens = 0
+        last_summary = ""
+        replans_used = 0
+        max_replans = max(2, len(graph.nodes) * 2)
+
+        while steps_used < self.max_steps:
+            if cancel_event is not None and cancel_event.is_set():
+                graph.prepare_for_resume()
+                graph.save()
+                return steps_used, total_tokens, "Cancelled by user.", "cancelled", None
+
+            node = graph.next_ready_node()
+            if node is None:
+                if graph.is_complete():
+                    return steps_used, total_tokens, last_summary or "All DAG tasks completed.", "completed", None
+                replan_candidates = [n for n in graph.nodes if graph.needs_replan(n.id)]
+                if replan_candidates and replans_used < max_replans:
+                    target = replan_candidates[0]
+                    replans_used += 1
+                    new_nodes = graph.replan_failed_subgraph(target.id)
+                    self._emit(
+                        on_event,
+                        {
+                            "type": "task_replanned",
+                            "failed_task_id": target.id,
+                            "new_task_ids": [n.id for n in new_nodes],
+                        },
+                    )
+                    continue
+                retry_candidates = [n for n in graph.nodes if n.status == "failed" and n.attempts < 2]
+                if retry_candidates:
+                    retry_candidates[0].status = "pending"
+                    graph.save()
+                    continue
+                return steps_used, total_tokens, last_summary or "Task graph blocked by failed tasks.", "failed", "task_graph_failed"
+
+            graph.mark_in_progress(node.id)
+            graph.save()
+            self._emit(
+                on_event,
+                {
+                    "type": "task_start",
+                    "task_id": node.id,
+                    "title": node.title,
+                    "attempts": node.attempts,
+                },
+            )
+
+            node_contents: List[types.Content] = [
+                types.Content(
+                    role="user",
+                    parts=[types.Part.from_text(text=self._build_node_prompt(graph, node))],
+                )
+            ]
+            remaining_budget = max(1, self.max_steps - steps_used)
+            try:
+                delta_steps, delta_tokens, node_summary, cancelled = self._run_react_turns(
+                    client,
+                    system_prompt,
+                    node_contents,
+                    tool_map,
+                    tool_decls,
+                    max_steps_budget=remaining_budget,
+                    on_event=on_event,
+                    cancel_event=cancel_event,
                 )
             except Exception as exc:
-                last_err = exc
-                msg = str(exc).lower()
-                if "404" in msg or "429" in msg or "503" in msg or "unavailable" in msg:
-                    continue
+                # Preserve prior completed checkpoints and reset interrupted node to pending for clean resume.
+                node.status = "pending"
+                node.last_error = str(exc)
+                graph.save()
                 raise
-        raise RuntimeError(f"AgenticSDLC Gemini call failed across models: {last_err}")
+
+            steps_used += delta_steps
+            total_tokens += delta_tokens
+            if node_summary:
+                last_summary = node_summary
+
+            if cancelled:
+                node.status = "pending"
+                graph.save()
+                return steps_used, total_tokens, "Cancelled by user.", "cancelled", None
+
+            if self._finish_status == "failed":
+                node_ok = False
+                err_msg = self._finish_summary or "Task reported failure."
+            elif node.verification_cmd:
+                node_ok, err_msg = self._run_verification_cmd(node.verification_cmd)
+            else:
+                node_ok, err_msg = True, ""
+
+            if node_ok:
+                graph.save()
+                commit_sha = self._checkpoint_task(node)
+                graph.mark_completed(node.id, checkpoint_commit=commit_sha)
+                graph.save()
+                self._emit(
+                    on_event,
+                    {
+                        "type": "task_completed",
+                        "task_id": node.id,
+                        "checkpoint_commit": commit_sha,
+                    },
+                )
+            else:
+                graph.mark_failed(node.id, error=err_msg)
+                graph.save()
+                self._emit(
+                    on_event,
+                    {
+                        "type": "task_failed",
+                        "task_id": node.id,
+                        "attempts": node.attempts,
+                        "error": err_msg,
+                    },
+                )
+                if graph.needs_replan(node.id):
+                    if replans_used < max_replans:
+                        replans_used += 1
+                        new_nodes = graph.replan_failed_subgraph(node.id)
+                        self._emit(
+                            on_event,
+                            {
+                                "type": "task_replanned",
+                                "failed_task_id": node.id,
+                                "new_task_ids": [n.id for n in new_nodes],
+                            },
+                        )
+                    else:
+                        return steps_used, total_tokens, err_msg or "Replan limit reached.", "failed", "max_replans_exceeded"
+                else:
+                    node.status = "pending"
+                    graph.save()
+
+        if graph.is_complete():
+            return steps_used, total_tokens, last_summary or "All DAG tasks completed.", "completed", None
+        graph.prepare_for_resume()
+        graph.save()
+        return steps_used, total_tokens, last_summary or "Max steps reached before completing TaskGraph.", "failed", "max_steps_exceeded"
 
     def run(
         self,
@@ -553,6 +927,8 @@ class AgenticSDLC:
         *,
         on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
         cancel_event: Optional[threading.Event] = None,
+        task_graph: Optional[TaskGraph] = None,
+        use_planner: Optional[bool] = None,
     ) -> AgenticRunResult:
         """Execute the non-linear agentic SDLC loop on `self.workspace_dir`."""
         self.workspace_dir.mkdir(parents=True, exist_ok=True)
@@ -563,6 +939,10 @@ class AgenticSDLC:
         self._consecutive_test_failures = 0
         self.changed_files = []
         self.last_impacted_tests = []
+        self._input_tokens = 0
+        self._output_tokens = 0
+        self._estimated_cost_usd = 0.0
+        self._subagent_traces = []
 
         snapshot = inspect_workspace_snapshot(self.workspace_dir)
         self.active_mode = self._determine_initial_mode(snapshot)
@@ -612,22 +992,63 @@ class AgenticSDLC:
         ]
 
         system_prompt = self._build_system_prompt(snapshot)
-        initial_msg = (
-            f"Mode: `{self.active_mode}` (plan_only={self.plan_only}).\n"
-            f"User Goal:\n{prompt.strip()}\n"
-        )
-        contents: List[types.Content] = [
-            types.Content(role="user", parts=[types.Part.from_text(text=initial_msg)])
-        ]
+        active_graph: Optional[TaskGraph] = None
+        if not self.plan_only:
+            active_graph, was_resumed = self._resolve_task_graph(
+                prompt,
+                snapshot,
+                task_graph=task_graph,
+                use_planner=use_planner,
+            )
+            if active_graph is not None:
+                self._emit(
+                    on_event,
+                    {
+                        "type": "task_graph_resumed" if was_resumed else "task_graph_created",
+                        "node_count": len(active_graph.nodes),
+                        "path": TASK_GRAPH_REL_PATH,
+                    },
+                )
 
         start_time = time.time()
         total_tokens = 0
         steps_used = 0
         final_summary = ""
+        graph_error: Optional[str] = None
+        forced_status: Optional[str] = None
 
         try:
-            for step in range(1, self.max_steps + 1):
-                if cancel_event is not None and cancel_event.is_set():
+            if active_graph is not None and not self.plan_only:
+                steps_used, total_tokens, final_summary, forced_status, graph_error = (
+                    self._execute_task_graph(
+                        active_graph,
+                        client,
+                        system_prompt,
+                        tool_map,
+                        tool_decls,
+                        on_event=on_event,
+                        cancel_event=cancel_event,
+                    )
+                )
+            else:
+                initial_msg = (
+                    f"Mode: `{self.active_mode}` (plan_only={self.plan_only}).\n"
+                    f"User Goal:\n{prompt.strip()}\n"
+                )
+                contents: List[types.Content] = [
+                    types.Content(role="user", parts=[types.Part.from_text(text=initial_msg)])
+                ]
+                steps_used, total_tokens, final_summary, cancelled = self._run_react_turns(
+                    client,
+                    system_prompt,
+                    contents,
+                    tool_map,
+                    tool_decls,
+                    max_steps_budget=self.max_steps,
+                    on_event=on_event,
+                    cancel_event=cancel_event,
+                )
+                if cancelled:
                     snap_after = inspect_workspace_snapshot(self.workspace_dir)
                     return AgenticRunResult(
                         success=False,
@@ -643,76 +1064,24 @@ class AgenticSDLC:
                         events=list(self._events),
                         snapshot=snap_after.to_dict(),
                     )
-
-                steps_used = step
-                response = self._call_gemini(client, system_prompt, contents, tool_decls)
-                usage = getattr(response, "usage_metadata", None)
-                if usage:
-                    total_tokens += getattr(usage, "total_token_count", 0) or 0
-
-                candidate = response.candidates[0] if response.candidates else None
-                if not candidate or not candidate.content:
-                    break
-                contents.append(candidate.content)
-
-                fn_calls = [
-                    p.function_call
-                    for p in (candidate.content.parts or [])
-                    if getattr(p, "function_call", None) is not None
-                ]
-
-                if not fn_calls:
-                    text_parts = [
-                        p.text for p in (candidate.content.parts or []) if getattr(p, "text", None)
-                    ]
-                    final_summary = "\n".join(text_parts).strip()
-                    break
-
-                response_parts: List[types.Part] = []
-                for fc in fn_calls:
-                    fn_name = fc.name
-                    fn_args = dict(fc.args) if fc.args else {}
-                    self._emit(
-                        on_event,
-                        {
-                            "type": "tool_call",
-                            "mode": self.active_mode,
-                            "tool": fn_name,
-                            "args": fn_args,
-                        },
-                    )
-                    handler = tool_map.get(fn_name)
-                    if handler is None:
-                        result_text = f"Error: Unknown tool '{fn_name}'."
-                    else:
-                        try:
-                            result_text = handler(**fn_args)
-                        except TypeError as exc:
-                            result_text = f"Error calling '{fn_name}': {exc}"
-                    self._emit(
-                        on_event,
-                        {
-                            "type": "tool_result",
-                            "mode": self.active_mode,
-                            "tool": fn_name,
-                            "output": result_text,
-                        },
-                    )
-                    response_parts.append(
-                        types.Part.from_function_response(
-                            name=fn_name,
-                            response={"result": result_text},
-                        )
-                    )
-
-                contents.append(types.Content(role="user", parts=response_parts))
-                if self._finished:
-                    final_summary = self._finish_summary
-                    break
-
         except Exception as exc:
             snap_err = inspect_workspace_snapshot(self.workspace_dir)
             self._emit(on_event, {"type": "agentic_error", "error": str(exc)})
+            err_trace = build_session_trace(
+                [
+                    {
+                        "agent_role": "AgenticSDLC",
+                        "model": self._last_model_used or "none",
+                        "steps": steps_used,
+                        "input_tokens": self._input_tokens,
+                        "output_tokens": self._output_tokens,
+                        "total_tokens": total_tokens,
+                        "estimated_cost_usd": round(self._estimated_cost_usd, 6),
+                        "duration_s": round(time.time() - start_time, 2),
+                    },
+                    *self._subagent_traces,
+                ]
+            )
             return AgenticRunResult(
                 success=False,
                 status="failed",
@@ -728,6 +1097,11 @@ class AgenticSDLC:
                 snapshot=snap_err.to_dict(),
                 error=str(exc),
                 model_used=self._last_model_used,
+                task_graph=active_graph.to_dict() if active_graph is not None else snap_err.task_graph,
+                input_tokens=self._input_tokens,
+                output_tokens=self._output_tokens,
+                estimated_cost_usd=round(self._estimated_cost_usd, 6),
+                trace=err_trace,
             )
 
         snap_final = inspect_workspace_snapshot(self.workspace_dir)
@@ -740,11 +1114,30 @@ class AgenticSDLC:
                     "snapshot": snap_final.to_dict(),
                 },
             )
+        elif forced_status is not None:
+            final_status = forced_status
         else:
             final_status = self._finish_status or "completed"
 
         if final_status == "completed":
             AgenticStateStore(self.workspace_dir).update(pending_prompt="")
+
+        elapsed_sec = round(time.time() - start_time, 2)
+        run_trace = build_session_trace(
+            [
+                {
+                    "agent_role": "AgenticSDLC",
+                    "model": self._last_model_used or "none",
+                    "steps": steps_used,
+                    "input_tokens": self._input_tokens,
+                    "output_tokens": self._output_tokens,
+                    "total_tokens": total_tokens,
+                    "estimated_cost_usd": round(self._estimated_cost_usd, 6),
+                    "duration_s": elapsed_sec,
+                },
+                *self._subagent_traces,
+            ]
+        )
 
         self._emit(
             on_event,
@@ -753,6 +1146,7 @@ class AgenticSDLC:
                 "status": final_status,
                 "mode": self.active_mode,
                 "steps_used": steps_used,
+                "trace": run_trace,
             },
         )
 
@@ -764,12 +1158,18 @@ class AgenticSDLC:
             summary=final_summary or "Agentic run completed.",
             steps_used=steps_used,
             total_tokens=total_tokens,
-            elapsed_sec=round(time.time() - start_time, 2),
+            elapsed_sec=elapsed_sec,
             artifacts_touched=list(self.changed_files),
             mode_history=list(self.mode_history),
             events=list(self._events),
             snapshot=snap_final.to_dict(),
+            error=graph_error,
             model_used=self._last_model_used,
+            task_graph=active_graph.to_dict() if active_graph is not None else snap_final.task_graph,
+            input_tokens=self._input_tokens,
+            output_tokens=self._output_tokens,
+            estimated_cost_usd=round(self._estimated_cost_usd, 6),
+            trace=run_trace,
         )
 
     def resume(
@@ -778,11 +1178,19 @@ class AgenticSDLC:
         *,
         on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
         cancel_event: Optional[threading.Event] = None,
+        task_graph: Optional[TaskGraph] = None,
+        use_planner: Optional[bool] = None,
     ) -> AgenticRunResult:
-        """Resume execution after `approve_plan()` using `prompt` or stored `pending_prompt`."""
+        """Resume execution after `approve_plan()` or after an interrupted TaskGraph."""
         stored = AgenticStateStore(self.workspace_dir).load()
         effective_prompt = (prompt or stored.get("pending_prompt") or "Execute approved plan.md").strip()
         self.requested_mode = "execute"
         self.plan_only = False
         self.active_mode = "execute"
-        return self.run(effective_prompt, on_event=on_event, cancel_event=cancel_event)
+        return self.run(
+            effective_prompt,
+            on_event=on_event,
+            cancel_event=cancel_event,
+            task_graph=task_graph,
+            use_planner=use_planner,
+        )

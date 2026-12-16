@@ -1,10 +1,11 @@
 import json
 import os
+import random
 import re
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from google import genai
 from google.genai import types
@@ -24,6 +25,108 @@ MODEL_CHAIN = (
     if _env_model
     else list(_DEFAULT_MODEL_CHAIN)
 )
+
+# Approximate USD rates per 1M tokens: (input_usd_per_1m, output_usd_per_1m)
+MODEL_PRICING_PER_1M: Dict[str, Tuple[float, float]] = {
+    "gemini-3.5-flash-lite": (0.075, 0.30),
+    "gemini-3.8-flash": (0.15, 0.60),
+    "gemini-3.5-flash": (0.15, 0.60),
+    "gemini-2.5-flash": (0.15, 0.60),
+    "gemini-2.5-pro": (1.25, 10.00),
+    "gemini-3.1-pro-preview": (1.25, 10.00),
+}
+_DEFAULT_PRICING_PER_1M: Tuple[float, float] = (0.15, 0.60)
+
+
+def estimate_cost_usd(
+    model: Optional[str],
+    input_tokens: int,
+    output_tokens: int,
+) -> float:
+    """Estimate USD inference cost from model name and input/output token counts."""
+    in_tok = max(0, int(input_tokens or 0))
+    out_tok = max(0, int(output_tokens or 0))
+    if in_tok == 0 and out_tok == 0:
+        return 0.0
+    model_key = (model or "").strip().lower()
+    rates = MODEL_PRICING_PER_1M.get(model_key)
+    if rates is None:
+        if "flash-lite" in model_key or "lite" in model_key:
+            rates = (0.075, 0.30)
+        elif "pro" in model_key:
+            rates = (1.25, 10.00)
+        else:
+            rates = _DEFAULT_PRICING_PER_1M
+    in_rate, out_rate = rates
+    return round((in_tok / 1_000_000.0) * in_rate + (out_tok / 1_000_000.0) * out_rate, 6)
+
+
+def extract_usage_tokens(usage: Any) -> Tuple[int, int, int]:
+    """Extract `(input_tokens, output_tokens, total_tokens)` from Gemini `usage_metadata`."""
+    if not usage:
+        return 0, 0, 0
+    in_tok = int(getattr(usage, "prompt_token_count", 0) or 0)
+    out_tok = int(getattr(usage, "candidates_token_count", 0) or 0)
+    tot_tok = int(getattr(usage, "total_token_count", 0) or 0)
+    if tot_tok > 0 and in_tok == 0 and out_tok == 0:
+        in_tok = tot_tok
+    if tot_tok == 0:
+        tot_tok = in_tok + out_tok
+    return in_tok, out_tok, tot_tok
+
+
+def build_session_trace(entries: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Aggregate per-agent trace entries into `{agents, totals}`."""
+    normalized: List[Dict[str, Any]] = []
+    tot_steps = 0
+    tot_in = 0
+    tot_out = 0
+    tot_tokens = 0
+    tot_cost = 0.0
+    tot_duration = 0.0
+
+    for item in entries:
+        in_tok = int(item.get("input_tokens") or 0)
+        out_tok = int(item.get("output_tokens") or 0)
+        all_tok = int(item.get("total_tokens") or (in_tok + out_tok))
+        model_name = str(item.get("model") or "none")
+        cost = item.get("estimated_cost_usd")
+        if cost is None:
+            cost = estimate_cost_usd(model_name, in_tok, out_tok)
+        cost_f = round(float(cost), 6)
+        steps = int(item.get("steps") or 0)
+        dur = round(float(item.get("duration_s") or 0.0), 2)
+
+        normalized.append(
+            {
+                "agent_role": str(item.get("agent_role") or "Agent"),
+                "model": model_name,
+                "steps": steps,
+                "input_tokens": in_tok,
+                "output_tokens": out_tok,
+                "total_tokens": all_tok,
+                "estimated_cost_usd": cost_f,
+                "duration_s": dur,
+            }
+        )
+        tot_steps += steps
+        tot_in += in_tok
+        tot_out += out_tok
+        tot_tokens += all_tok
+        tot_cost += cost_f
+        tot_duration += dur
+
+    return {
+        "agents": normalized,
+        "totals": {
+            "steps": tot_steps,
+            "input_tokens": tot_in,
+            "output_tokens": tot_out,
+            "total_tokens": tot_tokens,
+            "estimated_cost_usd": round(tot_cost, 6),
+            "duration_s": round(tot_duration, 2),
+        },
+    }
 
 # Map tool names to actual Python functions in tools.py
 TOOL_REGISTRY: Dict[str, Callable[..., Any]] = {
@@ -48,6 +151,24 @@ class AgentRunResult:
     artifacts_touched: List[str] = field(default_factory=list)
     error: Optional[str] = None
     model_used: Optional[str] = None
+    input_tokens: int = 0
+    output_tokens: int = 0
+    estimated_cost_usd: float = 0.0
+
+    def to_trace_dict(self) -> Dict[str, Any]:
+        in_tok = self.input_tokens or (self.total_tokens if self.output_tokens == 0 else 0)
+        return {
+            "agent_role": self.role,
+            "model": self.model_used or "none",
+            "steps": self.steps_used,
+            "input_tokens": in_tok,
+            "output_tokens": self.output_tokens,
+            "total_tokens": self.total_tokens or (in_tok + self.output_tokens),
+            "estimated_cost_usd": self.estimated_cost_usd
+            if self.estimated_cost_usd
+            else estimate_cost_usd(self.model_used, in_tok, self.output_tokens),
+            "duration_s": round(float(self.elapsed_sec or 0.0), 2),
+        }
 
 
 def _unittest_passed(output: str) -> bool:
@@ -141,6 +262,118 @@ def _trim_history(contents: List[types.Content], max_messages: int = 24) -> List
     return head + tail
 
 
+def _classify_gemini_error(exc: Exception) -> Tuple[bool, bool, bool, bool, bool]:
+    """Classify Gemini API errors as (not_found, timeout, unavailable, rate_limit, transient_http)."""
+    msg = str(exc)
+    lower_msg = msg.lower()
+    http_status = (
+        getattr(exc, "code", None)
+        or getattr(exc, "status_code", None)
+        or getattr(getattr(exc, "response", None), "status_code", None)
+    )
+    err_status = str(getattr(exc, "status", "") or "").upper()
+
+    is_model_not_found = (
+        http_status == 404
+        or bool(re.search(r"(?:^|\s|\[)404(?:\s|:|\.|\]|$)", msg))
+        or ("models/" in lower_msg and "not found" in lower_msg)
+    )
+    is_timeout = (
+        isinstance(exc, TimeoutError)
+        or type(exc).__name__
+        in ("ReadTimeout", "ConnectTimeout", "WriteTimeout", "PoolTimeout", "TimeoutException", "TimeoutError")
+        or "timed out" in lower_msg
+        or "readtimeout" in lower_msg
+    )
+    is_unavailable = (
+        http_status == 503
+        or "503" in msg
+        or err_status == "UNAVAILABLE"
+        or "unavailable" in lower_msg
+        or "high demand" in lower_msg
+    )
+    is_rate_limit = (
+        http_status == 429
+        or bool(re.search(r"(?:^|\s|\[)429(?:\s|:|\.|\]|$)", msg))
+        or err_status == "RESOURCE_EXHAUSTED"
+        or "resource_exhausted" in lower_msg
+        or "too many requests" in lower_msg
+    )
+    is_transient_http = (
+        http_status in (500, 502, 504)
+        or any(code in msg for code in ("500", "502", "504"))
+    )
+    return is_model_not_found, is_timeout, is_unavailable, is_rate_limit, is_transient_http
+
+
+def _compute_retry_delay(attempt: int, *, is_rate_limit: bool, is_unavailable: bool) -> float:
+    """Compute retry sleep delay: exponential backoff + jitter for 429, 2s for 503, bounded linear otherwise."""
+    if is_rate_limit:
+        base = min(8.0, 1.0 * (2 ** attempt))
+        return base + random.uniform(0.0, 0.25 * base)
+    if is_unavailable:
+        return 2.0
+    return min(2.0, 1.0 * (attempt + 1))
+
+
+def call_gemini_with_retry(
+    client: genai.Client,
+    *,
+    system_instruction: str,
+    contents: List[types.Content],
+    tool_config: Optional[List[types.Tool]] = None,
+    role: str = "Agent",
+    on_model_attempt: Optional[Callable[[str], None]] = None,
+    rate_limit_max_attempts: int = 4,
+    transient_max_attempts: int = 2,
+) -> Tuple[types.GenerateContentResponse, str]:
+    """Call Gemini across MODEL_CHAIN with exponential backoff + jitter on 429 RESOURCE_EXHAUSTED."""
+    last_err: Optional[Exception] = None
+    for model_name in MODEL_CHAIN:
+        attempt = 0
+        while True:
+            try:
+                if on_model_attempt is not None:
+                    on_model_attempt(model_name)
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=contents,
+                    config=types.GenerateContentConfig(
+                        system_instruction=system_instruction,
+                        tools=tool_config if tool_config else None,
+                        automatic_function_calling=types.AutomaticFunctionCallingConfig(
+                            disable=True
+                        ),
+                        temperature=0.2,
+                        http_options=types.HttpOptions(
+                            retry_options=types.HttpRetryOptions(attempts=1)
+                        ),
+                    ),
+                )
+                return response, model_name
+            except Exception as exc:
+                last_err = exc
+                is_not_found, is_timeout, is_unavailable, is_rate_limit, is_transient_http = (
+                    _classify_gemini_error(exc)
+                )
+                if is_not_found:
+                    break
+                if not (is_rate_limit or is_unavailable or is_timeout or is_transient_http):
+                    raise
+                max_attempts = rate_limit_max_attempts if is_rate_limit else transient_max_attempts
+                if attempt < max_attempts - 1:
+                    delay = _compute_retry_delay(
+                        attempt,
+                        is_rate_limit=is_rate_limit,
+                        is_unavailable=is_unavailable,
+                    )
+                    time.sleep(delay)
+                    attempt += 1
+                    continue
+                break
+    raise RuntimeError(f"[{role}] All models failed: {last_err}")
+
+
 class SpecializedAgent:
     """Bounded ReAct agent restricted to a role-specific subset of sandboxed tools."""
 
@@ -170,69 +403,15 @@ class SpecializedAgent:
         contents: List[types.Content],
         tool_config: List[types.Tool],
     ) -> types.GenerateContentResponse:
-        last_err: Optional[Exception] = None
-        max_attempts = 2
-        for model_name in MODEL_CHAIN:
-            for attempt in range(max_attempts):
-                try:
-                    self._last_model_used = model_name
-                    return client.models.generate_content(
-                        model=model_name,
-                        contents=contents,
-                        config=types.GenerateContentConfig(
-                            system_instruction=self.system_prompt,
-                            tools=tool_config if tool_config else None,
-                            automatic_function_calling=types.AutomaticFunctionCallingConfig(
-                                disable=True
-                            ),
-                            temperature=0.2,
-                            http_options=types.HttpOptions(
-                                retry_options=types.HttpRetryOptions(attempts=1)
-                            ),
-                        ),
-                    )
-                except Exception as exc:
-                    last_err = exc
-                    msg = str(exc)
-                    lower_msg = msg.lower()
-                    http_status = (
-                        getattr(exc, "code", None)
-                        or getattr(exc, "status_code", None)
-                        or getattr(getattr(exc, "response", None), "status_code", None)
-                    )
-                    err_status = str(getattr(exc, "status", "") or "").upper()
-                    is_model_not_found = (
-                        http_status == 404
-                        or bool(re.search(r"(?:^|\s|\[)404(?:\s|:|\.|\]|$)", msg))
-                        or ("models/" in lower_msg and "not found" in lower_msg)
-                    )
-                    if is_model_not_found:
-                        break
-                    is_timeout = (
-                        isinstance(exc, TimeoutError)
-                        or type(exc).__name__ in ("ReadTimeout", "ConnectTimeout", "WriteTimeout", "PoolTimeout", "TimeoutException", "TimeoutError")
-                        or "timed out" in lower_msg
-                        or "readtimeout" in lower_msg
-                    )
-                    is_unavailable = (
-                        http_status == 503
-                        or "503" in msg
-                        or err_status == "UNAVAILABLE"
-                        or "unavailable" in lower_msg
-                        or "high demand" in lower_msg
-                    )
-                    is_transient_status = (
-                        is_unavailable
-                        or http_status in (429, 500, 502, 504)
-                        or any(code in msg for code in ("429", "500", "502", "503", "504"))
-                    )
-                    if is_timeout or is_transient_status:
-                        if attempt < max_attempts - 1:
-                            time.sleep(2.0 if is_unavailable else min(2.0, 1.0 * (attempt + 1)))
-                            continue
-                        break
-                    raise
-        raise RuntimeError(f"[{self.role}] All models failed: {last_err}")
+        response, _model_name = call_gemini_with_retry(
+            client,
+            system_instruction=self.system_prompt,
+            contents=contents,
+            tool_config=tool_config,
+            role=self.role,
+            on_model_attempt=lambda m: setattr(self, "_last_model_used", m),
+        )
+        return response
 
     def run(
         self,
@@ -258,6 +437,9 @@ class SpecializedAgent:
 
         start_time = time.time()
         total_tokens = 0
+        input_tokens = 0
+        output_tokens = 0
+        total_cost_usd = 0.0
         artifacts_touched: List[str] = []
         recent_signatures: List[str] = []
         models_seen: List[str] = []
@@ -267,15 +449,33 @@ class SpecializedAgent:
             if on_event:
                 on_event({"role": self.role, **payload})
 
-        def _cancelled_result(steps: int) -> AgentRunResult:
+        def _build_result(
+            *,
+            success: bool,
+            summary: str,
+            steps: int,
+            error: Optional[str] = None,
+        ) -> AgentRunResult:
             return AgentRunResult(
                 role=self.role,
-                success=False,
-                summary=f"{self.role} cancelled by user.",
+                success=success,
+                summary=summary,
                 steps_used=steps,
                 total_tokens=total_tokens,
                 elapsed_sec=round(time.time() - start_time, 2),
                 artifacts_touched=sorted(set(artifacts_touched)),
+                error=error,
+                model_used=", ".join(dict.fromkeys(models_seen)) or None,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                estimated_cost_usd=round(total_cost_usd, 6),
+            )
+
+        def _cancelled_result(steps: int) -> AgentRunResult:
+            return _build_result(
+                success=False,
+                summary=f"{self.role} cancelled by user.",
+                steps=steps,
                 error="cancelled",
             )
 
@@ -290,21 +490,19 @@ class SpecializedAgent:
                 if getattr(self, "_last_model_used", None):
                     models_seen.append(self._last_model_used)
             except Exception as exc:
-                return AgentRunResult(
-                    role=self.role,
+                return _build_result(
                     success=False,
                     summary=f"{self.role} failed during model inference: {exc}",
-                    steps_used=step,
-                    total_tokens=total_tokens,
-                    elapsed_sec=round(time.time() - start_time, 2),
-                    artifacts_touched=artifacts_touched,
+                    steps=step,
                     error=str(exc),
-                    model_used=", ".join(dict.fromkeys(models_seen)) or None,
                 )
 
-            usage = getattr(response, "usage_metadata", None)
-            if usage:
-                total_tokens += getattr(usage, "total_token_count", 0) or 0
+            in_tok, out_tok, tot_tok = extract_usage_tokens(getattr(response, "usage_metadata", None))
+            input_tokens += in_tok
+            output_tokens += out_tok
+            total_tokens += tot_tok
+            step_model = getattr(self, "_last_model_used", None) or (models_seen[-1] if models_seen else None)
+            total_cost_usd += estimate_cost_usd(step_model, in_tok, out_tok)
 
             candidate = response.candidates[0] if response.candidates else None
             model_content = candidate.content if candidate else None
@@ -319,15 +517,10 @@ class SpecializedAgent:
                     p.text for p in model_content.parts if getattr(p, "text", None)
                 ).strip()
                 emit({"type": "agent_done", "step": step, "summary": final_text})
-                return AgentRunResult(
-                    role=self.role,
+                return _build_result(
                     success=True,
                     summary=final_text or f"{self.role} completed.",
-                    steps_used=step,
-                    total_tokens=total_tokens,
-                    elapsed_sec=round(time.time() - start_time, 2),
-                    artifacts_touched=sorted(set(artifacts_touched)),
-                    model_used=", ".join(dict.fromkeys(models_seen)) or None,
+                    steps=step,
                 )
 
             response_parts: List[types.Part] = []
@@ -395,15 +588,10 @@ class SpecializedAgent:
                                 "tool": fn_name,
                                 "output": trimmed_obs[:500],
                             })
-                            return AgentRunResult(
-                                role=self.role,
+                            return _build_result(
                                 success=True,
                                 summary=f"All unit tests passed after editing {fn_args['file_path']}.\n{auto_test}",
-                                steps_used=step,
-                                total_tokens=total_tokens,
-                                elapsed_sec=round(time.time() - start_time, 2),
-                                artifacts_touched=sorted(set(artifacts_touched)),
-                                model_used=", ".join(dict.fromkeys(models_seen)) or None,
+                                steps=step,
                             )
                         result_str += f"\n\n[Auto-Test Verification]\n{auto_test}"
                         if "ran 0 tests" in auto_test.lower() or "no tests ran" in auto_test.lower():
@@ -423,15 +611,10 @@ class SpecializedAgent:
                         "tool": fn_name,
                         "output": trimmed_obs[:500],
                     })
-                    return AgentRunResult(
-                        role=self.role,
+                    return _build_result(
                         success=True,
                         summary=f"All unit tests passed.\n{result_str}",
-                        steps_used=step,
-                        total_tokens=total_tokens,
-                        elapsed_sec=round(time.time() - start_time, 2),
-                        artifacts_touched=sorted(set(artifacts_touched)),
-                        model_used=", ".join(dict.fromkeys(models_seen)) or None,
+                        steps=step,
                     )
 
                 trimmed_obs = _truncate_output(result_str)
@@ -451,14 +634,9 @@ class SpecializedAgent:
 
             contents.append(types.Content(role="user", parts=response_parts))
 
-        return AgentRunResult(
-            role=self.role,
+        return _build_result(
             success=False,
             summary=f"{self.role} reached max_steps ({self.max_steps}) without finishing.",
-            steps_used=self.max_steps,
-            total_tokens=total_tokens,
-            elapsed_sec=round(time.time() - start_time, 2),
-            artifacts_touched=sorted(set(artifacts_touched)),
+            steps=self.max_steps,
             error="max_steps_exceeded",
-            model_used=", ".join(dict.fromkeys(models_seen)) or None,
         )

@@ -158,6 +158,16 @@ export async function fetchKnowledgeGraph() {
   return data;
 }
 
+export async function fetchKnowledgeGraphBlastRadius(filePath) {
+  const qs = `?file=${encodeURIComponent(filePath || '')}`;
+  const res = await apiFetch(`/api/workspace/knowledge-graph/blast-radius${qs}`);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error((data && data.detail) || `Failed to load blast radius (HTTP ${res.status})`);
+  }
+  return data;
+}
+
 export async function runAgenticLoop(payload) {
   const res = await apiFetch('/api/agentic/run', {
     method: 'POST',
@@ -180,6 +190,41 @@ export async function approveAgenticPlan(payload = {}) {
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error((data && data.detail) || `Approve plan failed (HTTP ${res.status})`);
+  }
+  return data;
+}
+
+export async function rewindWorkspace(payload = {}) {
+  const res = await apiFetch('/api/workspace/rewind', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload || {})
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error((data && data.detail) || `Rewind failed (HTTP ${res.status})`);
+  }
+  return data;
+}
+
+export async function runSlashCommand(command, maxSteps = 24) {
+  const res = await apiFetch('/api/slash', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ command, max_steps: maxSteps })
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error((data && data.detail) || `Slash command failed (HTTP ${res.status})`);
+  }
+  return data;
+}
+
+export async function fetchFactoryTrace(sessionId) {
+  const res = await apiFetch(`/api/factory/trace/${encodeURIComponent(sessionId)}`);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error((data && data.detail) || `Failed to load session trace (HTTP ${res.status})`);
   }
   return data;
 }

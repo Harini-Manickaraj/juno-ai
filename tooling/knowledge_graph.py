@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -31,9 +32,14 @@ REQUIREMENT_DOC_PATHS = (
     ".factory/spec.md",
 )
 KNOWLEDGE_GRAPH_REL_PATH = ".factory/knowledge_graph.json"
+JUNO_KNOWLEDGE_GRAPH_REL_PATH = ".juno/knowledge_graph.json"
 
 NODE_KINDS = ("file", "class", "function", "test_case", "requirement")
 EDGE_TYPES = ("DEFINES", "IMPORTS", "CALLS", "TESTS", "TRACES_TO")
+
+
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
 
 
 def _is_test_filename(rel_posix: str) -> bool:
@@ -97,6 +103,7 @@ class CodeKnowledgeGraph:
         )
         self.nodes: Dict[str, Dict[str, Any]] = {}
         self.edges: List[Dict[str, str]] = []
+        self.file_hashes: Dict[str, str] = {}
         self._edge_keys: Set[Tuple[str, str, str]] = set()
         self._outgoing: Dict[str, List[Dict[str, str]]] = {}
         self._incoming: Dict[str, List[Dict[str, str]]] = {}
@@ -105,9 +112,14 @@ class CodeKnowledgeGraph:
     def storage_path(self) -> Path:
         return self.workspace_dir / KNOWLEDGE_GRAPH_REL_PATH
 
+    @property
+    def juno_storage_path(self) -> Path:
+        return self.workspace_dir / JUNO_KNOWLEDGE_GRAPH_REL_PATH
+
     def clear(self) -> None:
         self.nodes.clear()
         self.edges.clear()
+        self.file_hashes.clear()
         self._edge_keys.clear()
         self._outgoing.clear()
         self._incoming.clear()
@@ -203,6 +215,7 @@ class CodeKnowledgeGraph:
         file_req_mentions: Dict[str, Set[str]] = {}
 
         for rel, source in py_files.items():
+            self.file_hashes[rel] = _sha256_text(source)
             is_test = _is_test_filename(rel)
             self.add_node(
                 f"file:{rel}",
@@ -219,6 +232,10 @@ class CodeKnowledgeGraph:
                 continue
             parsed_trees[rel] = tree
             symbol_index[rel] = self._extract_file_symbols(rel, tree, is_test=is_test)
+
+        for req_rel in REQUIREMENT_DOC_PATHS:
+            if req_rel in norm_files:
+                self.file_hashes[req_rel] = _sha256_text(norm_files[req_rel])
 
         # 3. Extract IMPORTS, CALLS, TESTS, and TRACES_TO edges
         import_tables: Dict[str, Dict[str, Tuple[str, Optional[str]]]] = {}
@@ -922,37 +939,469 @@ class CodeKnowledgeGraph:
             "remaining_symbols": remaining_symbols,
         }
 
+    def _rebuild_edge_indices(self) -> None:
+        """Prune dangling edges and rebuild `_edge_keys`, `_outgoing`, and `_incoming`."""
+        valid_edges: List[Dict[str, str]] = []
+        edge_keys: Set[Tuple[str, str, str]] = set()
+        outgoing: Dict[str, List[Dict[str, str]]] = {}
+        incoming: Dict[str, List[Dict[str, str]]] = {}
+        for edge in self.edges:
+            src = edge.get("source", "")
+            dst = edge.get("target", "")
+            etype = edge.get("type", "")
+            if src not in self.nodes or dst not in self.nodes or not etype:
+                continue
+            key = (src, dst, etype)
+            if key in edge_keys:
+                continue
+            edge_keys.add(key)
+            clean_edge = {"source": src, "target": dst, "type": etype}
+            valid_edges.append(clean_edge)
+            outgoing.setdefault(src, []).append(clean_edge)
+            incoming.setdefault(dst, []).append(clean_edge)
+        self.edges = valid_edges
+        self._edge_keys = edge_keys
+        self._outgoing = outgoing
+        self._incoming = incoming
+
+    def _scan_workspace_py_and_reqs(self) -> Tuple[Dict[str, Path], Dict[str, Path]]:
+        """Return `(py_files_by_rel, req_docs_by_rel)` present in `self.workspace_dir`."""
+        py_map: Dict[str, Path] = {}
+        req_map: Dict[str, Path] = {}
+        if not self.workspace_dir.is_dir():
+            return py_map, req_map
+        for root, dirs, filenames in os.walk(self.workspace_dir):
+            root_path = Path(root)
+            dirs[:] = sorted(
+                d
+                for d in dirs
+                if d not in IGNORED_DIRS
+                and not (root_path / d).is_symlink()
+                and not _is_env_name(d)
+            )
+            for fname in sorted(filenames):
+                fpath = root_path / fname
+                if fpath.is_symlink() or _is_env_name(fname):
+                    continue
+                rel = fpath.relative_to(self.workspace_dir).as_posix()
+                if fname.endswith(".py") and not rel.startswith(".factory/"):
+                    py_map[rel] = fpath
+                elif rel in REQUIREMENT_DOC_PATHS:
+                    req_map[rel] = fpath
+        return py_map, req_map
+
+    @staticmethod
+    def _read_utf8_if_text(fpath: Path) -> Optional[str]:
+        try:
+            raw = fpath.read_bytes()
+        except OSError:
+            return None
+        if b"\x00" in raw[:1024]:
+            return None
+        return raw.decode("utf-8", errors="replace")
+
+    def _build_symbol_index_from_nodes(self) -> Dict[str, Dict[str, str]]:
+        symbol_index: Dict[str, Dict[str, str]] = {}
+        for nid, attrs in self.nodes.items():
+            kind = attrs.get("kind")
+            path = attrs.get("path")
+            if kind in {"class", "function", "test_case"} and path:
+                qual = attrs.get("qualname") or attrs.get("name")
+                if qual:
+                    symbol_index.setdefault(path, {})[qual] = nid
+        return symbol_index
+
+    def _load_persisted_into_self(self) -> bool:
+        for candidate in (self.storage_path, self.juno_storage_path):
+            if not candidate.is_file():
+                continue
+            try:
+                data = json.loads(candidate.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            self.clear()
+            raw_hashes = data.get("file_hashes")
+            if isinstance(raw_hashes, dict):
+                self.file_hashes = {
+                    _normalize_rel_path(k): str(v)
+                    for k, v in raw_hashes.items()
+                    if isinstance(k, str) and isinstance(v, str) and _normalize_rel_path(k)
+                }
+            for node in data.get("nodes", []):
+                nid = node.get("id")
+                if nid:
+                    self.add_node(nid, **{k: v for k, v in node.items() if k != "id"})
+            for edge in data.get("edges", []):
+                src, dst, etype = edge.get("source"), edge.get("target"), edge.get("type")
+                if src and dst and etype:
+                    self.add_edge(src, dst, etype)
+            return True
+        return False
+
+    def update_incremental(
+        self,
+        changed_files: Optional[List[str]] = None,
+        *,
+        persist: bool = True,
+    ) -> "CodeKnowledgeGraph":
+        """Re-parse only added/modified `.py` files and prune deleted files using SHA-256 hashes."""
+        if not self.nodes and not self.file_hashes:
+            if not self._load_persisted_into_self():
+                return self.build(persist=persist)
+
+        dirty_py: Dict[str, Tuple[str, str]] = {}
+        deleted_py: Set[str] = set()
+        reqs_changed = False
+
+        if changed_files is None:
+            disk_py, disk_reqs = self._scan_workspace_py_and_reqs()
+            known_py = {
+                rel for rel in self.file_hashes if rel.endswith(".py")
+            } | {
+                attrs["path"]
+                for attrs in self.nodes.values()
+                if attrs.get("kind") == "file" and attrs.get("path", "").endswith(".py")
+            }
+            deleted_py = {rel for rel in known_py if rel not in disk_py}
+            for rel, fpath in disk_py.items():
+                text = self._read_utf8_if_text(fpath)
+                if text is None:
+                    continue
+                sha = _sha256_text(text)
+                if self.file_hashes.get(rel) != sha or f"file:{rel}" not in self.nodes:
+                    dirty_py[rel] = (text, sha)
+
+            known_reqs = {rel for rel in self.file_hashes if rel in REQUIREMENT_DOC_PATHS}
+            if known_reqs != set(disk_reqs.keys()):
+                reqs_changed = True
+            else:
+                for rel, fpath in disk_reqs.items():
+                    text = self._read_utf8_if_text(fpath)
+                    if text is not None and self.file_hashes.get(rel) != _sha256_text(text):
+                        reqs_changed = True
+                        break
+        else:
+            for raw_path in changed_files:
+                rel = _normalize_rel_path(raw_path)
+                if not rel:
+                    continue
+                if rel in REQUIREMENT_DOC_PATHS:
+                    reqs_changed = True
+                    continue
+                if not rel.endswith(".py") or rel.startswith(".factory/"):
+                    continue
+                if any(part in IGNORED_DIRS or _is_env_name(part) for part in Path(rel).parts):
+                    continue
+                fpath = self.workspace_dir / rel
+                if not fpath.is_file() or fpath.is_symlink():
+                    if rel in self.file_hashes or f"file:{rel}" in self.nodes:
+                        deleted_py.add(rel)
+                    continue
+                text = self._read_utf8_if_text(fpath)
+                if text is None:
+                    continue
+                sha = _sha256_text(text)
+                if self.file_hashes.get(rel) != sha or f"file:{rel}" not in self.nodes:
+                    dirty_py[rel] = (text, sha)
+
+        if not dirty_py and not deleted_py and not reqs_changed:
+            if persist and not self.storage_path.is_file():
+                self.save()
+            return self
+
+        if reqs_changed:
+            return self.build(persist=persist)
+
+        if deleted_py:
+            deleted_node_ids = {
+                nid
+                for nid, attrs in self.nodes.items()
+                if attrs.get("kind") != "requirement" and attrs.get("path") in deleted_py
+            }
+            for nid in deleted_node_ids:
+                self.nodes.pop(nid, None)
+            for rel in deleted_py:
+                self.file_hashes.pop(rel, None)
+            self.edges = [
+                e
+                for e in self.edges
+                if e.get("source") not in deleted_node_ids and e.get("target") not in deleted_node_ids
+            ]
+
+        dirty_paths = set(dirty_py.keys())
+        if dirty_paths:
+            dirty_node_ids = {
+                nid
+                for nid, attrs in self.nodes.items()
+                if attrs.get("kind") != "requirement" and attrs.get("path") in dirty_paths
+            }
+            for nid in dirty_node_ids:
+                self.nodes.pop(nid, None)
+            # Drop only outgoing edges from modified files; incoming edges to surviving
+            # symbol IDs remain intact and dangling edges are pruned in _rebuild_edge_indices().
+            self.edges = [
+                e
+                for e in self.edges
+                if e.get("source") not in dirty_node_ids
+            ]
+
+        # Sync _edge_keys/_outgoing/_incoming before re-extracting dirty files so add_edge
+        # never skips re-creating DEFINES/IMPORTS/CALLS edges that were removed from self.edges.
+        self._edge_keys = {
+            (e["source"], e["target"], e["type"])
+            for e in self.edges
+            if e.get("source") and e.get("target") and e.get("type")
+        }
+
+        parsed_trees: Dict[str, ast.Module] = {}
+        file_req_mentions: Dict[str, Set[str]] = {}
+        py_sources: Dict[str, str] = {}
+        for rel, (source, sha) in dirty_py.items():
+            self.file_hashes[rel] = sha
+            py_sources[rel] = source
+            is_test = _is_test_filename(rel)
+            self.add_node(
+                f"file:{rel}",
+                kind="file",
+                name=Path(rel).name,
+                path=rel,
+                is_test=is_test,
+                lines=len(source.splitlines()),
+            )
+            file_req_mentions[rel] = set(REQ_MARKER_RE.findall(source))
+            try:
+                tree = ast.parse(source, filename=rel)
+            except SyntaxError:
+                continue
+            parsed_trees[rel] = tree
+            self._extract_file_symbols(rel, tree, is_test=is_test)
+
+        if parsed_trees:
+            all_py_paths = [
+                attrs["path"]
+                for attrs in self.nodes.values()
+                if attrs.get("kind") == "file" and attrs.get("path", "").endswith(".py")
+            ]
+            module_map = self._build_module_index(all_py_paths)
+            symbol_index = self._build_symbol_index_from_nodes()
+            import_tables: Dict[str, Dict[str, Tuple[str, Optional[str]]]] = {}
+            for rel, tree in parsed_trees.items():
+                import_tables[rel] = self._extract_imports(rel, tree, module_map, symbol_index)
+            for rel, tree in parsed_trees.items():
+                self._extract_calls_and_tests(
+                    rel=rel,
+                    tree=tree,
+                    is_test=_is_test_filename(rel),
+                    imports=import_tables.get(rel, {}),
+                    symbol_index=symbol_index,
+                )
+            self._extract_requirement_traces({}, py_sources, parsed_trees, file_req_mentions)
+
+        self._rebuild_edge_indices()
+        if persist:
+            self.save()
+        return self
+
+    def get_requirement_traceability(
+        self,
+        req_ids: Optional[Iterable[str]] = None,
+    ) -> List[Dict[str, Any]]:
+        """Return structured Requirement -> Code -> Test traceability records."""
+        filter_set = {r for r in req_ids} if req_ids is not None else None
+        records: List[Dict[str, Any]] = []
+        req_nodes = sorted(
+            (
+                (nid, attrs)
+                for nid, attrs in self.nodes.items()
+                if attrs.get("kind") == "requirement"
+                and (filter_set is None or attrs.get("name") in filter_set or nid in filter_set)
+            ),
+            key=lambda item: item[1].get("name", item[0]),
+        )
+        for req_nid, req_attrs in req_nodes:
+            implementing_symbols: List[str] = []
+            implementing_files: Set[str] = set()
+            covering_tests: List[str] = []
+            covering_test_files: Set[str] = set()
+
+            for edge in self._incoming.get(req_nid, []):
+                if edge["type"] != "TRACES_TO":
+                    continue
+                src_node = self.nodes.get(edge["source"])
+                if not src_node:
+                    continue
+                kind = src_node.get("kind")
+                path = src_node.get("path", "")
+                if kind == "test_case" or (kind == "file" and src_node.get("is_test")):
+                    label = (
+                        f"{path}::{src_node.get('qualname') or src_node.get('name')}"
+                        if kind == "test_case"
+                        else path
+                    )
+                    if label not in covering_tests:
+                        covering_tests.append(label)
+                    if path:
+                        covering_test_files.add(path)
+                elif kind in {"class", "function"}:
+                    label = f"{path}::{src_node.get('qualname') or src_node.get('name')}"
+                    if label not in implementing_symbols:
+                        implementing_symbols.append(label)
+                    if path:
+                        implementing_files.add(path)
+                elif kind == "file" and path:
+                    implementing_files.add(path)
+
+            # Also discover covering tests via TESTS edges targeting implementing symbols/files
+            impl_node_ids = {
+                edge["source"]
+                for edge in self._incoming.get(req_nid, [])
+                if edge["type"] == "TRACES_TO"
+                and self.nodes.get(edge["source"], {}).get("kind") in {"class", "function", "file"}
+                and not self.nodes.get(edge["source"], {}).get("is_test")
+            }
+            for impl_nid in impl_node_ids:
+                for t_edge in self._incoming.get(impl_nid, []):
+                    if t_edge["type"] != "TESTS":
+                        continue
+                    tnode = self.nodes.get(t_edge["source"])
+                    if not tnode:
+                        continue
+                    tpath = tnode.get("path", "")
+                    if tnode.get("kind") == "test_case":
+                        tlabel = f"{tpath}::{tnode.get('qualname') or tnode.get('name')}"
+                        if tlabel not in covering_tests:
+                            covering_tests.append(tlabel)
+                    if tpath:
+                        covering_test_files.add(tpath)
+
+            records.append(
+                {
+                    "id": req_attrs.get("name", req_nid),
+                    "source_doc": req_attrs.get("path", ""),
+                    "lineno": req_attrs.get("lineno"),
+                    "text": req_attrs.get("text", ""),
+                    "implementing_files": sorted(implementing_files),
+                    "implementing_symbols": sorted(implementing_symbols),
+                    "covering_tests": sorted(covering_tests),
+                    "covering_test_files": sorted(covering_test_files),
+                    "covered": bool(covering_tests or covering_test_files),
+                }
+            )
+        return records
+
+    def get_blast_radius(self, target_file: str) -> Dict[str, Any]:
+        """Compute defined symbols, direct/transitive dependents, impacted tests, and REQ-* links for `target_file`."""
+        norm_rel = _normalize_rel_path(target_file)
+        file_node_id = f"file:{norm_rel}"
+        file_exists = file_node_id in self.nodes
+
+        defined_symbols: List[Dict[str, Any]] = []
+        seed_nodes: Set[str] = set()
+        if file_exists:
+            seed_nodes.add(file_node_id)
+            for nid, attrs in sorted(
+                self.nodes.items(),
+                key=lambda item: (item[1].get("lineno") or 0, item[0]),
+            ):
+                if attrs.get("path") == norm_rel and attrs.get("kind") in {"class", "function", "test_case"}:
+                    seed_nodes.add(nid)
+                    defined_symbols.append(
+                        {
+                            "id": nid,
+                            "kind": attrs["kind"],
+                            "name": attrs.get("name", ""),
+                            "qualname": attrs.get("qualname") or attrs.get("name", ""),
+                            "lineno": attrs.get("lineno"),
+                            "signature": attrs.get("signature", ""),
+                        }
+                    )
+
+        direct_dependents: Set[str] = set()
+        for seed in seed_nodes:
+            for edge in self._incoming.get(seed, []):
+                if edge["type"] not in {"IMPORTS", "CALLS", "TESTS"}:
+                    continue
+                src_node = self.nodes.get(edge["source"], {})
+                src_path = src_node.get("path", "")
+                if src_path and src_path != norm_rel:
+                    direct_dependents.add(src_path)
+
+        transitive_dependents: Set[str] = set(direct_dependents)
+        visited: Set[str] = set(seed_nodes)
+        queue: List[str] = list(seed_nodes)
+        while queue:
+            curr = queue.pop(0)
+            curr_node = self.nodes.get(curr, {})
+            curr_path = curr_node.get("path", "")
+            if curr_path and curr_path != norm_rel:
+                transitive_dependents.add(curr_path)
+                # Expand from a reached symbol to its container file so upstream IMPORTS are traversed too
+                container_id = f"file:{curr_path}"
+                if container_id in self.nodes and container_id not in visited:
+                    visited.add(container_id)
+                    queue.append(container_id)
+
+            for edge in self._incoming.get(curr, []):
+                etype = edge["type"]
+                src = edge["source"]
+                if etype in {"IMPORTS", "CALLS", "TESTS"} and src not in visited:
+                    visited.add(src)
+                    queue.append(src)
+                elif etype == "DEFINES" and curr_node.get("kind") in {"class", "function", "test_case"}:
+                    if src not in visited:
+                        visited.add(src)
+                        queue.append(src)
+
+        impacted_test_files = self.impacted_tests([norm_rel])
+        impacted_test_cases = self.impacted_tests([norm_rel], include_cases=True)
+
+        linked_req_ids: Set[str] = set()
+        for seed in seed_nodes:
+            for edge in self._outgoing.get(seed, []):
+                if edge["type"] == "TRACES_TO":
+                    req_node = self.nodes.get(edge["target"], {})
+                    if req_node.get("kind") == "requirement":
+                        linked_req_ids.add(req_node.get("name", edge["target"]))
+        linked_requirements = (
+            self.get_requirement_traceability(linked_req_ids) if linked_req_ids else []
+        )
+
+        return {
+            "target_file": norm_rel,
+            "exists": file_exists,
+            "defined_symbols": defined_symbols,
+            "direct_dependents": sorted(direct_dependents),
+            "transitive_dependents": sorted(transitive_dependents),
+            "impacted_tests": impacted_test_files,
+            "impacted_test_cases": impacted_test_cases,
+            "linked_requirements": linked_requirements,
+        }
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             "workspace": str(self.workspace_dir),
             "stats": self.summary_stats(),
+            "file_hashes": dict(sorted(self.file_hashes.items())),
             "nodes": [self.nodes[k] for k in sorted(self.nodes)],
             "edges": list(self.edges),
         }
 
     def save(self, output_path: Optional[Path] = None) -> Path:
-        """Persist the knowledge graph JSON to `.factory/knowledge_graph.json`."""
+        """Persist the knowledge graph JSON to `.factory/knowledge_graph.json` and `.juno/knowledge_graph.json`."""
+        payload_text = json.dumps(self.to_dict(), indent=2) + "\n"
         target = output_path or self.storage_path
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(json.dumps(self.to_dict(), indent=2) + "\n", encoding="utf-8")
+        target.write_text(payload_text, encoding="utf-8")
+        if output_path is None:
+            juno_target = self.juno_storage_path
+            juno_target.parent.mkdir(parents=True, exist_ok=True)
+            juno_target.write_text(payload_text, encoding="utf-8")
         return target
 
     @classmethod
     def load(cls, workspace_dir: Optional[Path | str] = None) -> "CodeKnowledgeGraph":
-        """Load persisted `.factory/knowledge_graph.json`, or build if missing."""
+        """Load persisted Knowledge Graph JSON, or build if missing."""
         graph = cls(workspace_dir=workspace_dir)
-        if not graph.storage_path.is_file():
-            return graph.build(persist=False)
-        try:
-            data = json.loads(graph.storage_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return graph.build(persist=False)
-        for node in data.get("nodes", []):
-            nid = node.get("id")
-            if nid:
-                graph.add_node(nid, **{k: v for k, v in node.items() if k != "id"})
-        for edge in data.get("edges", []):
-            src, dst, etype = edge.get("source"), edge.get("target"), edge.get("type")
-            if src and dst and etype:
-                graph.add_edge(src, dst, etype)
-        return graph
+        if graph._load_persisted_into_self():
+            return graph
+        return graph.build(persist=False)

@@ -6,9 +6,12 @@ import {
   exportWorkspaceBranch,
   fetchAgenticState,
   fetchKnowledgeGraph,
+  fetchKnowledgeGraphBlastRadius,
   getSessionToken,
   pickNativeWorkspaceFolder,
+  rewindWorkspace,
   runAgenticLoop,
+  runSlashCommand,
   selectWorkspaceFolder
 } from './js/api.js';
 import {
@@ -51,6 +54,14 @@ import { createTerminalController } from './js/terminal.js';
 export { highlightCode } from './js/highlight.js';
 export { getToolDisplayMeta, makeToolSvg, summarizeToolArgs } from './js/tool_meta.js';
 export { parseUnittestSummary } from './js/unittest_parser.js';
+
+const SLASH_COMMANDS = [
+  { cmd: '/plan', usage: '/plan <goal>', desc: 'Run Agentic SDLC in Plan Mode only (plan_only=True)', mutating: true },
+  { cmd: '/test', usage: '/test [file]', desc: 'Run targeted impacted_tests or full unittest suite', mutating: true },
+  { cmd: '/blast-radius', usage: '/blast-radius <file>', desc: 'Open KG & Blast-Radius modal for <file>', mutating: false },
+  { cmd: '/rewind', usage: '/rewind [task_id]', desc: 'Rewind workspace to task checkpoint (or latest)', mutating: true },
+  { cmd: '/help', usage: '/help', desc: 'List available slash commands in the activity feed', mutating: false }
+];
 
 const ALLOWED_SAVE_EXTENSIONS = new Set(['.py', '.html', '.css', '.js', '.md', '.json', '.csv', '.txt']);
 const EXAMPLES = [
@@ -574,6 +585,359 @@ async function handleSelectWorkspaceFolder(pathOverride = null) {
   }
 }
 
+function renderKgSummaryCounts(stats) {
+  const container = $('kgSummaryCounts');
+  if (!container) return;
+  container.innerHTML = '';
+  const byKind = (stats && stats.nodes_by_kind) || {};
+  const items = [
+    { label: 'Files', count: byKind.file || 0 },
+    { label: 'Classes', count: byKind.class || 0 },
+    { label: 'Functions', count: byKind.function || 0 },
+    { label: 'Tests', count: byKind.test_case || 0 },
+    { label: 'Requirements', count: byKind.requirement || 0 }
+  ];
+  items.forEach(({ label, count }) => {
+    const chip = document.createElement('span');
+    chip.className = 'kg-stat-chip';
+    chip.textContent = `${label}: ${count}`;
+    container.appendChild(chip);
+  });
+}
+
+function appendKgListBlock(parent, title, items, emptyLabel = 'None') {
+  const block = document.createElement('div');
+  block.className = 'kg-blast-block';
+  const heading = document.createElement('div');
+  heading.className = 'kg-blast-label';
+  heading.textContent = `${title} (${items.length})`;
+  block.appendChild(heading);
+
+  if (items.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'kg-empty-note';
+    empty.textContent = emptyLabel;
+    block.appendChild(empty);
+  } else {
+    const list = document.createElement('div');
+    list.className = 'kg-chip-list';
+    items.forEach((item) => {
+      const span = document.createElement('span');
+      span.className = 'kg-item-chip';
+      span.textContent = item;
+      list.appendChild(span);
+    });
+    block.appendChild(list);
+  }
+  parent.appendChild(block);
+}
+
+function renderKgTraceability(records) {
+  const container = $('kgTraceabilityView');
+  if (!container) return;
+  container.innerHTML = '';
+  const rows = Array.isArray(records) ? records : [];
+  if (rows.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'kg-empty-note';
+    empty.textContent = 'No REQ-* markers indexed in workspace requirement artifacts.';
+    container.appendChild(empty);
+    return;
+  }
+  rows.forEach((rec) => {
+    const card = document.createElement('div');
+    card.className = 'kg-trace-row' + (rec.covered ? ' covered' : ' uncovered');
+
+    const head = document.createElement('div');
+    head.className = 'kg-trace-head';
+    const reqBadge = document.createElement('span');
+    reqBadge.className = 'kg-req-id';
+    reqBadge.textContent = rec.id || '';
+    const statusBadge = document.createElement('span');
+    statusBadge.className = 'kg-trace-status ' + (rec.covered ? 'ok' : 'warn');
+    statusBadge.textContent = rec.covered ? 'Covered' : 'Uncovered';
+    head.appendChild(reqBadge);
+    head.appendChild(statusBadge);
+    card.appendChild(head);
+
+    if (rec.text) {
+      const desc = document.createElement('div');
+      desc.className = 'kg-trace-desc';
+      desc.textContent = rec.text;
+      card.appendChild(desc);
+    }
+
+    const codeItems = (rec.implementing_symbols && rec.implementing_symbols.length)
+      ? rec.implementing_symbols
+      : (rec.implementing_files || []);
+    const testItems = (rec.covering_tests && rec.covering_tests.length)
+      ? rec.covering_tests
+      : (rec.covering_test_files || []);
+
+    const chain = document.createElement('div');
+    chain.className = 'kg-trace-chain';
+    chain.textContent =
+      `Code: ${codeItems.length ? codeItems.join(', ') : '(unlinked)'} \u2192 ` +
+      `Tests: ${testItems.length ? testItems.join(', ') : '(none)'}`;
+    card.appendChild(chain);
+    container.appendChild(card);
+  });
+}
+
+async function loadKgBlastRadius(filePath) {
+  const view = $('kgBlastRadiusView');
+  if (!view) return;
+  if (!filePath) {
+    view.textContent = 'No Python files found in workspace.';
+    return;
+  }
+  view.textContent = `Analyzing ${filePath}\u2026`;
+  try {
+    const data = await fetchKnowledgeGraphBlastRadius(filePath);
+    view.innerHTML = '';
+    const symNames = (data.defined_symbols || []).map(
+      (s) => s.signature || s.qualname || s.name || s.id
+    );
+    appendKgListBlock(view, 'Defined Symbols', symNames);
+    appendKgListBlock(view, 'Direct Dependents', data.direct_dependents || []);
+    appendKgListBlock(view, 'Transitive Dependents', data.transitive_dependents || []);
+    appendKgListBlock(view, 'Impacted Tests', data.impacted_tests || []);
+    const reqLabels = (data.linked_requirements || []).map((r) => {
+      const tests = (r.covering_tests && r.covering_tests.length)
+        ? r.covering_tests.join(', ')
+        : 'uncovered';
+      return `${r.id} \u2192 ${tests}`;
+    });
+    appendKgListBlock(view, 'Linked Requirements', reqLabels);
+  } catch (err) {
+    view.textContent = err && err.message ? err.message : 'Failed to load blast radius.';
+  }
+}
+
+async function openKgModal(preferredFile = null) {
+  const modal = $('kgModal');
+  const selectEl = $('kgFileSelect');
+  const view = $('kgBlastRadiusView');
+  if (!modal) return;
+  modal.hidden = false;
+  if (view) view.textContent = 'Loading knowledge graph\u2026';
+  try {
+    const kgData = await fetchKnowledgeGraph();
+    renderKgSummaryCounts(kgData.stats || {});
+    renderKgTraceability(kgData.traceability || []);
+    const pyFiles = Array.isArray(kgData.python_files)
+      ? kgData.python_files
+      : (kgData.nodes || [])
+          .filter((n) => n.kind === 'file' && n.path)
+          .map((n) => n.path)
+          .sort();
+    if (selectEl) {
+      selectEl.innerHTML = '';
+      pyFiles.forEach((f) => {
+        const opt = document.createElement('option');
+        opt.value = f;
+        opt.textContent = f;
+        selectEl.appendChild(opt);
+      });
+      if (preferredFile && pyFiles.includes(preferredFile)) {
+        selectEl.value = preferredFile;
+      } else if (activeFile && pyFiles.includes(activeFile)) {
+        selectEl.value = activeFile;
+      }
+      await loadKgBlastRadius(preferredFile || selectEl.value || '');
+    }
+  } catch (err) {
+    if (view) {
+      view.textContent = err && err.message ? err.message : 'Failed to load knowledge graph.';
+    }
+  }
+}
+
+function closeKgModal() {
+  const modal = $('kgModal');
+  if (modal) modal.hidden = true;
+}
+
+function renderAgentTrace(trace) {
+  const card = $('agentTraceCard');
+  const body = $('agentTraceBody');
+  const totalsEl = $('agentTraceTotals');
+  if (!card || !body) return;
+  const agents = trace && Array.isArray(trace.agents) ? trace.agents : [];
+  if (agents.length === 0) {
+    card.hidden = true;
+    body.innerHTML = '';
+    if (totalsEl) totalsEl.textContent = '0 steps \u00b7 0 tok \u00b7 $0.0000';
+    return;
+  }
+
+  body.innerHTML = '';
+  agents.forEach((entry) => {
+    const tr = document.createElement('tr');
+    const roleTd = document.createElement('td');
+    roleTd.textContent = entry.agent_role || 'Agent';
+    const modelTd = document.createElement('td');
+    modelTd.textContent = entry.model || 'none';
+    const stepsTd = document.createElement('td');
+    stepsTd.textContent = String(entry.steps || 0);
+    const tokTd = document.createElement('td');
+    tokTd.textContent = formatTokens(entry.total_tokens || 0);
+    const costTd = document.createElement('td');
+    const costVal = Number(entry.estimated_cost_usd || 0);
+    costTd.textContent = `$${costVal.toFixed(4)}`;
+    tr.appendChild(roleTd);
+    tr.appendChild(modelTd);
+    tr.appendChild(stepsTd);
+    tr.appendChild(tokTd);
+    tr.appendChild(costTd);
+    body.appendChild(tr);
+  });
+
+  if (totalsEl) {
+    const t = (trace && trace.totals) || {};
+    const totCost = Number(t.estimated_cost_usd || 0);
+    totalsEl.textContent =
+      `${t.steps || 0} steps \u00b7 ${formatTokens(t.total_tokens || 0)} \u00b7 $${totCost.toFixed(4)}`;
+  }
+  card.hidden = false;
+}
+
+function updateSlashAutocomplete() {
+  const menu = $('slashMenu');
+  const promptEl = $('promptInput');
+  if (!menu || !promptEl) return;
+  const val = promptEl.value || '';
+  const trimmed = val.trimStart();
+  if (!trimmed.startsWith('/') || trimmed.includes('\n')) {
+    menu.hidden = true;
+    menu.innerHTML = '';
+    return;
+  }
+  const firstToken = trimmed.split(/\s+/)[0].toLowerCase();
+  const hasArgs = trimmed.includes(' ');
+  const matches = hasArgs
+    ? SLASH_COMMANDS.filter((c) => c.cmd === firstToken)
+    : SLASH_COMMANDS.filter((c) => c.cmd.startsWith(firstToken));
+  if (matches.length === 0) {
+    menu.hidden = true;
+    menu.innerHTML = '';
+    return;
+  }
+  menu.innerHTML = '';
+  matches.forEach((item) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'slash-menu-item';
+    btn.setAttribute('role', 'option');
+    const cmdSpan = document.createElement('span');
+    cmdSpan.className = 'slash-item-cmd';
+    cmdSpan.textContent = item.usage;
+    const descSpan = document.createElement('span');
+    descSpan.className = 'slash-item-desc';
+    descSpan.textContent = item.desc;
+    btn.appendChild(cmdSpan);
+    btn.appendChild(descSpan);
+    btn.addEventListener('click', () => {
+      promptEl.value = `${item.cmd} `;
+      menu.hidden = true;
+      updatePromptControls();
+      promptEl.focus();
+    });
+    menu.appendChild(btn);
+  });
+  menu.hidden = false;
+}
+
+function closeSlashMenu() {
+  const menu = $('slashMenu');
+  if (menu) menu.hidden = true;
+}
+
+async function handleSlashCommand(rawPrompt) {
+  const cleaned = (rawPrompt || '').trim();
+  if (!cleaned.startsWith('/')) return false;
+  const parts = cleaned.split(/\s+/);
+  const cmd = parts[0].toLowerCase();
+  const arg = cleaned.slice(parts[0].length).trim();
+  const promptEl = $('promptInput');
+
+  closeSlashMenu();
+  ensureAgentDrawerVisible();
+
+  if (cmd === '/help') {
+    const lines = SLASH_COMMANDS.map((c) => `${c.usage} \u2014 ${c.desc}`).join('\n');
+    addFeedText('Slash Commands:', lines, 'stage');
+    if (promptEl) {
+      promptEl.value = '';
+      updatePromptControls();
+    }
+    return true;
+  }
+
+  if (cmd === '/blast-radius') {
+    if (!arg) {
+      addFeedText('Usage:', '/blast-radius <file>', 'err');
+      return true;
+    }
+    if (promptEl) {
+      promptEl.value = '';
+      updatePromptControls();
+    }
+    await openKgModal(arg);
+    return true;
+  }
+
+  if (isDemoMode) {
+    addFeedText('Public Demo Mode:', 'Mutating slash commands are disabled in read-only demo mode.', 'err');
+    return true;
+  }
+
+  if (cmd === '/plan') {
+    if (!arg) {
+      addFeedText('Usage:', '/plan <goal>', 'err');
+      return true;
+    }
+    if (promptEl) promptEl.value = arg;
+    await startAgenticRun('plan_only');
+    return true;
+  }
+
+  if (cmd === '/test' || cmd === '/rewind') {
+    try {
+      setUiStatus(`Running ${cmd}\u2026`, 'running');
+      const res = await runSlashCommand(cleaned);
+      if (cmd === '/test') {
+        const cmdOut = $('cmdOutput');
+        if (cmdOut) cmdOut.textContent = res.output || '';
+        const targets = Array.isArray(res.targets) ? res.targets.join(', ') : 'discover';
+        addFeedText(
+          `Slash /test (${targets}):`,
+          res.passed ? 'All tests passed.' : (res.output || 'Tests failed.'),
+          res.passed ? 'pass' : 'err'
+        );
+      } else {
+        clearEditorBuffers();
+        addFeedText('Slash /rewind:', res.message || `Rewound to ${res.task_id || ''}`, 'pass');
+        await refreshWorkspace(false);
+        await refreshDiff();
+        await refreshAgenticStatus();
+      }
+      setUiStatus('Ready', 'done');
+      if (promptEl) {
+        promptEl.value = '';
+        updatePromptControls();
+      }
+    } catch (err) {
+      setUiStatus('Error', 'error');
+      addFeedText(`Slash ${cmd} Error:`, err && err.message ? err.message : 'Command failed.', 'err');
+    }
+    return true;
+  }
+
+  addFeedText('Unknown Slash Command:', `${cmd}. Type /help for supported commands.`, 'err');
+  return true;
+}
+
 function updateAgenticControls() {
   const planBtn = $('agenticPlanBtn');
   const approveBtn = $('agenticApprovePlanBtn');
@@ -639,6 +1003,33 @@ async function refreshAgenticStatus() {
     lastPlanExists = Boolean(arts['plan.md'] && arts['plan.md'].exists);
     lastPlanApproved = Boolean(stateData && stateData.plan_approved);
 
+    const rewindRow = $('taskRewindRow');
+    const cpSelect = $('taskCheckpointSelect');
+    const rewindBtn = $('rewindTaskBtn');
+    const checkpoints =
+      (stateData && stateData.task_graph && Array.isArray(stateData.task_graph.checkpoints)
+        ? stateData.task_graph.checkpoints
+        : []) || [];
+    if (rewindRow && cpSelect) {
+      cpSelect.innerHTML = '';
+      if (checkpoints.length > 0) {
+        checkpoints.forEach((cp) => {
+          const opt = document.createElement('option');
+          opt.value = cp.id || '';
+          opt.dataset.commit = cp.checkpoint_commit || '';
+          opt.textContent = `${cp.id}: ${cp.title || ''} (${String(cp.checkpoint_commit || '').slice(0, 7)})`;
+          cpSelect.appendChild(opt);
+        });
+        cpSelect.selectedIndex = checkpoints.length - 1;
+        rewindRow.hidden = false;
+      } else {
+        rewindRow.hidden = true;
+      }
+    }
+    if (rewindBtn) {
+      rewindBtn.disabled = isDemoMode || isPipelineRunning || isAgenticRunning || checkpoints.length === 0;
+    }
+
     const kgStats = (kgData && kgData.stats) || (stateData && stateData.knowledge_graph) || {};
     const kgBadge = $('kgBadge');
     if (kgBadge) {
@@ -677,6 +1068,9 @@ async function startAgenticRun(mode = 'auto') {
 
   try {
     const res = await runAgenticLoop({ prompt: rawPrompt, mode, max_steps: 24 });
+    if (res && res.trace) {
+      renderAgentTrace(res.trace);
+    }
     const events = Array.isArray(res.events) ? res.events : [];
     events.forEach((ev) => {
       if (ev.type === 'mode_transition') {
@@ -715,6 +1109,9 @@ async function handleApproveAgenticPlan() {
   setUiStatus('Executing approved plan\u2026', 'running');
   try {
     const res = await approveAgenticPlan({});
+    if (res && res.trace) {
+      renderAgentTrace(res.trace);
+    }
     addFeedText(
       'Plan Approved:',
       res.resumed
@@ -733,6 +1130,26 @@ async function handleApproveAgenticPlan() {
   } finally {
     isAgenticRunning = false;
     updateAgenticControls();
+  }
+}
+
+async function handleRewindTaskCheckpoint() {
+  if (isDemoMode || isPipelineRunning || isAgenticRunning) return;
+  const cpSelect = $('taskCheckpointSelect');
+  const taskId = (cpSelect && cpSelect.value) || '';
+  if (!taskId) return;
+  const selectedOpt = cpSelect.options[cpSelect.selectedIndex];
+  const commitHash = (selectedOpt && selectedOpt.dataset && selectedOpt.dataset.commit) || '';
+  try {
+    const res = await rewindWorkspace({ task_id: taskId, commit_hash: commitHash });
+    addFeedText('Task Rewind:', res.message || `Rewound to ${taskId}`, 'pass');
+    clearEditorBuffers();
+    await refreshWorkspace(false);
+    await refreshDiff();
+    await refreshAgenticStatus();
+    showToast('Workspace Rewound', res.message || `Rewound to ${taskId}`, 'success');
+  } catch (err) {
+    addFeedText('Rewind Error:', err && err.message ? err.message : 'Rewind failed.', 'err');
   }
 }
 
@@ -1536,6 +1953,7 @@ async function resetWorkspace() {
   pendingToolPills = [];
   setSessionHeader('');
   resetStagePills(stageState);
+  renderAgentTrace(null);
   setUiStatus('Ready', '');
   updateEditorChrome();
   renderDiff('No checkpoint diff available yet.');
@@ -1550,6 +1968,7 @@ function startNewSessionView() {
   pendingToolPills = [];
   setSessionHeader('');
   resetStagePills(stageState);
+  renderAgentTrace(null);
   setUiStatus('Ready', '');
   if (promptEl) promptEl.focus();
 }
@@ -1699,6 +2118,9 @@ async function handleFactoryEvent(data, { isDemoReplay = false } = {}) {
   } else if (data.type === 'anti_cheat_violation') {
     addFeedText('Anti-Cheat Guardrail:', data.detail || 'Rolled back invalid test edits.', 'err');
   } else if (data.type === 'stage_end') {
+    if (data.trace) {
+      renderAgentTrace(data.trace);
+    }
     stageState.completedStagesCount = Math.min(STAGE_KEYS.length, stageState.completedStagesCount + 1);
     const stageMetaText = formatStageMeta(data);
     if (data.skipped) {
@@ -1740,6 +2162,9 @@ async function handleFactoryEvent(data, { isDemoReplay = false } = {}) {
       await refreshWorkspace(false);
     }
   } else if (data.type === 'pipeline_done') {
+    if (data.trace) {
+      renderAgentTrace(data.trace);
+    }
     stage6Completed = true;
     setUiStatus(`Stage ${STAGE_KEYS.length}/${STAGE_KEYS.length} \u00b7 Done`, 'done');
     addFeedText(
@@ -1759,6 +2184,9 @@ async function handleFactoryEvent(data, { isDemoReplay = false } = {}) {
       await refreshDiff();
     }
   } else if (data.type === 'pipeline_error') {
+    if (data.trace) {
+      renderAgentTrace(data.trace);
+    }
     resolvePendingApprovalBox('Pipeline Failed');
     setUiStatus('Pipeline Failed', 'error');
     addFeedText(`Failed at ${data.failed_stage}:`, formatFriendlyError(data.error), 'err');
@@ -1931,6 +2359,10 @@ async function startFactory(iterateOverride = null) {
   const rawPrompt = promptEl.value;
   const prompt = rawPrompt.trim();
   if (!prompt || isPipelineRunning) return;
+  if (prompt.startsWith('/')) {
+    await handleSlashCommand(prompt);
+    return;
+  }
 
   const modeEl = $('buildModeSelect');
   const modeVal = modeEl ? modeEl.value : 'new';
@@ -2283,6 +2715,16 @@ function wireEventListeners() {
   on($('agenticPlanBtn'), 'click', () => startAgenticRun('plan_only'));
   on($('agenticApprovePlanBtn'), 'click', handleApproveAgenticPlan);
   on($('agenticAutoBtn'), 'click', () => startAgenticRun('auto'));
+  on($('rewindTaskBtn'), 'click', handleRewindTaskCheckpoint);
+  on($('kgBadge'), 'click', openKgModal);
+  on($('kgModalCloseBtn'), 'click', closeKgModal);
+  on($('kgRefreshBtn'), 'click', openKgModal);
+  on($('kgFileSelect'), 'change', (e) => loadKgBlastRadius(e.target.value));
+  on($('kgModal'), 'click', (e) => {
+    if (e.target === $('kgModal')) {
+      closeKgModal();
+    }
+  });
 
   on($('actExplorer'), 'click', toggleExplorer);
   on($('toggleBottomBtn'), 'click', toggleBottomPanel);
@@ -2381,11 +2823,30 @@ function wireEventListeners() {
   const promptInput = $('promptInput');
   const modeSelect = $('buildModeSelect');
   if (promptInput) {
-    on(promptInput, 'input', updatePromptControls);
+    on(promptInput, 'input', () => {
+      updatePromptControls();
+      updateSlashAutocomplete();
+    });
     on(promptInput, 'keydown', (e) => {
+      const val = (promptInput.value || '').trim();
+      if (e.key === 'Tab' && val.startsWith('/')) {
+        const firstBtn = document.querySelector('#slashMenu .slash-menu-item');
+        if (firstBtn && !$('slashMenu').hidden) {
+          e.preventDefault();
+          firstBtn.click();
+          return;
+        }
+      }
+      if (e.key === 'Escape') {
+        closeSlashMenu();
+      }
       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
         e.preventDefault();
-        if (promptInput.value.trim() && !isPipelineRunning) {
+        if (val && !isPipelineRunning) {
+          if (val.startsWith('/')) {
+            handleSlashCommand(val);
+            return;
+          }
           if (e.shiftKey) {
             if (modeSelect) modeSelect.value = 'iterate';
             startFactory(true);
@@ -2393,6 +2854,11 @@ function wireEventListeners() {
             const iterate = Boolean(modeSelect && modeSelect.value === 'iterate');
             startFactory(iterate);
           }
+        }
+      } else if (e.key === 'Enter' && !e.shiftKey && val.startsWith('/')) {
+        e.preventDefault();
+        if (!isPipelineRunning) {
+          handleSlashCommand(val);
         }
       }
     });
@@ -2442,12 +2908,17 @@ function wireEventListeners() {
     if (dropdown && !dropdown.contains(e.target)) {
       closeExamplesMenu();
     }
+    const composerBox = document.querySelector('.composer-box');
+    if (composerBox && !composerBox.contains(e.target)) {
+      closeSlashMenu();
+    }
   });
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       closeExamplesMenu();
       closeExportBranchModal();
       closeFolderPickerModal();
+      closeKgModal();
     } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
       if (canEditFile(activeFile)) {
         e.preventDefault();

@@ -81,11 +81,22 @@ class AgenticRunRequest(BaseModel):
     prompt: str
     mode: Literal["auto", "plan_only", "execute"] = "auto"
     max_steps: int = 24
+    use_planner: Optional[bool] = None
 
 
 class AgenticApprovePlanRequest(BaseModel):
     resume: bool = True
     prompt: str = ""
+    max_steps: int = 24
+
+
+class WorkspaceRewindRequest(BaseModel):
+    commit_hash: str = ""
+    task_id: str = ""
+
+
+class SlashCommandRequest(BaseModel):
+    command: str
     max_steps: int = 24
 
 

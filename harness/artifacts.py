@@ -88,6 +88,7 @@ class WorkspaceSnapshot:
     pending_prompt: str = ""
     recommended_mode: str = "plan"
     available_skills: List[str] = field(default_factory=list)
+    task_graph: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -107,6 +108,7 @@ class WorkspaceSnapshot:
             "pending_prompt": self.pending_prompt,
             "recommended_mode": self.recommended_mode,
             "available_skills": list(self.available_skills),
+            "task_graph": self.task_graph,
         }
 
     def to_prompt_summary(self) -> str:
@@ -396,6 +398,14 @@ def inspect_workspace_snapshot(
 
     last_test_status = stored_state.get("last_test_status")
     recommended_mode = "execute" if (plan_info.exists and plan_approved) else "plan"
+    task_graph_dict: Optional[Dict[str, Any]] = None
+    try:
+        from harness.planner import TaskGraph
+
+        if TaskGraph.exists(ws):
+            task_graph_dict = TaskGraph.load(ws).to_dict()
+    except (OSError, json.JSONDecodeError, ValueError):
+        task_graph_dict = None
 
     return WorkspaceSnapshot(
         workspace_path=str(ws),
@@ -414,4 +424,5 @@ def inspect_workspace_snapshot(
         pending_prompt=str(stored_state.get("pending_prompt") or ""),
         recommended_mode=recommended_mode,
         available_skills=list_available_skills(ws),
+        task_graph=task_graph_dict,
     )
