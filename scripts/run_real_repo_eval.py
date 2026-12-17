@@ -46,8 +46,15 @@ _COPY_IGNORE_DIRS = frozenset({
 def _copy_repo_to_temp(repo_dir: Path) -> Path:
     temp_dir = Path(tempfile.mkdtemp(prefix="juno_real_repo_eval_")).resolve()
 
+    resolved_src = repo_dir.resolve()
+
     def _ignore(_src: str, names: List[str]) -> List[str]:
-        return [n for n in names if n in _COPY_IGNORE_DIRS or n.startswith(".env")]
+        is_root = Path(_src).resolve() == resolved_src
+        return [
+            n
+            for n in names
+            if n in _COPY_IGNORE_DIRS or (is_root and n.startswith(".env"))
+        ]
 
     dest = temp_dir / "repo"
     shutil.copytree(repo_dir, dest, ignore=_ignore, symlinks=False)
@@ -342,29 +349,89 @@ def evaluate_real_repo(
         tools.load_app_env()
         temp_repo = _copy_repo_to_temp(resolved_repo)
         try:
-            dotted_tests = [_to_unittest_target(temp_repo, t) for t in blast["impacted_tests"]]
+            new_test_file = "tests/test_juno_helper.py" if (temp_repo / "tests").is_dir() else "test_juno_helper.py"
+            is_src_layout = (temp_repo / "src").is_dir()
+            mod_parts = list(Path(chosen_file).with_suffix("").parts)
+            if is_src_layout and mod_parts and mod_parts[0] == "src" and len(mod_parts) > 1:
+                import_mod = ".".join(mod_parts[1:])
+            else:
+                import_mod = ".".join(mod_parts)
+            hint_tests = [
+                _to_unittest_target(temp_repo, t)
+                for t in ([blast["impacted_tests"][0]] if blast["impacted_tests"] else [])
+            ]
+            hint_tests.append(_to_unittest_target(temp_repo, new_test_file))
             src_hint = (
-                " Because this repository uses a `src/` layout, run verification via Python "
+                f" Import `from {import_mod} import juno_module_summary` (never prefix with `src.`). "
+                "Because this repository uses a `src/` layout, verify using "
                 "`python -c \"import sys, unittest; sys.path.insert(0, 'src'); "
-                f"res = unittest.main(module=None, argv=['unittest', {', '.join(repr(t) for t in dotted_tests)}], exit=False); "
+                f"res = unittest.main(module=None, argv=['unittest', {', '.join(repr(t) for t in hint_tests)}], exit=False); "
                 "sys.exit(0 if res.result.wasSuccessful() else 1)\"`."
-                if (temp_repo / "src").is_dir()
-                else f" Verify `{', '.join(dotted_tests)}`."
+                if is_src_layout
+                else f" Import `from {import_mod} import juno_module_summary` and verify `{', '.join(hint_tests)}`."
             )
-            prompt = live_prompt.strip() or (
-                f"Inspect `{chosen_file}` using the Knowledge Graph subgraph below, add a concise docstring "
-                f"clarification to one function without changing runtime behavior.{src_hint}\n\n"
-                f"{subgraph_ctx}"
-            )
-            harness = AgenticSDLC(temp_repo, mode="execute", max_steps=10, use_planner=False)
+            chosen_lines = (temp_repo / chosen_file).read_text(encoding="utf-8").splitlines()
+            pkg_parent = Path(chosen_file).parent
+            if len(chosen_lines) > 120:
+                helper_rel = (pkg_parent / "juno_ext.py").as_posix()
+                helper_parts = list(Path(helper_rel).with_suffix("").parts)
+                helper_mod = (
+                    ".".join(helper_parts[1:])
+                    if is_src_layout and helper_parts and helper_parts[0] == "src" and len(helper_parts) > 1
+                    else ".".join(helper_parts)
+                )
+                hint_tests = [
+                    _to_unittest_target(temp_repo, t)
+                    for t in ([blast["impacted_tests"][0]] if blast["impacted_tests"] else [])
+                ]
+                hint_tests.append(_to_unittest_target(temp_repo, new_test_file))
+                exec_cmd = (
+                    "python -c \"import sys, unittest; sys.path.insert(0, 'src'); "
+                    f"res = unittest.main(module=None, argv=['unittest', {', '.join(repr(t) for t in hint_tests)}], exit=False); "
+                    "sys.exit(0 if res.result.wasSuccessful() else 1)\""
+                    if is_src_layout
+                    else f"python -m unittest {' '.join(hint_tests)}"
+                )
+                default_prompt = (
+                    f"You are in execute mode. Inspect `{chosen_file}` using `read_file` (do NOT overwrite `{chosen_file}`). "
+                    f"Create a new module `{helper_rel}` implementing `def juno_module_summary() -> dict[str, str]:` "
+                    f"returning `{{\"module\": \"{Path(chosen_file).stem}\", \"status\": \"ok\"}}`. "
+                    f"Then create unit test `{new_test_file}` importing `from {helper_mod} import juno_module_summary` "
+                    f"and asserting `juno_module_summary()`, run `{exec_cmd}` via `run_command` to confirm all tests pass, "
+                    f"and call `finish_turn`.\n\n{subgraph_ctx}"
+                )
+            else:
+                tail_snippet = "\n".join(chosen_lines[-12:])
+                default_prompt = (
+                    f"You are in execute mode (no plan needed). Read `{chosen_file}` completely with `read_file`, then use `write_code` on `{chosen_file}` "
+                    f"to keep every existing line verbatim and append `def juno_module_summary() -> dict[str, str]:` returning "
+                    f"`{{\"module\": \"{Path(chosen_file).stem}\", \"status\": \"ok\"}}`. "
+                    f"Then create `{new_test_file}` asserting `juno_module_summary()`, run verification via `run_command`, "
+                    f"and call `finish_turn` after tests pass.{src_hint}\n\n"
+                    f"Final lines of `{chosen_file}`:\n```python\n{tail_snippet}\n```\n\n"
+                    f"{subgraph_ctx}"
+                )
+            prompt = live_prompt.strip() or default_prompt
+            harness = AgenticSDLC(temp_repo, mode="execute", max_steps=18, use_planner=False)
             res = harness.run(prompt)
-            verification_passed, _, _ = _run_unittest_targets(
-                temp_repo, blast["impacted_tests"] or None
+            verify_targets = list(blast["impacted_tests"])
+            if (temp_repo / new_test_file).is_file() and new_test_file not in verify_targets:
+                verify_targets.append(new_test_file)
+            verification_passed, _, verify_out = _run_unittest_targets(
+                temp_repo, verify_targets or None
+            )
+            verify_excerpt = "\n".join(verify_out.splitlines()[-10:])
+            verify_excerpt = (
+                verify_excerpt.replace(str(temp_repo) + "\\", "")
+                .replace(str(temp_repo) + "/", "")
+                .replace(str(temp_repo), ".")
             )
             live_result = {
                 "task_prompt": prompt,
                 "success": res.success,
                 "verification_tests_passed": bool(verification_passed),
+                "new_test_file_created": bool((temp_repo / new_test_file).is_file()),
+                "verification_excerpt": "" if verification_passed else verify_excerpt,
                 "status": res.status,
                 "steps_used": res.steps_used,
                 "total_tokens": res.total_tokens,

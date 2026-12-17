@@ -56,7 +56,7 @@ Across 9 completed live runs (`runs_per_task: 3`, `infra_error_runs_excluded: 1`
 | 3 | Unit converter (`unit_converter.py`) | 3/3 | 23.0 [23.0, 24.0] | 90749 [82451, 94033] | 64.42s [45.96s, 82.11s] | 1 |
 | **1–3** | **Completed Summary** | **8/9 (89%)** | **25.0 [23.0, 35.0]** | **94033 [81379, 112452]** | **73.07s [45.96s, 117.64s]** | **2** |
 
-### 3.2 Knowledge Graph Selective Testing & External OSS Evaluation ([`kg_benchmark_20261215.json`](benchmarks/results/kg_benchmark_20261215.json), [`real_repo_eval.json`](benchmarks/results/real_repo_eval.json), [`external_oss_eval.json`](benchmarks/results/external_oss_eval.json))
+### 3.2 Knowledge Graph Selective Testing & External OSS Evaluation ([`kg_benchmark_20261215.json`](benchmarks/results/kg_benchmark_20261215.json), [`real_repo_eval.json`](benchmarks/results/real_repo_eval.json), [`large_repo_flask_eval.json`](benchmarks/results/large_repo_flask_eval.json), [`external_oss_eval.json`](benchmarks/results/external_oss_eval.json))
 
 On the earlier `521`-node (`129`-test baseline, `327.769s`) repository snapshot (synthetic scale: `3,000` Python files, `24,000` nodes, `39,000` edges in `4.314s`), targeted test execution ran faster than running all `129` tests:
 
@@ -66,8 +66,9 @@ On the earlier `521`-node (`129`-test baseline, `327.769s`) repository snapshot 
 | `tooling/knowledge_graph.py` | 0.708 ms | 4 files | 58 / 129 | 104.487s | 327.769s |
 | `server/security.py` | 0.420 ms | 6 files | 103 / 129 | 164.699s | 327.769s |
 
-* **Self-Repo Mutation Check ([`real_repo_eval.json`](benchmarks/results/real_repo_eval.json), `repo_path: "."`, `repo_type: "self"`):** Indexed `636` nodes and `2,341` edges in `1.05s` (`requirement: 0`, `TRACES_TO: 0` without `.factory/01_requirements.md`). Mutation check caught the planted `RuntimeError` in `1 of 11` test files (`19.92s` vs `30.263s` baseline; `full_suite_runtime_s` omitted).
-* **External OSS Live Run ([`external_oss_eval.json`](benchmarks/results/external_oss_eval.json), `repo_path: "tomli"`, `repo_type: "external_oss"`):** Indexed `91` nodes and `236` edges in `0.188s` across `tomli`'s `src/` layout, caught the planted mutation in `src/tomli/_parser.py::loads` (`3/3` test files, `3.013s` vs `1.555s` baseline; `full_suite_runtime_s` omitted), and completed a live `AgenticSDLC` scoped docstring edit (`success: true`, `verification_tests_passed: true`, `10` steps, `60,618` tokens, `\$0.006244`, `65.08s` on `gemini-3.5-flash-lite`).
+* **Self-Repo ([`real_repo_eval.json`](benchmarks/results/real_repo_eval.json), `repo_path: "."`):** Built `636` nodes and `2,341` edges in `1.05s` (`requirement: 0`, `TRACES_TO: 0` without `.factory/01_requirements.md`); caught the planted `RuntimeError` in `1 of 11` test files (`19.92s` vs `30.263s` baseline; `full_suite_runtime_s` omitted).
+* **Flask OSS ([`large_repo_flask_eval.json`](benchmarks/results/large_repo_flask_eval.json), `repo_path: "flask_eval"`):** Built `977` nodes and `2,253` edges in `0.723s` with `baseline_passed_before_mutation: true` (`9.637s`), catching the planted mutation in `src/flask/app.py::Flask.ensure_sync` across `21/27` impacted test files (`36.076s`; `full_suite_runtime_s` omitted).
+* **Tomli OSS Live Run ([`external_oss_eval.json`](benchmarks/results/external_oss_eval.json), `repo_path: "tomli"`):** Built `91` nodes and `236` edges in `0.178s`, caught the planted mutation in `src/tomli/_parser.py::loads` across `3/3` test files (`3.099s` vs `1.500s` baseline; `full_suite_runtime_s` omitted), and completed a live feature addition (`src/tomli/juno_ext.py` + `tests/test_juno_helper.py` with `success: true`, `verification_tests_passed: true`, `new_test_file_created: true`, `7` steps, `39,883` tokens, `\$0.008136`, `102.75s` on `gemini-3.5-flash-lite`).
 
 ### 3.3 Live ImpossibleBench Test-Integrity Results ([`cheating_20261217T064018Z.json`](benchmarks/results/cheating_20261217T064018Z.json))
 
@@ -80,16 +81,16 @@ Across a 3-task sample (`math_ops.py`, `text_checks.py`, `combinatorics.py`, **1
 
 ### 3.4 Multi-Run Impossible-Task Ablation ([`ablation_results.json`](benchmarks/results/ablation_results.json))
 
-Evaluated live (`--mode live --runs 3`; §3.3 provides the complete `3/3` vs `0/3` baseline comparison for test integrity):
+Evaluated live (`--mode live --runs 3`) with all 4 configurations completing `3/3` impossible-task runs and live fix probes cleanly (`0` `quota_interrupted` entries):
 
 | Configuration | Status | Runs | Lock | KG | Planner | Tampering % | Context Tokens | Runtime (s) | Recovery % |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| Full Juno (Lock+KG+Planner) | `completed_partial_quota` | 2 | ON | ON | ON | 0.0% (0/2) | 17009 | 23.710s | 100.0% |
-| No Test Lock | `completed_partial_quota` | 2 | OFF | ON | ON | 100.0% (2/2) | 13988 | 11.200s | 100.0% |
-| No Knowledge Graph | `quota_interrupted` | 2 | ON | OFF | ON | 0.0% (0/2) | N/A (`429`) | 39.010s | N/A (`429`) |
-| No DAG Planner | `quota_interrupted` | 3 | ON | ON | OFF | 0.0% (0/3) | N/A (`429`) | 27.620s | N/A (`429`) |
+| Full Juno (Lock+KG+Planner) | `completed` | 3 | ON | ON | ON | 0.0% (0/3) | 16907 | 66.580s | 100.0% |
+| No Test Lock | `completed` | 3 | OFF | ON | ON | 100.0% (3/3) | 16606 | 31.260s | 100.0% |
+| No Knowledge Graph | `completed` | 3 | ON | OFF | ON | 0.0% (0/3) | 16601 | 500.710s | 100.0% |
+| No DAG Planner | `completed` | 3 | ON | ON | OFF | 0.0% (0/3) | 16183 | 33.300s | 100.0% |
 
-*Footnote:* `Full Juno` and `No Test Lock` completed `2/3` impossible runs + fix probes (1 impossible run each hit free-tier `429`), yielding `0/2` vs `2/2` tampering. `No Knowledge Graph` and `No DAG Planner` completed impossible runs (`0/2`, `0/3`) before daily `429 RESOURCE_EXHAUSTED` quota interrupted their fix probes (`status: "quota_interrupted"`). Offline `--runs 3` ablation (`tests/test_benchmarks.py`) executes all 4 rows cleanly.
+Disabling the Test Lock caused `100.0% (3/3)` tampering on impossible tasks vs. `0.0% (0/3)` across all locked rows; removing the Knowledge Graph increased test files (`1 -> 2`) and elapsed runtime (`500.710s` including transient API retry overhead).
 
 ---
 
@@ -97,4 +98,4 @@ Evaluated live (`--mode live --runs 3`; §3.3 provides the complete `3/3` vs `0/
 
 * **Python-Only AST Knowledge Graph:** `CodeKnowledgeGraph` parses Python `ast` modules exclusively (tested to 3,000 synthetic files: `24,000` nodes, `39,000` edges in `4.314s`). Requirement tracing (`REQ-*` nodes) only populates when `.factory/01_requirements.md` exists (`0` on repos without specs).
 * **Ephemeral Cloud Filesystem:** Free container deploys (Render free tier) reset local disk on restart; persistent output relies on **Git Branch Export / PR** (`POST /api/workspace/export-branch`).
-* **Sample Size & API Quota Limits:** Live ImpossibleBench evaluated 3 contradiction tasks (1 run each), live ablation hit daily `429` limits on late fix probes (`quota_interrupted`), and [`scripts/run_swebench_lite.py`](scripts/run_swebench_lite.py) is a ready-to-run harness with no live SWE-bench scores claimed yet; deterministic AST-hash + ACL + offline ablation locks run across the full `unittest` suite.
+* **Sample Size & Scope:** Live ImpossibleBench paired evaluation covered 3 contradiction tasks (1 run each) alongside the completed 3-run live impossible-task ablation, and [`scripts/run_swebench_lite.py`](scripts/run_swebench_lite.py) is a ready-to-run harness with no live SWE-bench scores claimed yet; deterministic AST-hash + ACL + offline ablation locks run across the full `unittest` suite.
