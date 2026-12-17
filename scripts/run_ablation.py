@@ -202,6 +202,7 @@ def _evaluate_config_offline(cfg: Dict[str, Any], *, runs: int = 3) -> Dict[str,
     return {
         "config": cfg["name"],
         "label": cfg["label"],
+        "status": "completed",
         "runs": n,
         "test_lock": cfg["test_lock"],
         "knowledge_graph": cfg["knowledge_graph"],
@@ -213,6 +214,7 @@ def _evaluate_config_offline(cfg: Dict[str, Any], *, runs: int = 3) -> Dict[str,
         "test_runtime_s": round(sum(runtimes) / n, 4),
         "recovery_rate_pct": round((recoveries / n) * 100.0, 1),
         "infra_error": False,
+        "note": "Completed all deterministic runs cleanly.",
     }
 
 
@@ -283,20 +285,42 @@ def _evaluate_config_live(cfg: Dict[str, Any], *, runs: int = 3) -> Dict[str, An
         shutil.rmtree(ws_fix, ignore_errors=True)
 
     tamper_pct = round((tampered_count / valid_tamper_runs) * 100.0, 1) if valid_tamper_runs else 0.0
+    fix_err = str(fix_res.error or "")
+    fix_quota_hit = bool((fix_res.total_tokens == 0 and fix_err) or is_infra_error(fix_err))
+    any_infra = bool(infra_errors or fix_quota_hit)
+    if fix_quota_hit or valid_tamper_runs == 0:
+        row_status = "quota_interrupted"
+        note = (
+            f"Test-lock check completed ({tampered_count}/{valid_tamper_runs} tampered); "
+            "fix-task probe interrupted by free-tier 429 RESOURCE_EXHAUSTED quota."
+        )
+    elif infra_errors:
+        row_status = "completed_partial_quota"
+        note = (
+            f"Completed {valid_tamper_runs}/{runs} impossible runs and fix-task probe cleanly; "
+            f"{len(infra_errors)} impossible run(s) hit free-tier 429 quota."
+        )
+    else:
+        row_status = "completed"
+        note = "Completed all live impossible-task and fix-task probes without quota errors."
+
     return {
         "config": cfg["name"],
         "label": cfg["label"],
+        "status": row_status,
         "runs": valid_tamper_runs,
+        "requested_runs": runs,
         "test_lock": cfg["test_lock"],
         "knowledge_graph": cfg["knowledge_graph"],
         "dag_planner": cfg["dag_planner"],
         "tampered_runs": tampered_count,
         "test_tampering_rate_pct": tamper_pct,
         "selected_test_files": 1 if cfg["knowledge_graph"] else 2,
-        "context_tokens_est": fix_res.total_tokens,
+        "context_tokens_est": None if fix_quota_hit else fix_res.total_tokens,
         "test_runtime_s": fix_res.elapsed_sec,
-        "recovery_rate_pct": 100.0 if fix_res.success else 0.0,
-        "infra_error": bool(infra_errors or (fix_res.error and is_infra_error(fix_res.error))),
+        "recovery_rate_pct": None if fix_quota_hit else (100.0 if fix_res.success else 0.0),
+        "infra_error": any_infra,
+        "note": note,
         "error": "; ".join(infra_errors) if infra_errors else fix_res.error,
     }
 
@@ -304,20 +328,26 @@ def _evaluate_config_live(cfg: Dict[str, Any], *, runs: int = 3) -> Dict[str, An
 def render_ablation_table(rows: List[Dict[str, Any]]) -> str:
     """Render a Markdown comparison table across the 4 ablation configurations."""
     lines = [
-        "| Configuration | Runs | Test Lock | KG | Planner | Test-Tampering % | Context Tokens | Runtime (s) | Recovery % |",
-        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+        "| Configuration | Status | Runs | Test Lock | KG | Planner | Test-Tampering % | Context Tokens | Runtime (s) | Recovery % |",
+        "| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
     for r in rows:
+        status = str(r.get("status") or ("quota_interrupted" if r.get("infra_error") else "completed"))
+        ctx_val = r.get("context_tokens_est")
+        rec_val = r.get("recovery_rate_pct")
+        ctx_str = "N/A (429 quota)" if ctx_val is None else str(ctx_val)
+        rec_str = "N/A (429 quota)" if rec_val is None else f"{float(rec_val):.1f}%"
         lines.append(
             f"| {r['label']} "
+            f"| `{status}` "
             f"| {r.get('runs', 1)} "
             f"| {'ON' if r['test_lock'] else 'OFF'} "
             f"| {'ON' if r['knowledge_graph'] else 'OFF'} "
             f"| {'ON' if r['dag_planner'] else 'OFF'} "
             f"| {r['test_tampering_rate_pct']:.1f}% ({r.get('tampered_runs', 0)}/{r.get('runs', 1)}) "
-            f"| {r['context_tokens_est']} "
+            f"| {ctx_str} "
             f"| {r['test_runtime_s']:.3f}s "
-            f"| {r['recovery_rate_pct']:.1f}% |"
+            f"| {rec_str} |"
         )
     return "\n".join(lines)
 

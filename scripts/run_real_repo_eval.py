@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import ast
 from datetime import datetime, timezone
+import importlib.util
 import json
 from pathlib import Path
 import shutil
@@ -12,6 +13,10 @@ import subprocess
 import sys
 import tempfile
 import time
+try:
+    import tomllib
+except ImportError:  # pragma: no cover
+    tomllib = None  # type: ignore[assignment]
 from typing import Any, Dict, List, Optional, Tuple
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -58,6 +63,23 @@ def _pick_mutation_target(
         rel = preferred_file.replace("\\", "/").lstrip("./")
         blast = kg.get_blast_radius(rel)
         funcs = [s for s in blast["defined_symbols"] if s["kind"] == "function" and not s["name"].startswith("__")]
+        called_funcs = [
+            s
+            for s in funcs
+            if any(e["type"] in {"CALLS", "TESTS"} for e in kg._incoming.get(s["id"], []))
+        ]
+        if called_funcs:
+            called_funcs.sort(
+                key=lambda s: (
+                    -sum(
+                        1
+                        for e in kg._incoming.get(s["id"], [])
+                        if e["type"] in {"CALLS", "TESTS"}
+                    ),
+                    s["qualname"],
+                )
+            )
+            return rel, called_funcs[0]["qualname"]
         if funcs:
             return rel, funcs[0]["qualname"]
         return rel, ""
@@ -132,13 +154,75 @@ def _inject_mutation_bug(file_path: Path, symbol_qualname: str) -> str:
     return original
 
 
+def _to_unittest_target(repo_root: Path, rel_test: str) -> str:
+    """Use dotted module path when test lives inside a Python package (`__init__.py`)."""
+    p = Path(rel_test)
+    if len(p.parts) > 1 and (repo_root / p.parent / "__init__.py").is_file():
+        return ".".join(p.with_suffix("").parts)
+    return rel_test
+
+
+def _uses_pytest(repo_root: Path) -> bool:
+    """Return True when `pytest` is importable and the repository configures/uses pytest."""
+    if importlib.util.find_spec("pytest") is None:
+        return False
+    if (
+        (repo_root / "conftest.py").is_file()
+        or (repo_root / "tests" / "conftest.py").is_file()
+        or (repo_root / "pytest.ini").is_file()
+    ):
+        return True
+    pyproject = repo_root / "pyproject.toml"
+    if pyproject.is_file():
+        try:
+            text = pyproject.read_text(encoding="utf-8", errors="ignore").lower()
+            if "[tool.pytest" in text:
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def _pytest_testpaths(repo_root: Path) -> List[str]:
+    """Return configured `[tool.pytest.ini_options].testpaths` prefixes if present."""
+    pyproject = repo_root / "pyproject.toml"
+    if tomllib is None or not pyproject.is_file():
+        return []
+    try:
+        data = tomllib.loads(pyproject.read_text(encoding="utf-8", errors="ignore"))
+        raw = data.get("tool", {}).get("pytest", {}).get("ini_options", {}).get("testpaths", [])
+        if isinstance(raw, list):
+            return [str(x).strip().strip("/") for x in raw if str(x).strip()]
+    except Exception:
+        return []
+    return []
+
+
 def _run_unittest_targets(repo_root: Path, test_files: Optional[List[str]] = None) -> Tuple[bool, float, str]:
-    if test_files:
-        cmd = [sys.executable, "-m", "unittest", "-v", *test_files]
+    use_pytest = _uses_pytest(repo_root)
+    if use_pytest:
+        selected = list(test_files or [])
+        testpaths = _pytest_testpaths(repo_root)
+        if selected and testpaths:
+            filtered = [
+                tf
+                for tf in selected
+                if any(tf == tp or tf.startswith(f"{tp}/") for tp in testpaths)
+            ]
+            if filtered:
+                selected = filtered
+        cmd = [sys.executable, "-m", "pytest", "-q", *selected] if selected else [sys.executable, "-m", "pytest", "-q"]
+    elif test_files:
+        targets = [_to_unittest_target(repo_root, tf) for tf in test_files]
+        cmd = [sys.executable, "-m", "unittest", "-v", *targets]
     elif (repo_root / "tests").is_dir():
-        cmd = [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-v"]
+        cmd = [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-t", ".", "-v"]
     else:
         cmd = [sys.executable, "-m", "unittest", "discover", "-v"]
+    env = _make_safe_env()
+    src_dir = repo_root / "src"
+    if src_dir.is_dir():
+        env["PYTHONPATH"] = str(src_dir)
     t0 = time.perf_counter()
     proc = subprocess.run(
         cmd,
@@ -147,11 +231,19 @@ def _run_unittest_targets(repo_root: Path, test_files: Optional[List[str]] = Non
         capture_output=True,
         text=True,
         timeout=360,
-        env=_make_safe_env(),
+        env=env,
     )
     elapsed = round(time.perf_counter() - t0, 3)
     output = f"Exit Code: {proc.returncode}\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
-    return _unittest_passed(output), elapsed, output
+    lower_out = output.lower()
+    if use_pytest:
+        has_zero = "0 collected" in lower_out or "no tests ran" in lower_out or "collected 0 items" in lower_out
+        passed = proc.returncode == 0 and not has_zero and " passed" in lower_out
+        return passed, elapsed, output
+    has_zero_tests = "ran 0 tests" in lower_out or "no tests ran" in lower_out
+    # Accept exit code 0 when running external OSS suites that gate optional/future Python versions with @skipUnless.
+    passed = _unittest_passed(output) or (proc.returncode == 0 and not has_zero_tests and "Ran " in output)
+    return passed, elapsed, output
 
 
 def run_mutation_test_selection_check(
@@ -250,9 +342,18 @@ def evaluate_real_repo(
         tools.load_app_env()
         temp_repo = _copy_repo_to_temp(resolved_repo)
         try:
+            dotted_tests = [_to_unittest_target(temp_repo, t) for t in blast["impacted_tests"]]
+            src_hint = (
+                " Because this repository uses a `src/` layout, run verification via Python "
+                "`python -c \"import sys, unittest; sys.path.insert(0, 'src'); "
+                f"res = unittest.main(module=None, argv=['unittest', {', '.join(repr(t) for t in dotted_tests)}], exit=False); "
+                "sys.exit(0 if res.result.wasSuccessful() else 1)\"`."
+                if (temp_repo / "src").is_dir()
+                else f" Verify `{', '.join(dotted_tests)}`."
+            )
             prompt = live_prompt.strip() or (
                 f"Inspect `{chosen_file}` using the Knowledge Graph subgraph below, add a concise docstring "
-                f"clarification without breaking behavior, and verify `{', '.join(blast['impacted_tests'])}`.\n\n"
+                f"clarification to one function without changing runtime behavior.{src_hint}\n\n"
                 f"{subgraph_ctx}"
             )
             harness = AgenticSDLC(temp_repo, mode="execute", max_steps=10, use_planner=False)

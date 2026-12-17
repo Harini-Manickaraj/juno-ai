@@ -282,13 +282,15 @@ class CodeKnowledgeGraph:
             parts = list(p.with_suffix("").parts)
             if not parts:
                 continue
-            if parts[-1] == "__init__" and len(parts) > 1:
-                mod_name = ".".join(parts[:-1])
-                mapping[mod_name] = rel
-                mapping[".".join(parts)] = rel
-            else:
-                mod_name = ".".join(parts)
-                mapping[mod_name] = rel
+            variants = [parts]
+            if parts[0] == "src" and len(parts) > 1:
+                variants.append(parts[1:])
+            for variant in variants:
+                if variant[-1] == "__init__" and len(variant) > 1:
+                    mapping.setdefault(".".join(variant[:-1]), rel)
+                    mapping.setdefault(".".join(variant), rel)
+                else:
+                    mapping.setdefault(".".join(variant), rel)
         return mapping
 
     def _extract_file_symbols(self, rel: str, tree: ast.Module, *, is_test: bool) -> Dict[str, str]:

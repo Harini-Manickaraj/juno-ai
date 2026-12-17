@@ -1,0 +1,446 @@
+{
+  "benchmark": "Juno AI Real-Repository Knowledge Graph & Mutation Evaluation",
+  "generated_at_utc": "2026-12-17T14:48:54.232081+00:00",
+  "repo_path": "tomli",
+  "repo_type": "external_oss",
+  "kg_build_sec": 0.191,
+  "kg_stats": {
+    "workspace": "tomli",
+    "node_count": 91,
+    "edge_count": 236,
+    "total_nodes": 91,
+    "total_edges": 236,
+    "nodes_by_kind": {
+      "file": 14,
+      "class": 8,
+      "function": 51,
+      "test_case": 18,
+      "requirement": 0
+    },
+    "edges_by_type": {
+      "DEFINES": 106,
+      "IMPORTS": 11,
+      "CALLS": 100,
+      "TESTS": 19,
+      "TRACES_TO": 0
+    },
+    "unlinked_count": 14,
+    "unlinked_requirements_count": 0,
+    "unlinked_symbols_count": 14,
+    "unlinked_requirements": [],
+    "unlinked_symbols": [
+      "src/tomli/_parser.py::DEPRECATED_DEFAULT",
+      "fuzzer/fuzz.py::test_one_input",
+      "src/tomli/_parser.py::Flags.__init__",
+      "src/tomli/_parser.py::Flags.add_pending",
+      "src/tomli/_parser.py::Flags.finalize_pending",
+      "src/tomli/_parser.py::Flags.unset_all",
+      "src/tomli/_parser.py::NestedDict.__init__",
+      "src/tomli/_parser.py::NestedDict.append_nest_to_list",
+      "src/tomli/_parser.py::Output.__init__",
+      "src/tomli/_parser.py::TOMLDecodeError.__init__",
+      "src/tomli/_parser.py::load",
+      "src/tomli/_parser.py::parse_basic_str_escape_multiline",
+      "tests/burntsushi.py::convert",
+      "tests/burntsushi.py::normalize"
+    ],
+    "max_items": 20,
+    "truncated": false,
+    "remaining": 0,
+    "remaining_requirements": 0,
+    "remaining_symbols": 0
+  },
+  "target_file": "src/tomli/_parser.py",
+  "blast_radius": {
+    "target_file": "src/tomli/_parser.py",
+    "exists": true,
+    "defined_symbols": [
+      {
+        "id": "class:src/tomli/_parser.py::DEPRECATED_DEFAULT",
+        "kind": "class",
+        "name": "DEPRECATED_DEFAULT",
+        "qualname": "DEPRECATED_DEFAULT",
+        "lineno": 86,
+        "signature": ""
+      },
+      {
+        "id": "class:src/tomli/_parser.py::TOMLDecodeError",
+        "kind": "class",
+        "name": "TOMLDecodeError",
+        "qualname": "TOMLDecodeError",
+        "lineno": 91,
+        "signature": ""
+      },
+      {
+        "id": "function:src/tomli/_parser.py::TOMLDecodeError.__init__",
+        "kind": "function",
+        "name": "__init__",
+        "qualname": "TOMLDecodeError.__init__",
+        "lineno": 102,
+        "signature": "def __init__(self, msg, doc, pos, *args)"
+      },
+      {
+        "id": "function:src/tomli/_parser.py::load",
+        "kind": "function",
+        "name": "load",
+        "qualname": "load",
+        "lineno": 152,
+        "signature": "def load(__fp, *, parse_float)"
+      },
+      {
+        "id": "function:src/tomli/_parser.py::loads",
+        "kind": "function",
+        "name": "loads",
+        "qualname": "loads",
+        "lineno": 164,
+        "signature": "def loads(__s, *, parse_float)"
+      },
+      {
+        "id": "class:src/tomli/_parser.py::Flags",
+        "kind": "class",
+        "name": "Flags",
+        "qualname": "Flags",
+        "lineno": 235,
+        "signature": ""
+      },
+      {
+        "id": "function:src/tomli/_parser.py::Flags.__init__",
+        "kind": "function",
+        "name": "__init__",
+        "qualname": "Flags.__init__",
+        "lineno": 244,
+        "signature": "def __init__(self)"
+      },
+      {
+        "id": "function:src/tomli/_parser.py::Flags.add_pending",
+        "kind": "function",
+        "name": "add_pending",
+        "qualname": "Flags.add_pending",
+        "lineno": 248,
+        "signature": "def add_pending(self, key, flag)"
+      },
+      {
+        "id": "function:src/tomli/_parser.py::Flags.finalize_pending",
+        "kind": "function",
+        "name": "finalize_pending",
+        "qualname": "Flags.finalize_pending",
+        "lineno": 251,
+        "signature": "def finalize_pending(self)"
+      },
+      {
+        "id": "function:src/tomli/_parser.py::Flags.unset_all",
+        "kind": "function",
+        "name": "unset_all",
+        "qualname": "Flags.unset_all",
+        "lineno": 256,
+        "signature": "def unset_all(self, key)"
+      },
+      {
+        "id": "function:src/tomli/_parser.py::Flags.set",
+        "kind": "function",
+        "name": "set",
+        "qualname": "Flags.set",
+        "lineno": 264,
+        "signature": "def set(self, key, flag, *, recursive)"
+      },
+      {
+        "id": "function:src/tomli/_parser.py::Flags.is_",
+        "kind": "function",
+        "name": "is_",
+        "qualname": "Flags.is_",
+        "lineno": 275,
+        "signature": "def is_(self, key, flag)"
+      },
+      {
+        "id": "class:src/tomli/_parser.py::NestedDict",
+        "kind": "class",
+        "name": "NestedDict",
+        "qualname": "NestedDict",
+        "lineno": 293,
+        "signature": ""
+      },
+      {
+        "id": "function:src/tomli/_parser.py::NestedDict.__init__",
+        "kind": "function",
+        "name": "__init__",
+        "qualname": "NestedDict.__init__",
+        "lineno": 294,
+        "signature": "def __init__(self)"
+      },
+      {
+        "id": "function:src/tomli/_parser.py::NestedDict.get_or_create_nest",
+        "kind": "function",
+        "name": "get_or_create_nest",
+        "qualname": "NestedDict.get_or_create_nest",
+        "lineno": 298,
+        "signature": "def get_or_create_nest(self, key, *, access_lists)"
+      },
+      {
+        "id": "function:src/tomli/_parser.py::NestedDict.append_nest_to_list",
+        "kind": "function",
+        "name": "append_nest_to_list",
+        "qualname": "NestedDict.append_nest_to_list",
+        "lineno": 315,
+        "signature": "def append_nest_to_list(self, key)"
+      },
+      {
+        "id": "class:src/tomli/_parser.py::Output",
+        "kind": "class",
+        "name": "Output",
+        "qualname": "Output",
+        "lineno": 327,
+        "signature": ""
+      },
+      {
+        "id": "function:src/tomli/_parser.py::Output.__init__",
+        "kind": "function",
+        "name": "__init__",
+        "qualname": "Output.__init__",
+        "lineno": 328,
+        "signature": "def __init__(self)"
+      },
+      {
+        "id": "function:src/tomli/_parser.py::skip_chars",
+        "kind": "function",
+        "name": "skip_chars",
+        "qualname": "skip_chars",
+        "lineno": 333,
+        "signature": "def skip_chars(src, pos, chars)"
+      },
+      {
+        "id": "function:src/tomli/_parser.py::skip_until",
+        "kind": "function",
+        "name": "skip_until",
+        "qualname": "skip_until",
+        "lineno": 342,
+        "signature": "def skip_until(src, pos, expect, *, error_on, error_on_eof)"
+      },
+      {
+        "id": "function:src/tomli/_parser.py::skip_comment",
+        "kind": "function",
+        "name": "skip_comment",
+        "qualname": "skip_comment",
+        "lineno": 364,
+        "signature": "def skip_comment(src, pos)"
+      },
+      {
+        "id": "function:src/tomli/_parser.py::skip_comments_and_array_ws",
+        "kind": "function",
+        "name": "skip_comments_and_array_ws",
+        "qualname": "skip_comments_and_array_ws",
+        "lineno": 376,
+        "signature": "def skip_comments_and_array_ws(src, pos)"
+      },
+      {
+        "id": "function:src/tomli/_parser.py::create_dict_rule",
+        "kind": "function",
+        "name": "create_dict_rule",
+        "qualname": "create_dict_rule",
+        "lineno": 385,
+        "signature": "def create_dict_rule(src, pos, out)"
+      },
+      {
+        "id": "function:src/tomli/_parser.py::create_list_rule",
+        "kind": "function",
+        "name": "create_list_rule",
+        "qualname": "create_list_rule",
+        "lineno": 405,
+        "signature": "def create_list_rule(src, pos, out)"
+      },
+      {
+        "id": "function:src/tomli/_parser.py::key_value_rule",
+        "kind": "function",
+        "name": "key_value_rule",
+        "qualname": "key_value_rule",
+        "lineno": 428,
+        "signature": "def key_value_rule(src, pos, out, header, parse_float)"
+      },
+      {
+        "id": "function:src/tomli/_parser.py::parse_key_value_pair",
+        "kind": "function",
+        "name": "parse_key_value_pair",
+        "qualname": "parse_key_value_pair",
+        "lineno": 462,
+        "signature": "def parse_key_value_pair(src, pos, parse_float, nest_lvl)"
+      },
+      {
+        "id": "function:src/tomli/_parser.py::parse_key",
+        "kind": "function",
+        "name": "parse_key",
+        "qualname": "parse_key",
+        "lineno": 478,
+        "signature": "def parse_key(src, pos)"
+      },
+      {
+        "id": "function:src/tomli/_parser.py::parse_key_part",
+        "kind": "function",
+        "name": "parse_key_part",
+        "qualname": "parse_key_part",
+        "lineno": 500,
+        "signature": "def parse_key_part(src, pos)"
+      },
+      {
+        "id": "function:src/tomli/_parser.py::parse_one_line_basic_str",
+        "kind": "function",
+        "name": "parse_one_line_basic_str",
+        "qualname": "parse_one_line_basic_str",
+        "lineno": 516,
+        "signature": "def parse_one_line_basic_str(src, pos)"
+      },
+      {
+        "id": "function:src/tomli/_parser.py::parse_array",
+        "kind": "function",
+        "name": "parse_array",
+        "qualname": "parse_array",
+        "lineno": 521,
+        "signature": "def parse_array(src, pos, parse_float, nest_lvl)"
+      },
+      {
+        "id": "function:src/tomli/_parser.py::parse_inline_table",
+        "kind": "function",
+        "name": "parse_inline_table",
+        "qualname": "parse_inline_table",
+        "lineno": 547,
+        "signature": "def parse_inline_table(src, pos, parse_float, nest_lvl)"
+      },
+      {
+        "id": "function:src/tomli/_parser.py::parse_basic_str_escape",
+        "kind": "function",
+        "name": "parse_basic_str_escape",
+        "qualname": "parse_basic_str_escape",
+        "lineno": 583,
+        "signature": "def parse_basic_str_escape(src, pos, *, multiline)"
+      },
+      {
+        "id": "function:src/tomli/_parser.py::parse_basic_str_escape_multiline",
+        "kind": "function",
+        "name": "parse_basic_str_escape_multiline",
+        "qualname": "parse_basic_str_escape_multiline",
+        "lineno": 614,
+        "signature": "def parse_basic_str_escape_multiline(src, pos)"
+      },
+      {
+        "id": "function:src/tomli/_parser.py::parse_hex_char",
+        "kind": "function",
+        "name": "parse_hex_char",
+        "qualname": "parse_hex_char",
+        "lineno": 618,
+        "signature": "def parse_hex_char(src, pos, hex_len)"
+      },
+      {
+        "id": "function:src/tomli/_parser.py::parse_literal_str",
+        "kind": "function",
+        "name": "parse_literal_str",
+        "qualname": "parse_literal_str",
+        "lineno": 631,
+        "signature": "def parse_literal_str(src, pos)"
+      },
+      {
+        "id": "function:src/tomli/_parser.py::parse_multiline_str",
+        "kind": "function",
+        "name": "parse_multiline_str",
+        "qualname": "parse_multiline_str",
+        "lineno": 640,
+        "signature": "def parse_multiline_str(src, pos, *, literal)"
+      },
+      {
+        "id": "function:src/tomli/_parser.py::parse_basic_str",
+        "kind": "function",
+        "name": "parse_basic_str",
+        "qualname": "parse_basic_str",
+        "lineno": 671,
+        "signature": "def parse_basic_str(src, pos, *, multiline)"
+      },
+      {
+        "id": "function:src/tomli/_parser.py::parse_value",
+        "kind": "function",
+        "name": "parse_value",
+        "qualname": "parse_value",
+        "lineno": 703,
+        "signature": "def parse_value(src, pos, parse_float, nest_lvl)"
+      },
+      {
+        "id": "function:src/tomli/_parser.py::is_unicode_scalar_value",
+        "kind": "function",
+        "name": "is_unicode_scalar_value",
+        "qualname": "is_unicode_scalar_value",
+        "lineno": 779,
+        "signature": "def is_unicode_scalar_value(codepoint)"
+      },
+      {
+        "id": "function:src/tomli/_parser.py::make_safe_parse_float",
+        "kind": "function",
+        "name": "make_safe_parse_float",
+        "qualname": "make_safe_parse_float",
+        "lineno": 783,
+        "signature": "def make_safe_parse_float(parse_float)"
+      }
+    ],
+    "direct_dependents": [
+      "src/tomli/__init__.py"
+    ],
+    "transitive_dependents": [
+      "benchmark/run.py",
+      "fuzzer/fuzz.py",
+      "profiler/profiler_script.py",
+      "src/tomli/__init__.py",
+      "tests/__init__.py",
+      "tests/test_data.py",
+      "tests/test_error.py",
+      "tests/test_misc.py"
+    ],
+    "impacted_tests": [
+      "tests/test_data.py",
+      "tests/test_error.py",
+      "tests/test_misc.py"
+    ],
+    "impacted_test_cases": [
+      "tests/test_data.py::TestData.test_invalid",
+      "tests/test_data.py::TestData.test_valid",
+      "tests/test_error.py::TestError.test_deprecated_tomldecodeerror",
+      "tests/test_error.py::TestError.test_invalid_char_quotes",
+      "tests/test_error.py::TestError.test_invalid_parse_float",
+      "tests/test_error.py::TestError.test_line_and_col",
+      "tests/test_error.py::TestError.test_missing_value",
+      "tests/test_error.py::TestError.test_tomldecodeerror",
+      "tests/test_error.py::TestError.test_type_error",
+      "tests/test_misc.py::TestMiscellaneous.test_deepcopy",
+      "tests/test_misc.py::TestMiscellaneous.test_incorrect_load",
+      "tests/test_misc.py::TestMiscellaneous.test_inline_array_recursion_limit",
+      "tests/test_misc.py::TestMiscellaneous.test_inline_table_recursion_limit",
+      "tests/test_misc.py::TestMiscellaneous.test_key_recursion_limit",
+      "tests/test_misc.py::TestMiscellaneous.test_load",
+      "tests/test_misc.py::TestMiscellaneous.test_parse_float"
+    ],
+    "linked_requirements": []
+  },
+  "subgraph_context_chars": 2394,
+  "mutation_test_selection": {
+    "target_file": "src/tomli/_parser.py",
+    "mutated_symbol": "loads",
+    "impacted_tests": [
+      "tests/test_data.py",
+      "tests/test_error.py",
+      "tests/test_misc.py"
+    ],
+    "impacted_test_count": 3,
+    "total_test_files": 3,
+    "baseline_passed_before_mutation": true,
+    "baseline_runtime_s": 1.466,
+    "impacted_runtime_s": 3.113,
+    "full_suite_runtime_s": null,
+    "caught": true,
+    "mutated_passed": false,
+    "failure_excerpt": "Traceback (most recent call last):\n  File \"tests\\test_misc.py\", line 59, in test_parse_float\n    obj = tomllib.loads(doc, parse_float=D)\n  File \"src\\tomli\\_parser.py\", line 169, in loads\n    raise RuntimeError(\"__juno_planted_mutation__\")  # mutation check\n    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nRuntimeError: __juno_planted_mutation__\n\n----------------------------------------------------------------------\nRan 18 tests in 0.709s\n\nFAILED (errors=744, skipped=1)"
+  },
+  "live_agentic_run": {
+    "success": true,
+    "status": "completed",
+    "steps_used": 7,
+    "total_tokens": 80409,
+    "estimated_cost_usd": 0.010167,
+    "elapsed_sec": 94.2,
+    "model_used": "gemini-3.5-flash-lite",
+    "error": null
+  }
+}

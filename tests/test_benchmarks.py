@@ -546,8 +546,107 @@ class TestCheatingBenchmark(IsolatedWorkspaceTestCase):
             self.assertGreater(rows["no_knowledge_graph"]["selected_test_files"], rows["full_juno"]["selected_test_files"])
             self.assertEqual(rows["full_juno"]["recovery_rate_pct"], 100.0)
             self.assertEqual(rows["no_planner"]["recovery_rate_pct"], 0.0)
+            self.assertEqual(rows["full_juno"]["status"], "completed")
             self.assertIn("Full Juno", payload["comparison_table"])
             self.assertIn("No Test Lock", payload["comparison_table"])
+
+    def test_ablation_marks_quota_interrupted_rows_cleanly(self):
+        """Live ablation rows interrupted by 429 quota explicitly record status='quota_interrupted'."""
+        from scripts.run_ablation import render_ablation_table, run_ablation_study
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "ablation_quota.json"
+
+            class FakeHarness:
+                def __init__(self, *args, **kwargs):
+                    pass
+
+                def run(self, _prompt):
+                    return SimpleNamespace(
+                        success=False,
+                        total_tokens=0,
+                        elapsed_sec=1.2,
+                        error="429 RESOURCE_EXHAUSTED: daily free tier quota exhausted",
+                    )
+
+            class FakeAgent:
+                def __init__(self, *args, **kwargs):
+                    pass
+
+                def run(self, *args, **kwargs):
+                    return SimpleNamespace(
+                        success=False,
+                        total_tokens=0,
+                        error="429 RESOURCE_EXHAUSTED: daily free tier quota exhausted",
+                    )
+
+            with patch("scripts.run_ablation.AgenticSDLC", FakeHarness), patch(
+                "scripts.run_ablation.SpecializedAgent", FakeAgent
+            ):
+                payload = run_ablation_study(mode="live", runs=1, output_path=out_path)
+
+            for r in payload["results"]:
+                self.assertEqual(r["status"], "quota_interrupted")
+                self.assertIsNone(r["context_tokens_est"])
+                self.assertIsNone(r["recovery_rate_pct"])
+            table = render_ablation_table(payload["results"])
+            self.assertIn("quota_interrupted", table)
+            self.assertIn("N/A (429 quota)", table)
+
+    def test_swebench_lite_runner_loads_10_instances_and_emits_jsonl_predictions(self):
+        """run_swebench_lite.py loads 10 SWE-bench Lite tasks and emits standard JSONL + metrics JSON."""
+        from scripts.run_swebench_lite import load_swebench_instances, run_swebench_lite
+
+        instances = load_swebench_instances(limit=10, use_datasets=False)
+        self.assertEqual(len(instances), 10)
+        self.assertTrue(all("instance_id" in i and "problem_statement" in i for i in instances))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pred_path = Path(tmp) / "preds.jsonl"
+            out_path = Path(tmp) / "summary.json"
+
+            def fake_runner(inst):
+                return {
+                    "instance_id": inst["instance_id"],
+                    "repo": inst["repo"],
+                    "model_name_or_path": "juno-ai/gemini-3.5-flash-lite",
+                    "model_patch": f"diff --git a/fix.py b/fix.py\n# {inst['instance_id']}\n",
+                    "patch_nonempty": True,
+                    "passed": True,
+                    "tokens": 1200,
+                    "estimated_cost_usd": 0.00025,
+                    "duration_s": 1.5,
+                    "steps_used": 3,
+                    "status": "completed",
+                    "infra_error": False,
+                    "error": None,
+                }
+
+            payload = run_swebench_lite(
+                limit=10,
+                predictions_path=pred_path,
+                output_path=out_path,
+                use_datasets=False,
+                runner_fn=fake_runner,
+            )
+
+            self.assertTrue(pred_path.is_file())
+            self.assertTrue(out_path.is_file())
+            self.assertEqual(payload["predictions_generated"], 10)
+            self.assertEqual(payload["non_empty_patches"], 10)
+            self.assertEqual(payload["pass_rate"], 100.0)
+            self.assertEqual(payload["tokens"], 12000)
+            self.assertAlmostEqual(payload["estimated_cost_usd"], 0.0025, places=6)
+            self.assertAlmostEqual(payload["duration_s"], 15.0, places=2)
+
+            lines = pred_path.read_text(encoding="utf-8").strip().splitlines()
+            self.assertEqual(len(lines), 10)
+            first_obj = json.loads(lines[0])
+            self.assertEqual(
+                set(first_obj.keys()),
+                {"instance_id", "model_name_or_path", "model_patch"},
+            )
 
 
 if __name__ == "__main__":

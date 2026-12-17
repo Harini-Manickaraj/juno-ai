@@ -395,6 +395,24 @@ class TestKnowledgeGraphAndRepoContext(IsolatedWorkspaceTestCase):
             self.assertIn(dom_id, app_js)
         self.assertIn("/api/workspace/knowledge-graph/blast-radius", api_js)
 
+    def test_src_layout_import_resolution(self):
+        """CodeKnowledgeGraph resolves `src/` package layouts (e.g., `src/pkg/mod.py` -> `import pkg.mod`)."""
+        kg = CodeKnowledgeGraph(workspace_dir=self._temp_dir)
+        kg.build_from_sources(
+            {
+                "src/mypkg/__init__.py": "from .core import calc\n__all__ = ['calc']\n",
+                "src/mypkg/core.py": "def calc(x: int) -> int:\n    return x + 1\n",
+                "tests/test_core.py": (
+                    "import unittest\n"
+                    "import mypkg\n\n"
+                    "class TestCore(unittest.TestCase):\n"
+                    "    def test_calc(self):\n"
+                    "        self.assertEqual(mypkg.calc(2), 3)\n"
+                ),
+            }
+        )
+        self.assertEqual(kg.impacted_tests(["src/mypkg/core.py"]), ["tests/test_core.py"])
+
 
 if __name__ == "__main__":
     unittest.main()

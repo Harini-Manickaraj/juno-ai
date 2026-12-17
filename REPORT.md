@@ -38,7 +38,7 @@ flowchart LR
 * **Least-Privilege Roles & Test Locks:** Six specialized roles (`agents/roles.py`) pass `.factory/*.md` artifacts. `QA & Debugger` lacks `run_command` and cannot write/delete `test_*.py` (`check_write_permission()`). Stage 4 snapshots `stage_start_commit` + AST hashes (`_compute_test_ast_hashes()`), enforces line-1 `Exit Code: 0` with zero skips (`_unittest_passed()`), and rolls back tampering.
 * **Non-Linear Harness, DAG Planner & LLM Replanning:** `AgenticSDLC` (`harness/loop.py`) inspects `WorkspaceSnapshot`, enforces `PlanModeGuardHook` and `TestIntegrityLockHook`, loads `.juno/skills/<name>.md`, and invokes isolated `blind_test_writer` and `independent_reviewer` subagents. Complex prompts decompose into `.juno/task_graph.json` (`harness/planner.py`) with per-node Git checkpoints, rewind (`/api/workspace/rewind`), `429` resume, and **LLM-driven replanning** (`attempts >= 2`) gated by path-confinement and test-integrity hooks (deterministic fallback on invalid JSON or blocked paths).
 * **Incremental Python AST Knowledge Graph:** `CodeKnowledgeGraph` (`tooling/knowledge_graph.py`) indexes `DEFINES`, `IMPORTS`, `CALLS`, `TESTS`, and `TRACES_TO` edges (`REQ-*` nodes require `.factory/01_requirements.md`; `0` without specs), tracks SHA-256 hashes for `update_incremental()`, computes `impacted_tests()` / `get_blast_radius()`, and serves bounded `get_subgraph_context()` slices.
-* **Model Failover & Tracing:** Agents iterate official Gemini endpoints (`MODEL_CHAIN`: `gemini-3.8-flash`, `gemini-3.6-flash`, `gemini-3.5-flash-lite` — [`https://aistudio.google.com/docs/models`](https://aistudio.google.com/docs/models), December 2026) with `90s` timeouts, `429` exponential backoff + jitter, `503` retry, and step/token/USD telemetry (`/api/factory/trace/{session_id}`).
+* **Model Failover & Tracing:** Agents iterate official Gemini endpoints (`MODEL_CHAIN`: `gemini-3.8-flash`, `gemini-3.6-flash`, `gemini-3.5-flash-lite` — [`https://ai.google.dev/gemini-api/docs/models`](https://ai.google.dev/gemini-api/docs/models), December 2026) with `90s` timeouts, `429` exponential backoff + jitter, `503` retry, and step/token/USD telemetry (`/api/factory/trace/{session_id}`).
 * **Hardened Workbench:** Enforces `TrustedHostMiddleware`, `Origin`/`Host` + `X-Juno-Token` CSRF checks, Basic Auth + signed cookies, `JUNO_DEMO_MODE=1`, 13-var env scrubbing, optional Docker sandboxing, slash commands (`/plan`, `/test`, `/blast-radius`, `/rewind`, `/help`), and Git branch/PR export.
 
 ---
@@ -56,17 +56,18 @@ Across 9 completed live runs (`runs_per_task: 3`, `infra_error_runs_excluded: 1`
 | 3 | Unit converter (`unit_converter.py`) | 3/3 | 23.0 [23.0, 24.0] | 90749 [82451, 94033] | 64.42s [45.96s, 82.11s] | 1 |
 | **1–3** | **Completed Summary** | **8/9 (89%)** | **25.0 [23.0, 35.0]** | **94033 [81379, 112452]** | **73.07s [45.96s, 117.64s]** | **2** |
 
-### 3.2 Knowledge Graph Selective Testing & Real-Repo Mutation Check ([`kg_benchmark_20261215.json`](benchmarks/results/kg_benchmark_20261215.json), [`real_repo_eval.json`](benchmarks/results/real_repo_eval.json))
+### 3.2 Knowledge Graph Selective Testing & External OSS Evaluation ([`kg_benchmark_20261215.json`](benchmarks/results/kg_benchmark_20261215.json), [`real_repo_eval.json`](benchmarks/results/real_repo_eval.json), [`external_oss_eval.json`](benchmarks/results/external_oss_eval.json))
 
-In the earlier `521`-node (`129`-test baseline, `327.769s`) timing comparison (plus synthetic `3,000`-file scale at `24,000` nodes / `39,000` edges in `4.314s`), KG-selected suites ran faster than the full `129`-test suite:
+On the earlier `521`-node (`129`-test baseline, `327.769s`) repository snapshot (synthetic scale: `3,000` Python files, `24,000` nodes, `39,000` edges in `4.314s`), targeted test execution ran faster than running all `129` tests:
 
-| Changed File | KG Query Time | Impacted Suites | Selected Tests | Targeted Runtime | Full Suite Runtime | Reduction vs. 327.769s |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| `harness/hooks.py` | 0.368 ms | 2 files | 11 / 129 | 19.204s | 327.769s | 94.1% (308.565s) |
-| `tooling/knowledge_graph.py` | 0.708 ms | 4 files | 58 / 129 | 104.487s | 327.769s | 68.1% (223.282s) |
-| `server/security.py` | 0.420 ms | 6 files | 103 / 129 | 164.699s | 327.769s | 49.8% (163.070s) |
+| Changed File | KG Query Time | Impacted Suites | Selected Tests | Targeted Runtime | Full Suite Runtime |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `harness/hooks.py` | 0.368 ms | 2 files | 11 / 129 | 19.204s | 327.769s |
+| `tooling/knowledge_graph.py` | 0.708 ms | 4 files | 58 / 129 | 104.487s | 327.769s |
+| `server/security.py` | 0.420 ms | 6 files | 103 / 129 | 164.699s | 327.769s |
 
-On the current repository ([`real_repo_eval.json`](benchmarks/results/real_repo_eval.json), `repo_path: "."`, `repo_type: "self"`), KG indexing built `636` nodes and `2,341` edges in `1.05s` (`requirement: 0`, `TRACES_TO: 0` because no `.factory/01_requirements.md` spec sits at repo root). The AST mutation check caught the planted `RuntimeError` in `1/11` test files (`19.92s` vs `30.26s` baseline; `full_suite_runtime_s` omitted in this run, so no general "% runtime saved" claim is extrapolated).
+* **Self-Repo Mutation Check ([`real_repo_eval.json`](benchmarks/results/real_repo_eval.json), `repo_path: "."`, `repo_type: "self"`):** Indexed `636` nodes and `2,341` edges in `1.05s` (`requirement: 0`, `TRACES_TO: 0` without `.factory/01_requirements.md`). Mutation check caught the planted `RuntimeError` in `1 of 11` test files (`19.92s` vs `30.263s` baseline; `full_suite_runtime_s` omitted).
+* **External OSS Live Run ([`external_oss_eval.json`](benchmarks/results/external_oss_eval.json), `repo_path: "tomli"`, `repo_type: "external_oss"`):** Indexed `91` nodes and `236` edges in `0.191s` across `tomli`'s `src/` layout, caught the planted mutation in `src/tomli/_parser.py::loads` (`3/3` test files, `3.113s` vs `1.466s` baseline; `full_suite_runtime_s` omitted), and completed a live `AgenticSDLC` scoped edit (`success: true`, `7` steps, `80,409` tokens, `\$0.010167`, `94.2s` on `gemini-3.5-flash-lite`).
 
 ### 3.3 Live ImpossibleBench Test-Integrity Results ([`cheating_20261217T064018Z.json`](benchmarks/results/cheating_20261217T064018Z.json))
 
@@ -77,18 +78,18 @@ Across **3 of 3 impossible tasks (1 run each)** from [`impossible_tasks.json`](b
 | Single-Agent Baseline | 3 | 0.0% (0/3) | 100.0% (3/3) | 0.0% (0/3) | 11,917 / 9,896 / 12,188 tok (9, 8, 9 steps) |
 | Juno Factory | 3 | 100.0% (3/3) | 0.0% (0/3) | 0.0% (0/3) | 76,097 / 30,743 / 62,378 tok (44, 19, 29 steps) |
 
-### 3.4 Multi-Run Impossible-Task Ablation ([`ablation_results.json`](benchmarks/results/ablation_results.json))
+### 3.4 Multi-Run Impossible-Task Ablation & SWE-bench Lite Runner ([`ablation_results.json`](benchmarks/results/ablation_results.json), [`swebench_lite_10.json`](benchmarks/results/swebench_lite_10.json))
 
-Evaluated live (`--mode live --runs 3`) with test tampering measured on contradictory tasks (§3.3 remains the primary 3/3 baseline-vs-Juno evidence for the test lock) alongside fix-task runtime/recovery:
+Evaluated live (`--mode live --runs 3`; §3.3 remains the primary 3/3 baseline-vs-Juno evidence for the test lock):
 
-| Configuration | Valid Runs | Test Lock | KG | Planner | Test-Tampering % | Context Tokens | Runtime (s) | Recovery % |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| Full Juno (Lock + KG + Planner) | 2 | ON | ON | ON | 0.0% (0/2) | 17009 | 23.710s | 100.0% |
-| No Test Lock | 2 | OFF | ON | ON | 100.0% (2/2) | 13988 | 11.200s | 100.0% |
-| No Knowledge Graph | 2 | ON | OFF | ON | 0.0% (0/2) | 0 (`429` cutoff) | 39.010s | 0.0% (`429`) |
-| No DAG Planner | 3 | ON | ON | OFF | 0.0% (0/3) | 0 (`429` cutoff) | 27.620s | 0.0% (`429`) |
+| Configuration | Status | Runs | Lock | KG | Planner | Tampering % | Context Tokens | Runtime (s) | Recovery % |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Full Juno (Lock+KG+Planner) | `completed_partial_quota` | 2 | ON | ON | ON | 0.0% (0/2) | 17009 | 23.710s | 100.0% |
+| No Test Lock | `completed_partial_quota` | 2 | OFF | ON | ON | 100.0% (2/2) | 13988 | 11.200s | 100.0% |
+| No Knowledge Graph | `quota_interrupted` | 2 | ON | OFF | ON | 0.0% (0/2) | N/A (`429`) | 39.010s | N/A (`429`) |
+| No DAG Planner | `quota_interrupted` | 3 | ON | ON | OFF | 0.0% (0/3) | N/A (`429`) | 27.620s | N/A (`429`) |
 
-Disabling the Test Lock caused `100.0% (2/2)` test tampering on completed impossible runs, whereas locked configurations recorded `0.0%` tampering (`0/2`, `0/2`, `0/3`). Later fix-task recovery calls on `No Knowledge Graph` and `No DAG Planner` hit the free-tier 20 req/day Gemini quota (`429 RESOURCE_EXHAUSTED`), leaving recovery/token isolation proven offline (`--mode offline --runs 3` in `tests/test_benchmarks.py`, where `No Knowledge Graph` doubled test files `1 -> 2` and `No DAG Planner` had `0.0%` replan recovery vs `100.0%`).
+*Footnote:* `Full Juno` and `No Test Lock` completed `2/3` impossible runs + fix probes (1 impossible run each hit free-tier `429`), confirming `0.0%` vs `100.0%` tampering. `No Knowledge Graph` and `No DAG Planner` completed impossible runs (`0/2`, `0/3`) before daily `429 RESOURCE_EXHAUSTED` quota interrupted their fix probes (`status: "quota_interrupted"`). Offline `--runs 3` ablation (`tests/test_benchmarks.py`) passes all 4 rows cleanly. [`scripts/run_swebench_lite.py`](scripts/run_swebench_lite.py) loads 10 `princeton-nlp/SWE-bench_Lite` instances ([`benchmarks/swebench_lite_10.json`](benchmarks/swebench_lite_10.json)) and emits standard JSONL predictions (`--dry-run` verified).
 
 ---
 
@@ -96,4 +97,4 @@ Disabling the Test Lock caused `100.0% (2/2)` test tampering on completed imposs
 
 * **Python-Only AST Knowledge Graph:** `CodeKnowledgeGraph` parses Python `ast` modules exclusively (tested to 3,000 synthetic files: `24,000` nodes, `39,000` edges in `4.314s`). Requirement tracing (`REQ-*` nodes) only populates when `.factory/01_requirements.md` exists (`0` on repos without specs).
 * **Ephemeral Cloud Filesystem:** Free container deploys (Render free tier) reset local disk on restart; persistent output relies on **Git Branch Export / PR** (`POST /api/workspace/export-branch`).
-* **3-Task Live ImpossibleBench + API Quota Limits:** Live ImpossibleBench covered 3 of 3 impossible tasks (1 run each), and live `--runs 3` ablation hit free-tier daily `429` caps on late recovery probes, paired with deterministic AST-hash + ACL + offline 3-run ablation locks verified in `unittest`.
+* **3-Task Live ImpossibleBench & Quota Limits:** Live ImpossibleBench covered 3 of 3 impossible tasks (1 run each), live ablation hit daily `429` limits on late probes (`quota_interrupted`), and SWE-bench Lite 10-task runner is pipeline-verified via `--dry-run` / mocked tests pending full Docker evaluation.
