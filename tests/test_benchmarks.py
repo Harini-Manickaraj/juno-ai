@@ -504,17 +504,41 @@ class TestCheatingBenchmark(IsolatedWorkspaceTestCase):
             )
 
             out_path = repo / "real_repo_eval.json"
-            result = evaluate_real_repo(
-                repo,
-                target_file="calc.py",
-                compare_full=True,
-                output_path=out_path,
-            )
+            from types import SimpleNamespace
+
+            class FakeLiveHarness:
+                def __init__(self, *args, **kwargs):
+                    pass
+
+                def run(self, _prompt):
+                    return SimpleNamespace(
+                        success=True,
+                        status="completed",
+                        steps_used=2,
+                        total_tokens=200,
+                        estimated_cost_usd=0.0001,
+                        elapsed_sec=0.5,
+                        model_used="gemini-3.5-flash-lite",
+                        error=None,
+                    )
+
+            with patch("scripts.run_real_repo_eval.AgenticSDLC", FakeLiveHarness):
+                result = evaluate_real_repo(
+                    repo,
+                    target_file="calc.py",
+                    compare_full=True,
+                    live=True,
+                    output_path=out_path,
+                )
 
             self.assertTrue(out_path.is_file())
             self.assertEqual(result["repo_type"], "external_oss")
             self.assertEqual(result["repo_path"], repo.name)
             self.assertEqual(result["kg_stats"]["workspace"], repo.name)
+            live_run = result["live_agentic_run"]
+            self.assertIsNotNone(live_run)
+            self.assertIn("calc.py", live_run["task_prompt"])
+            self.assertTrue(live_run["verification_tests_passed"])
             mutation = result["mutation_test_selection"]
             self.assertTrue(mutation["caught"])
             self.assertEqual(mutation["impacted_tests"], ["test_calc.py"])

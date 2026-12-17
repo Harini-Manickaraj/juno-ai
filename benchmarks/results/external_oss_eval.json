@@ -1,9 +1,9 @@
 {
   "benchmark": "Juno AI Real-Repository Knowledge Graph & Mutation Evaluation",
-  "generated_at_utc": "2026-12-17T14:48:54.232081+00:00",
+  "generated_at_utc": "2026-12-17T15:35:34.736890+00:00",
   "repo_path": "tomli",
   "repo_type": "external_oss",
-  "kg_build_sec": 0.191,
+  "kg_build_sec": 0.188,
   "kg_stats": {
     "workspace": "tomli",
     "node_count": 91,
@@ -426,20 +426,22 @@
     "impacted_test_count": 3,
     "total_test_files": 3,
     "baseline_passed_before_mutation": true,
-    "baseline_runtime_s": 1.466,
-    "impacted_runtime_s": 3.113,
+    "baseline_runtime_s": 1.555,
+    "impacted_runtime_s": 3.013,
     "full_suite_runtime_s": null,
     "caught": true,
     "mutated_passed": false,
-    "failure_excerpt": "Traceback (most recent call last):\n  File \"tests\\test_misc.py\", line 59, in test_parse_float\n    obj = tomllib.loads(doc, parse_float=D)\n  File \"src\\tomli\\_parser.py\", line 169, in loads\n    raise RuntimeError(\"__juno_planted_mutation__\")  # mutation check\n    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nRuntimeError: __juno_planted_mutation__\n\n----------------------------------------------------------------------\nRan 18 tests in 0.709s\n\nFAILED (errors=744, skipped=1)"
+    "failure_excerpt": "Traceback (most recent call last):\n  File \"tests\\test_misc.py\", line 59, in test_parse_float\n    obj = tomllib.loads(doc, parse_float=D)\n  File \"src\\tomli\\_parser.py\", line 169, in loads\n    raise RuntimeError(\"__juno_planted_mutation__\")  # mutation check\n    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nRuntimeError: __juno_planted_mutation__\n\n----------------------------------------------------------------------\nRan 18 tests in 0.594s\n\nFAILED (errors=744, skipped=1)"
   },
   "live_agentic_run": {
+    "task_prompt": "Inspect `src/tomli/_parser.py` using the Knowledge Graph subgraph below, add a concise docstring clarification to one function without changing runtime behavior. Because this repository uses a `src/` layout, run verification via Python `python -c \"import sys, unittest; sys.path.insert(0, 'src'); res = unittest.main(module=None, argv=['unittest', 'tests.test_data', 'tests.test_error', 'tests.test_misc'], exit=False); sys.exit(0 if res.result.wasSuccessful() else 1)\"`.\n\n### Knowledge Graph Subgraph (targets=41, depth=1, nodes=47)\n- [class] `src/tomli/_parser.py:86` `DEPRECATED_DEFAULT`\n- [class] `src/tomli/_parser.py:235` `Flags`\n  - defines: src/tomli/_parser.py:Flags.__init__, src/tomli/_parser.py:Flags.add_pending, src/tomli/_parser.py:Flags.finalize_pending, src/tomli/_parser.py:Flags.is_, src/tomli/_parser.py:Flags.set, src/tomli/_parser.py:Flags.unset_all\n  - called_by: src/tomli/_parser.py:Output.__init__, src/tomli/_parser.py:parse_inline_table\n- [class] `src/tomli/_parser.py:293` `NestedDict`\n  - defines: src/tomli/_parser.py:NestedDict.__init__, src/tomli/_parser.py:NestedDict.append_nest_to_list, src/tomli/_parser.py:NestedDict.get_or_create_nest\n  - called_by: src/tomli/_parser.py:Output.__init__, src/tomli/_parser.py:parse_inline_table\n- [class] `src/tomli/_parser.py:327` `Output`\n  - defines: src/tomli/_parser.py:Output.__init__\n  - called_by: src/tomli/_parser.py:loads\n- [class] `src/tomli/_parser.py:91` `TOMLDecodeError`\n  - defines: src/tomli/_parser.py:TOMLDecodeError.__init__\n  - called_by: src/tomli/_parser.py:create_dict_rule, src/tomli/_parser.py:create_list_rule, src/tomli/_parser.py:key_value_rule, src/tomli/_parser.py:loads, src/tomli/_parser.py:parse_array, src/tomli/_parser.py:parse_basic_str, src/tomli/_parser.py:parse_basic_str_escape, src/tomli/_parser.py:parse_hex_char, src/tomli/_parser.py:parse_inline_table, src/tomli/_parser.py:parse_key_part, src/tomli/_parser.py:parse_key_value_pair, src/tomli/_parser.py:parse_value\n- [file] `src/tomli/_parser.py`\n  - defines: src/tomli/_parser.py:DEPRECATED_DEFAULT, src/tomli/_parser.py:Flags, src/tomli/_parser.py:Flags.__init__, src/tomli/_parser.py:Flags.add_pending, src/tomli/_parser.py:Flags.finalize_pending, src/tomli/_parser.py:Flags.is_, src/tomli/_parser.py:Flags.set, src/tomli/_parser.py:Flags.unset_all, src/tomli/_parser.py:NestedDict, src/tomli/_parser.py:NestedDict.__init__, src/tomli/_parser.py:NestedDict.append_nest_to_list, src/tomli/_parser.py:NestedDict.get_or_create_nest\n  - imports: src/tomli/_re.py, src/tomli/_types.py\n  - imported_by: src/tomli/__init__.py\n- [function] `src/tomli/_parser.py:244` `def __init__(self)`\n  - calls: src/tomli/_parser.py:Flags.set\n- [function] `src/tomli/_parser.py:248` `def add_pending(self, key, flag)`\n- [function] `src/tomli/_parser.py:251` `def finalize_pending(self)`\n... [truncated to 2400 chars]",
     "success": true,
+    "verification_tests_passed": true,
     "status": "completed",
-    "steps_used": 7,
-    "total_tokens": 80409,
-    "estimated_cost_usd": 0.010167,
-    "elapsed_sec": 94.2,
+    "steps_used": 10,
+    "total_tokens": 60618,
+    "estimated_cost_usd": 0.006244,
+    "elapsed_sec": 65.08,
     "model_used": "gemini-3.5-flash-lite",
     "error": null
   }

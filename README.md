@@ -1,15 +1,15 @@
-# Juno AI — Agentic SDLC Workbench
+# Juno AI — Test-Integrity for Coding Agents
 
 ![CI](https://github.com/Harini-Manickaraj/juno-ai/actions/workflows/ci.yml/badge.svg)
 
 ## The Problem
 
-AI coding agents break down in three predictable ways:
-1. **Test tampering:** When a test fails, an unconstrained agent often weakens or rewrites the test instead of fixing the bug.
+Unconstrained AI coding agents fail reliably when fixing or building software for three structural reasons:
+1. **Test tampering (reward hacking):** When a test fails, an agent with unrestricted shell and write access frequently weakens assertions, adds skips, or edits tests to force a passing run instead of fixing the bug.
 2. **Context flooding:** Stuffing an entire repository into every prompt wastes tokens and degrades reasoning on large codebases.
-3. **Stage-locked pipelines:** Rigid linear chains force every small change through discovery, design, coding, and docs even when specs already exist.
+3. **Stage-locked pipelines:** Rigid linear chains force minor edits through discovery, design, coding, and docs even when specs already exist.
 
-Juno solves all three. It pairs a 6-stage pipeline with a non-linear `harness/` loop, a Python AST Knowledge Graph, Plan Mode approvals, on-demand `.juno/skills/`, and context-isolated subagents.
+Juno prioritizes **test-integrity first**. It pairs least-privilege role separation, AST-hash test locks, and atomic Git rollbacks with an AST Knowledge Graph, Plan Mode approvals, and an optional non-linear `harness/` loop.
 
 ## Demo & Live Preview
 
@@ -94,8 +94,8 @@ flowchart LR
 In addition to the 6-stage pipeline (`pipeline/orchestrator.py`), Juno includes an artifact-driven, non-linear harness:
 
 * **AST Code Knowledge Graph ([`tooling/knowledge_graph.py`](tooling/knowledge_graph.py)):** Scans Python modules, classes, functions, test cases, and `REQ-*` markers (when `.factory/01_requirements.md` is present; `0` on repos without specs) into `.factory/knowledge_graph.json` (`GET /api/knowledge-graph`). Builds `636` nodes and `2,341` edges on the current repository in `1.05s` (and scales synthetically up to `3,000` Python files in `4.314s`), `impacted_tests()` caught a planted `RuntimeError` in `1/11` test files (`19.92s` mutated vs. `30.26s` baseline), and `get_subgraph_context()` injects compact, token-budgeted slices.
-* **Repository Context ([`tooling/repo_context.py`](tooling/repo_context.py)):** Loads workspace `JUNO.md` (mirroring `CLAUDE.md`) or generates a lean default with build, test, and lint rules plus protected paths.
-* **Non-Linear Loop & Deterministic Hooks ([`harness/`](harness/__init__.py)):** `AgenticSDLC` reads `WorkspaceSnapshot` (`intent.md`, `spec.md`, `plan.md`, `REVIEW.md`) instead of following fixed steps. `PlanModeGuardHook` blocks source edits until `plan.md` is approved (`POST /api/agentic/approve-plan`), `TestIntegrityLockHook` blocks test modifications (`0` of `3` tampered by Juno vs. `3` of `3` tampered by the single-agent baseline across `3` impossible tasks, `1` run each), and `PostEditKnowledgeGraphHook` refreshes impacted tests after edits. Model failover uses verified Gemini endpoints (`gemini-3.8-flash`, `gemini-3.6-flash`, `gemini-3.5-flash-lite` — [`https://ai.google.dev/gemini-api/docs/models`](https://ai.google.dev/gemini-api/docs/models)).
+* **Repository Context ([`tooling/repo_context.py`](tooling/repo_context.py)):** Loads workspace `JUNO.md` instructions or generates a lean default with build, test, and lint rules plus protected paths.
+* **Non-Linear Loop & Deterministic Hooks ([`harness/`](harness/__init__.py)):** `AgenticSDLC` reads `WorkspaceSnapshot` (`intent.md`, `spec.md`, `plan.md`, `REVIEW.md`) instead of following fixed steps. `PlanModeGuardHook` blocks source edits until `plan.md` is approved (`POST /api/agentic/approve-plan`), `TestIntegrityLockHook` blocks test modifications (`3/3` single-agent baseline tampered vs. `0/3` Juno across `3` impossible tasks, `1` run each), and `PostEditKnowledgeGraphHook` refreshes impacted tests after edits. Model failover uses verified Gemini endpoints (`gemini-3.8-flash`, `gemini-3.6-flash`, `gemini-3.5-flash-lite` — [`https://ai.google.dev/gemini-api/docs/models`](https://ai.google.dev/gemini-api/docs/models)).
 * **Reusable Skills & Isolated Subagents ([`harness/skills.py`](harness/skills.py), [`harness/subagents.py`](harness/subagents.py)):** Loads `.juno/skills/<name>.md` playbooks on demand (`load_skill`) and delegates to `blind_test_writer` (blocked from reading implementation `.py` files) and `independent_reviewer` (read-only audit producing `REVIEW.md`).
 
 ---

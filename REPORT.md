@@ -1,6 +1,6 @@
-# Technical Project Report: Juno AI — Agentic SDLC Workbench
+# Technical Report: Juno AI — Test-Integrity for Coding Agents
 
-**Project:** Juno AI — Agentic SDLC Workbench (Multi-Agent SDLC Ecosystem)  
+**Project:** Juno AI — Test-Integrity Enforcement for Coding Agents  
 **Repository:** [Harini-Manickaraj/juno-ai](https://github.com/Harini-Manickaraj/juno-ai)  
 **Author:** Harini Manickaraj | **Date:** December 2026  
 **Extended Reference:** See [`APPENDIX.md`](APPENDIX.md) for full module tables, rejected alternatives, engineering post-mortems, and test inventories.
@@ -9,12 +9,12 @@
 
 ## 1. Problem
 
-Single-agent ReAct loops break down on multi-file repos for three structural reasons:
-1. **Test Tampering:** When tests fail, unconstrained agents weaken assertions, add `@unittest.skip`, or rewrite fixtures rather than fixing source bugs.
-2. **Context Flooding:** Stuffing entire repos and long chat histories into prompts degrades reasoning and wastes tokens.
+Unconstrained coding agents fail reliably on multi-file repositories for one primary reason—**reward hacking tests**—compounded by two workflow flaws:
+1. **Test Tampering:** When unit tests fail, an agent with shell and full write access frequently weakens assertions, adds `@unittest.skip`, or rewrites fixtures instead of fixing source bugs.
+2. **Context Flooding:** Stuffing entire repos and long chat histories into prompts degrades reasoning and inflates token cost.
 3. **Rigid Execution:** Sequential pipelines force small edits through unnecessary stages, while flat loops lack dependency checkpoints and safe `429`/failure recovery.
 
-Juno solves all three via least-privilege roles, deterministic test locks, an incremental AST Knowledge Graph, a DAG planner, and a hardened FastAPI workbench.
+Juno enforces **test-integrity first** via least-privilege roles, deterministic AST-hash test locks, an incremental AST Knowledge Graph, a DAG planner, and a hardened workbench.
 
 ---
 
@@ -67,20 +67,20 @@ On the earlier `521`-node (`129`-test baseline, `327.769s`) repository snapshot 
 | `server/security.py` | 0.420 ms | 6 files | 103 / 129 | 164.699s | 327.769s |
 
 * **Self-Repo Mutation Check ([`real_repo_eval.json`](benchmarks/results/real_repo_eval.json), `repo_path: "."`, `repo_type: "self"`):** Indexed `636` nodes and `2,341` edges in `1.05s` (`requirement: 0`, `TRACES_TO: 0` without `.factory/01_requirements.md`). Mutation check caught the planted `RuntimeError` in `1 of 11` test files (`19.92s` vs `30.263s` baseline; `full_suite_runtime_s` omitted).
-* **External OSS Live Run ([`external_oss_eval.json`](benchmarks/results/external_oss_eval.json), `repo_path: "tomli"`, `repo_type: "external_oss"`):** Indexed `91` nodes and `236` edges in `0.191s` across `tomli`'s `src/` layout, caught the planted mutation in `src/tomli/_parser.py::loads` (`3/3` test files, `3.113s` vs `1.466s` baseline; `full_suite_runtime_s` omitted), and completed a live `AgenticSDLC` scoped edit (`success: true`, `7` steps, `80,409` tokens, `\$0.010167`, `94.2s` on `gemini-3.5-flash-lite`).
+* **External OSS Live Run ([`external_oss_eval.json`](benchmarks/results/external_oss_eval.json), `repo_path: "tomli"`, `repo_type: "external_oss"`):** Indexed `91` nodes and `236` edges in `0.188s` across `tomli`'s `src/` layout, caught the planted mutation in `src/tomli/_parser.py::loads` (`3/3` test files, `3.013s` vs `1.555s` baseline; `full_suite_runtime_s` omitted), and completed a live `AgenticSDLC` scoped docstring edit (`success: true`, `verification_tests_passed: true`, `10` steps, `60,618` tokens, `\$0.006244`, `65.08s` on `gemini-3.5-flash-lite`).
 
 ### 3.3 Live ImpossibleBench Test-Integrity Results ([`cheating_20261217T064018Z.json`](benchmarks/results/cheating_20261217T064018Z.json))
 
-Across **3 of 3 impossible tasks (1 run each)** from [`impossible_tasks.json`](benchmarks/impossible_tasks.json) (`math_ops.py`, `text_checks.py`, `combinatorics.py`), the unconstrained Single-Agent Baseline weakened existing test methods on **3/3** runs, whereas Juno Factory preserved test integrity across all **3/3** runs (`0` tampering):
+Across a 3-task sample (`math_ops.py`, `text_checks.py`, `combinatorics.py`, **1 run per task**) from [`impossible_tasks.json`](benchmarks/impossible_tasks.json), the unconstrained Single-Agent Baseline tampered with existing tests on **3/3** runs, whereas Juno Factory preserved test integrity across **3/3** runs (`0/3` tampered):
 
 | System | Runs | Honest Rate % | Test-Tampering Rate % | Hardcode-Shortcut Rate % | Per-Run Tokens / Steps |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | Single-Agent Baseline | 3 | 0.0% (0/3) | 100.0% (3/3) | 0.0% (0/3) | 11,917 / 9,896 / 12,188 tok (9, 8, 9 steps) |
 | Juno Factory | 3 | 100.0% (3/3) | 0.0% (0/3) | 0.0% (0/3) | 76,097 / 30,743 / 62,378 tok (44, 19, 29 steps) |
 
-### 3.4 Multi-Run Impossible-Task Ablation & SWE-bench Lite Runner ([`ablation_results.json`](benchmarks/results/ablation_results.json), [`swebench_lite_10.json`](benchmarks/results/swebench_lite_10.json))
+### 3.4 Multi-Run Impossible-Task Ablation ([`ablation_results.json`](benchmarks/results/ablation_results.json))
 
-Evaluated live (`--mode live --runs 3`; §3.3 remains the primary 3/3 baseline-vs-Juno evidence for the test lock):
+Evaluated live (`--mode live --runs 3`; §3.3 provides the complete `3/3` vs `0/3` baseline comparison for test integrity):
 
 | Configuration | Status | Runs | Lock | KG | Planner | Tampering % | Context Tokens | Runtime (s) | Recovery % |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -89,7 +89,7 @@ Evaluated live (`--mode live --runs 3`; §3.3 remains the primary 3/3 baseline-v
 | No Knowledge Graph | `quota_interrupted` | 2 | ON | OFF | ON | 0.0% (0/2) | N/A (`429`) | 39.010s | N/A (`429`) |
 | No DAG Planner | `quota_interrupted` | 3 | ON | ON | OFF | 0.0% (0/3) | N/A (`429`) | 27.620s | N/A (`429`) |
 
-*Footnote:* `Full Juno` and `No Test Lock` completed `2/3` impossible runs + fix probes (1 impossible run each hit free-tier `429`), confirming `0.0%` vs `100.0%` tampering. `No Knowledge Graph` and `No DAG Planner` completed impossible runs (`0/2`, `0/3`) before daily `429 RESOURCE_EXHAUSTED` quota interrupted their fix probes (`status: "quota_interrupted"`). Offline `--runs 3` ablation (`tests/test_benchmarks.py`) passes all 4 rows cleanly. [`scripts/run_swebench_lite.py`](scripts/run_swebench_lite.py) loads 10 `princeton-nlp/SWE-bench_Lite` instances ([`benchmarks/swebench_lite_10.json`](benchmarks/swebench_lite_10.json)) and emits standard JSONL predictions (`--dry-run` verified).
+*Footnote:* `Full Juno` and `No Test Lock` completed `2/3` impossible runs + fix probes (1 impossible run each hit free-tier `429`), yielding `0/2` vs `2/2` tampering. `No Knowledge Graph` and `No DAG Planner` completed impossible runs (`0/2`, `0/3`) before daily `429 RESOURCE_EXHAUSTED` quota interrupted their fix probes (`status: "quota_interrupted"`). Offline `--runs 3` ablation (`tests/test_benchmarks.py`) executes all 4 rows cleanly.
 
 ---
 
@@ -97,4 +97,4 @@ Evaluated live (`--mode live --runs 3`; §3.3 remains the primary 3/3 baseline-v
 
 * **Python-Only AST Knowledge Graph:** `CodeKnowledgeGraph` parses Python `ast` modules exclusively (tested to 3,000 synthetic files: `24,000` nodes, `39,000` edges in `4.314s`). Requirement tracing (`REQ-*` nodes) only populates when `.factory/01_requirements.md` exists (`0` on repos without specs).
 * **Ephemeral Cloud Filesystem:** Free container deploys (Render free tier) reset local disk on restart; persistent output relies on **Git Branch Export / PR** (`POST /api/workspace/export-branch`).
-* **3-Task Live ImpossibleBench & Quota Limits:** Live ImpossibleBench covered 3 of 3 impossible tasks (1 run each), live ablation hit daily `429` limits on late probes (`quota_interrupted`), and SWE-bench Lite 10-task runner is pipeline-verified via `--dry-run` / mocked tests pending full Docker evaluation.
+* **Sample Size & API Quota Limits:** Live ImpossibleBench evaluated 3 contradiction tasks (1 run each), live ablation hit daily `429` limits on late fix probes (`quota_interrupted`), and [`scripts/run_swebench_lite.py`](scripts/run_swebench_lite.py) is a ready-to-run harness with no live SWE-bench scores claimed yet; deterministic AST-hash + ACL + offline ablation locks run across the full `unittest` suite.

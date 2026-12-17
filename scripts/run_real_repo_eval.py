@@ -358,8 +358,13 @@ def evaluate_real_repo(
             )
             harness = AgenticSDLC(temp_repo, mode="execute", max_steps=10, use_planner=False)
             res = harness.run(prompt)
+            verification_passed, _, _ = _run_unittest_targets(
+                temp_repo, blast["impacted_tests"] or None
+            )
             live_result = {
+                "task_prompt": prompt,
                 "success": res.success,
+                "verification_tests_passed": bool(verification_passed),
                 "status": res.status,
                 "steps_used": res.steps_used,
                 "total_tokens": res.total_tokens,
