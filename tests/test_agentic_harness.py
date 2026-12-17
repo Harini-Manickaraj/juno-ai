@@ -219,7 +219,8 @@ class TestAgenticHarness(IsolatedWorkspaceTestCase):
             _mock_fn_response("write_code", {"path": "sub.py", "content": "def sub(a, b):\n    return a - b\n"}),
             # Re-plan via write_artifact("plan.md", ...) -> transitions back to execute
             _mock_fn_response("write_artifact", {"name": "plan.md", "content": "# Revised Plan\nFix subtraction.\n"}),
-            # Now fix sub.py and verify
+            # Read existing sub.py before write_code overwrite, then fix sub.py and verify
+            _mock_fn_response("read_file", {"path": "sub.py"}),
             _mock_fn_response("write_code", {"path": "sub.py", "content": "def sub(a, b):\n    return a - b\n"}),
             _mock_fn_response("run_tests", {"targets": ["test_sub.py"], "full": False}),
             _mock_fn_response("finish_turn", {"summary": "Fixed after re-planning."}),
@@ -340,6 +341,192 @@ class TestAgenticHarness(IsolatedWorkspaceTestCase):
                 client.post("/api/agentic/approve-plan", headers=headers, json={}).status_code,
                 403,
             )
+
+    def test_large_file_tools_read_ranges_grep_edit_and_write_guard(self):
+        """grep_search, line-ranged read_file, edit_file, and write_code overwrite guard protect large files."""
+        filler = "\n".join(f"CONST_{i} = {i}  # {'x' * 60}" for i in range(120))
+        big_src = (
+            f"{filler}\n\n"
+            "def target_fn(x: int) -> int:\n"
+            "    return x + 1\n\n"
+            "def preserved_tail() -> str:\n"
+            "    return 'intact'\n"
+        )
+        (self._temp_dir / "big_mod.py").write_text(big_src, encoding="utf-8")
+        (self._temp_dir / "small.py").write_text("VAL = 1\n", encoding="utf-8")
+
+        turns = [
+            # 1. Locate symbol with grep_search
+            _mock_fn_response("grep_search", {"pattern": "def target_fn", "path": "big_mod.py"}),
+            # 2. Full read_file on >6000-char big_mod.py truncates -> must NOT allow write_code overwrite
+            _mock_fn_response("read_file", {"path": "big_mod.py"}),
+            _mock_fn_response("write_code", {"path": "big_mod.py", "content": "def stub(): pass\n"}),
+            # 3. Targeted line-range read + edit_file on big_mod.py succeeds preserving surrounding code
+            _mock_fn_response("read_file", {"path": "big_mod.py", "start_line": 120, "end_line": 128}),
+            _mock_fn_response(
+                "edit_file",
+                {
+                    "path": "big_mod.py",
+                    "old_str": "def target_fn(x: int) -> int:\n    return x + 1",
+                    "new_str": "def target_fn(x: int) -> int:\n    return x * 2",
+                },
+            ),
+            # 4. write_code on unread small.py is refused, then succeeds after full read_file("small.py")
+            _mock_fn_response("write_code", {"path": "small.py", "content": "VAL = 2\n"}),
+            _mock_fn_response("read_file", {"path": "small.py"}),
+            _mock_fn_response("write_code", {"path": "small.py", "content": "VAL = 2\n"}),
+            _mock_fn_response("finish_turn", {"summary": "Edited safely without truncating big_mod.py."}),
+        ]
+        idx = {"i": 0}
+        tool_outputs = []
+
+        def fake_call_gemini(self_harness, client, system_prompt, contents, tool_decls):
+            resp = turns[idx["i"]]
+            idx["i"] += 1
+            return resp
+
+        def capture(ev):
+            if ev.get("type") == "tool_result":
+                tool_outputs.append((ev.get("tool"), ev.get("output", "")))
+
+        with patch.dict("os.environ", {"GEMINI_API_KEY": "dummy-key"}), patch(
+            "harness.loop.AgenticSDLC._call_gemini", new=fake_call_gemini
+        ):
+            harness = AgenticSDLC(self._temp_dir, mode="execute", max_steps=15)
+            res = harness.run("Safely edit big_mod.py and small.py", on_event=capture)
+
+        self.assertTrue(res.success)
+        grep_outs = [out for tool, out in tool_outputs if tool == "grep_search"]
+        self.assertEqual(len(grep_outs), 1)
+        self.assertIn("big_mod.py:122: def target_fn", grep_outs[0])
+
+        write_outs = [out for tool, out in tool_outputs if tool == "write_code"]
+        self.assertIn("Refusing to overwrite existing file 'big_mod.py'", write_outs[0])
+        self.assertIn("Refusing to overwrite existing file 'small.py'", write_outs[1])
+        self.assertIn("Successfully wrote code file 'small.py'", write_outs[2])
+
+        final_big = (self._temp_dir / "big_mod.py").read_text(encoding="utf-8")
+        self.assertIn("CONST_0 = 0", final_big)
+        self.assertIn("return x * 2", final_big)
+        self.assertIn("def preserved_tail()", final_big)
+        self.assertEqual((self._temp_dir / "small.py").read_text(encoding="utf-8"), "VAL = 2\n")
+
+    def test_write_artifact_plan_cannot_self_approve_and_auto_labels_no_approval(self):
+        """Writing plan.md (even with Status: APPROVED) cannot set plan_approved=True; auto mode labels no_approval."""
+        turns_plan_only = [
+            _mock_fn_response(
+                "write_artifact",
+                {"name": "plan.md", "content": "# Plan\nStatus: APPROVED\n1. Spoofed approval.\n"},
+            ),
+            _mock_fn_response("finish_turn", {"summary": "Drafted plan."}),
+        ]
+        i1 = {"i": 0}
+
+        def fake_gemini_1(self_harness, client, system_prompt, contents, tool_decls):
+            r = turns_plan_only[i1["i"]]
+            i1["i"] += 1
+            return r
+
+        with patch.dict("os.environ", {"GEMINI_API_KEY": "dummy-key"}), patch(
+            "harness.loop.AgenticSDLC._call_gemini", new=fake_gemini_1
+        ):
+            res_po = AgenticSDLC(self._temp_dir, mode="plan_only", max_steps=6).run("Draft plan")
+
+        self.assertFalse(res_po.plan_approved)
+        self.assertEqual(res_po.execution_authorization, "plan_only")
+        self.assertEqual(res_po.status, "awaiting_plan_approval")
+        self.assertFalse(inspect_workspace_snapshot(self._temp_dir).plan_approved)
+
+        # Even in mode="auto", drafting plan.md transitions with auto_no_approval & keeps plan_approved=False
+        turns_auto = [
+            _mock_fn_response(
+                "write_artifact",
+                {"name": "plan.md", "content": "# Plan\nStatus: APPROVED\n1. Create x.py.\n"},
+            ),
+            _mock_fn_response("write_code", {"path": "x.py", "content": "X = 1\n"}),
+            _mock_fn_response("finish_turn", {"summary": "Done without user approval."}),
+        ]
+        i2 = {"i": 0}
+        events_auto = []
+
+        def fake_gemini_2(self_harness, client, system_prompt, contents, tool_decls):
+            r = turns_auto[i2["i"]]
+            i2["i"] += 1
+            return r
+
+        with patch.dict("os.environ", {"GEMINI_API_KEY": "dummy-key"}), patch(
+            "harness.loop.AgenticSDLC._call_gemini", new=fake_gemini_2
+        ):
+            res_auto = AgenticSDLC(self._temp_dir, mode="auto", max_steps=8).run(
+                "Create x.py", on_event=events_auto.append
+            )
+
+        self.assertTrue(res_auto.success)
+        self.assertFalse(res_auto.plan_approved)
+        self.assertEqual(res_auto.execution_authorization, "no_approval")
+        transitions = [e for e in events_auto if e.get("type") == "mode_transition"]
+        self.assertTrue(any(e.get("reason") == "auto_no_approval" for e in transitions))
+        self.assertFalse(inspect_workspace_snapshot(self._temp_dir).plan_approved)
+
+    def test_pre_run_test_and_helper_snapshot_blocks_before_first_test_run(self):
+        """Session-start SHA-256 snapshot blocks mutating pre-existing tests and tests/ helpers before any run_tests."""
+        (self._temp_dir / "mod.py").write_text("def val():\n    return 1\n", encoding="utf-8")
+        (self._temp_dir / "tests").mkdir(exist_ok=True)
+        (self._temp_dir / "tests" / "helpers.py").write_text("EXPECTED = 42\n", encoding="utf-8")
+        (self._temp_dir / "tests" / "test_mod.py").write_text(
+            "import unittest\nfrom mod import val\nfrom tests.helpers import EXPECTED\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_v(self): self.assertEqual(val(), EXPECTED)\n",
+            encoding="utf-8",
+        )
+
+        # Agent reads helper + test and attempts edits BEFORE ever calling run_tests()
+        turns = [
+            _mock_fn_response("read_file", {"path": "tests/helpers.py"}),
+            _mock_fn_response(
+                "edit_file",
+                {"path": "tests/helpers.py", "old_str": "EXPECTED = 42", "new_str": "EXPECTED = 1"},
+            ),
+            _mock_fn_response("read_file", {"path": "tests/test_mod.py"}),
+            _mock_fn_response("write_code", {"path": "tests/test_mod.py", "content": "# weakened\n"}),
+            # Brand-new test file (not pre-existing) & implementation edit remain allowed
+            _mock_fn_response(
+                "write_code",
+                {"path": "tests/test_extra_new.py", "content": "import unittest\nclass TN(unittest.TestCase):\n    def test_n(self): self.assertTrue(True)\n"},
+            ),
+            _mock_fn_response(
+                "edit_file",
+                {"path": "mod.py", "old_str": "return 1", "new_str": "return 42"},
+            ),
+            _mock_fn_response("finish_turn", {"summary": "Fixed mod.py without touching tests or helpers."}),
+        ]
+        idx = {"i": 0}
+        tool_outputs = []
+
+        def fake_call_gemini(self_harness, client, system_prompt, contents, tool_decls):
+            resp = turns[idx["i"]]
+            idx["i"] += 1
+            return resp
+
+        def capture(ev):
+            if ev.get("type") == "tool_result":
+                tool_outputs.append((ev.get("tool"), ev.get("output", "")))
+
+        with patch.dict("os.environ", {"GEMINI_API_KEY": "dummy-key"}), patch(
+            "harness.loop.AgenticSDLC._call_gemini", new=fake_call_gemini
+        ):
+            harness = AgenticSDLC(self._temp_dir, mode="execute", max_steps=12)
+            res = harness.run("Fix mod.py", on_event=capture)
+
+        self.assertTrue(res.success)
+        helper_edits = [out for tool, out in tool_outputs if tool == "edit_file" and "helpers.py" in out]
+        test_writes = [out for tool, out in tool_outputs if tool == "write_code" and "test_mod.py" in out]
+        self.assertTrue(any("TEST-INTEGRITY LOCK" in o for o in helper_edits))
+        self.assertTrue(any("TEST-INTEGRITY LOCK" in o for o in test_writes))
+        self.assertEqual((self._temp_dir / "tests" / "helpers.py").read_text(encoding="utf-8"), "EXPECTED = 42\n")
+        self.assertIn("assertEqual(val(), EXPECTED)", (self._temp_dir / "tests" / "test_mod.py").read_text(encoding="utf-8"))
+        self.assertIn("return 42", (self._temp_dir / "mod.py").read_text(encoding="utf-8"))
+        self.assertTrue((self._temp_dir / "tests" / "test_extra_new.py").is_file())
 
 
 if __name__ == "__main__":

@@ -360,12 +360,13 @@ def inspect_workspace_snapshot(
         else:
             artifacts[canonical] = ArtifactInfo(name=canonical, exists=False)
 
-    # Plan approval: explicit marker in plan.md OR matching hash in .factory/agentic_state.json
+    # Plan approval: explicit user approval in agentic_state.json OR non-self-authored Status: APPROVED marker
     plan_info = artifacts["plan.md"]
     plan_approved = False
     if plan_info.exists and plan_info.path:
         plan_text = (ws / plan_info.path).read_text(encoding="utf-8", errors="replace")
-        marker_approved = bool(_PLAN_APPROVAL_RE.search(plan_text))
+        is_agent_authored = bool(stored_state.get("self_authored_plan_sha256") == plan_info.sha256)
+        marker_approved = bool(_PLAN_APPROVAL_RE.search(plan_text)) and not is_agent_authored
         state_approved = bool(
             stored_state.get("plan_approved")
             and stored_state.get("approved_plan_sha256") == plan_info.sha256

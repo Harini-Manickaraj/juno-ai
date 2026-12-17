@@ -364,6 +364,7 @@ class TestTaskPlannerAndBackoff(IsolatedWorkspaceTestCase):
         fresh_graph.save()
 
         scripted = [
+            _mock_fn_response("read_file", {"path": "mul.py"}),
             _mock_fn_response("write_code", {"path": "mul.py", "content": "def mul(a, b):\n    return a + b\n"}),
             _mock_fn_response("finish_turn", {"summary": "Attempt 1"}),
             _mock_fn_response("write_code", {"path": "mul.py", "content": "def mul(a, b):\n    return a - b\n"}),

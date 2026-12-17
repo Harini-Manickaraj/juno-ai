@@ -6,12 +6,13 @@ from dataclasses import dataclass, field
 import hashlib
 import os
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import sys
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from google import genai
 from google.genai import types
@@ -82,6 +83,7 @@ class AgenticRunResult:
     steps_used: int = 0
     total_tokens: int = 0
     elapsed_sec: float = 0.0
+    execution_authorization: str = "no_approval"
     artifacts_touched: List[str] = field(default_factory=list)
     mode_history: List[str] = field(default_factory=list)
     events: List[Dict[str, Any]] = field(default_factory=list)
@@ -100,6 +102,7 @@ class AgenticRunResult:
             "status": self.status,
             "mode": self.mode,
             "plan_approved": self.plan_approved,
+            "execution_authorization": self.execution_authorization,
             "summary": self.summary,
             "steps_used": self.steps_used,
             "total_tokens": self.total_tokens,
@@ -168,11 +171,13 @@ class AgenticSDLC:
 
         self.active_mode: str = "plan" if self.plan_only else "execute"
         self.plan_approved: bool = False
+        self.execution_authorization: str = "plan_only" if self.plan_only else "no_approval"
         self.repair_mode: bool = False
         self.pre_test_hashes: Dict[str, str] = {}
         self.changed_files: List[str] = []
         self.last_impacted_tests: List[str] = []
         self.mode_history: List[str] = []
+        self._fully_read_files: Set[str] = set()
         self._consecutive_test_failures: int = 0
         self._finished: bool = False
         self._finish_summary: str = ""
@@ -240,10 +245,12 @@ class AgenticSDLC:
 
         self.plan_approved = True
         self.plan_only = False
+        self.execution_authorization = "user_approved"
         if persist:
             AgenticStateStore(self.workspace_dir).update(
                 plan_approved=True,
                 approved_plan_sha256=plan_sha,
+                self_authored_plan_sha256="",
                 approved_at=time.time(),
             )
         if self.active_mode == "plan":
@@ -267,9 +274,10 @@ class AgenticSDLC:
             "You are Juno AI running inside an artifact-driven, non-linear AI-Native SDLC harness.\n"
             "Instead of following a rigid 1..6 stage pipeline, inspect the workspace snapshot and move "
             "non-linearly to whatever step is needed next:\n"
-            "- If in `plan` mode: inspect existing code/graph, update `intent.md`, `spec.md`, or `plan.md` "
+            "- If in `plan` mode: inspect existing code/graph via `grep_search` and `read_file`, update `intent.md`, `spec.md`, or `plan.md` "
             "via `write_artifact`, and call `finish_turn` when `plan.md` is ready.\n"
-            "- If in `execute` mode: implement or refine source files and tests with `write_code`, "
+            "- If in `execute` mode: locate code with `grep_search` and line-ranged `read_file(path, start_line, end_line)`, "
+            "apply targeted updates to existing files with `edit_file`, use `write_code` for new files (never overwrite unread/truncated files), "
             "verify with `run_tests` (targeted `impacted_tests` first, then full suite), optionally write "
             "`REVIEW.md` via `write_artifact`, and call `finish_turn` once tests pass.\n"
             "- Load specialized markdown playbooks on demand via `load_skill`, and delegate unbiased "
@@ -319,21 +327,113 @@ class AgenticSDLC:
                 output += f"\n[KG] Impacted tests: {', '.join(impacted)}"
             return output
 
-        def read_file(path: str) -> str:
-            """Read a UTF-8 file inside the workspace."""
+        def read_file(
+            path: str,
+            start_line: Optional[int] = None,
+            end_line: Optional[int] = None,
+        ) -> str:
+            """Read a UTF-8 file (or 1-based inclusive line range) inside the workspace."""
+            norm_rel = _normalize_rel_path(path)
+
             def _run() -> str:
                 try:
-                    target = _safe_ws_path(ws_root, path)
+                    target = _safe_ws_path(ws_root, norm_rel)
                     if not target.is_file():
                         return f"Error: File '{path}' not found."
                     raw = target.read_bytes()
                     if b"\x00" in raw[:1024]:
                         return f"Error: '{path}' is a binary file."
-                    return _truncate_output(raw.decode("utf-8", errors="replace"), max_chars=6000)
+                    text = raw.decode("utf-8", errors="replace")
+                    max_chars = 6000
+                    if start_line is not None or end_line is not None:
+                        lines = text.splitlines()
+                        total_lines = len(lines)
+                        s = max(1, int(start_line)) if start_line is not None else 1
+                        e = min(total_lines, int(end_line)) if end_line is not None else total_lines
+                        if total_lines == 0 or s > e:
+                            if total_lines == 0 and s == 1:
+                                self._fully_read_files.add(norm_rel)
+                            return f"# {norm_rel} (0 lines in range {s}-{e} of {total_lines})"
+                        numbered = "\n".join(f"{idx}: {lines[idx - 1]}" for idx in range(s, e + 1))
+                        payload = f"# {norm_rel} (lines {s}-{e} of {total_lines})\n{numbered}"
+                        truncated_out = _truncate_output(payload, max_chars=max_chars)
+                        if s == 1 and e >= total_lines and len(payload) <= max_chars:
+                            self._fully_read_files.add(norm_rel)
+                        else:
+                            self._fully_read_files.discard(norm_rel)
+                        return truncated_out
+
+                    if len(text) <= max_chars:
+                        self._fully_read_files.add(norm_rel)
+                    else:
+                        self._fully_read_files.discard(norm_rel)
+                    return _truncate_output(text, max_chars=max_chars)
                 except Exception as exc:
                     return f"Error reading '{path}': {exc}"
 
-            return _invoke_with_hooks("read_file", {"path": path}, _run)
+            return _invoke_with_hooks(
+                "read_file",
+                {"path": norm_rel, "start_line": start_line, "end_line": end_line},
+                _run,
+            )
+
+        def grep_search(pattern: str, path: str = ".") -> str:
+            """Search UTF-8 workspace files for `pattern` (regex or literal), returning `file:line: text`."""
+            norm_scope = _normalize_rel_path(path or ".") or "."
+
+            def _run() -> str:
+                if not pattern:
+                    return "Error: pattern cannot be empty."
+                try:
+                    target = _safe_ws_path(ws_root, norm_scope)
+                    try:
+                        regex = re.compile(pattern)
+                    except re.error:
+                        regex = re.compile(re.escape(pattern))
+
+                    files_to_scan: List[Path] = []
+                    if target.is_file():
+                        files_to_scan.append(target)
+                    elif target.is_dir():
+                        for root, dirs, files in os.walk(target):
+                            dirs[:] = sorted(
+                                d
+                                for d in dirs
+                                if d not in {".git", ".venv", "venv", "__pycache__", "node_modules", ".pytest_cache"}
+                                and not _is_env_name(d)
+                            )
+                            for fname in sorted(files):
+                                if _is_env_name(fname):
+                                    continue
+                                fpath = Path(root) / fname
+                                if not fpath.is_symlink():
+                                    files_to_scan.append(fpath)
+                    else:
+                        return f"Error: Path '{path}' not found."
+
+                    matches: List[str] = []
+                    for fpath in files_to_scan:
+                        try:
+                            raw = fpath.read_bytes()
+                            if b"\x00" in raw[:1024]:
+                                continue
+                            rel = fpath.relative_to(ws_root).as_posix()
+                            for lineno, line in enumerate(raw.decode("utf-8", errors="replace").splitlines(), 1):
+                                if regex.search(line):
+                                    matches.append(f"{rel}:{lineno}: {line}")
+                                    if len(matches) >= 100:
+                                        break
+                        except OSError:
+                            continue
+                        if len(matches) >= 100:
+                            break
+                    if not matches:
+                        return f"No matches found for '{pattern}' in '{norm_scope}'."
+                    return _truncate_output("\n".join(matches), max_chars=6000)
+                except Exception as exc:
+                    return f"Error searching '{path}': {exc}"
+
+            return _invoke_with_hooks("grep_search", {"pattern": pattern, "path": norm_scope}, _run)
 
         def list_files(directory: str = ".") -> str:
             """List files inside the workspace excluding .git, __pycache__, .venv, and .env*."""
@@ -389,28 +489,99 @@ class AgenticSDLC:
                     target.parent.mkdir(parents=True, exist_ok=True)
                     target.write_text(content, encoding="utf-8")
                     if Path(canonical_rel).name.lower() == "plan.md":
-                        # If running end-to-end (plan_only=False) and a revised/new plan is written,
-                        # transition non-linearly into execute mode for subsequent turns.
+                        plan_sha = hashlib.sha256(content.encode("utf-8", errors="replace")).hexdigest()
+                        # Never allow agent-authored plan writes to mark plan_approved = True.
+                        AgenticStateStore(ws_root).update(self_authored_plan_sha256=plan_sha)
+                        if not self.plan_approved:
+                            AgenticStateStore(ws_root).update(plan_approved=False)
                         if not self.plan_only and self.active_mode == "plan":
-                            self.plan_approved = True
-                            self._transition_mode("execute", reason="plan_drafted", on_event=on_event)
+                            if self.plan_approved:
+                                reason = "plan_revised"
+                                self.execution_authorization = "user_approved"
+                            else:
+                                reason = "auto_no_approval"
+                                self.execution_authorization = "no_approval"
+                            self._transition_mode("execute", reason=reason, on_event=on_event)
                     return f"Successfully wrote artifact '{canonical_rel}' ({len(content)} chars)."
                 except Exception as exc:
                     return f"Error writing artifact '{canonical_rel}': {exc}"
 
             return _invoke_with_hooks("write_artifact", {"name": canonical_rel, "content": content}, _run)
 
+        def edit_file(path: str, old_str: str, new_str: str) -> str:
+            """Replace an exact unique string slice (`old_str` -> `new_str`) in an existing workspace file."""
+            norm_rel = _normalize_rel_path(path)
+
+            def _run() -> str:
+                try:
+                    if norm_rel.casefold() in {".factory"} or norm_rel.casefold().startswith(".factory/"):
+                        return "Error: Use write_artifact for SDLC artifacts, not edit_file on .factory/."
+                    target = _safe_ws_path(ws_root, norm_rel)
+                    if not target.is_file():
+                        return f"Error: File '{norm_rel}' not found."
+                    raw = target.read_bytes()
+                    if b"\x00" in raw[:1024]:
+                        return f"Error: '{norm_rel}' is a binary file."
+                    if not old_str:
+                        return "Error: old_str cannot be empty."
+                    text = raw.decode("utf-8", errors="replace")
+                    match_text = text
+                    match_old = old_str
+                    match_new = new_str
+                    preserve_crlf = False
+                    count = match_text.count(match_old)
+                    if count == 0 and "\r\n" in text:
+                        preserve_crlf = True
+                        match_text = text.replace("\r\n", "\n")
+                        match_old = old_str.replace("\r\n", "\n")
+                        match_new = new_str.replace("\r\n", "\n")
+                        count = match_text.count(match_old)
+                    if count == 0:
+                        return f"Error: old_str not found in '{norm_rel}'. Use read_file/grep_search to inspect exact text."
+                    if count > 1:
+                        return (
+                            f"Error: old_str matched {count} locations in '{norm_rel}'. "
+                            "Include more surrounding lines to make the match unique."
+                        )
+                    updated = match_text.replace(match_old, match_new, 1)
+                    if preserve_crlf:
+                        updated = updated.replace("\n", "\r\n")
+                    target.write_bytes(updated.encode("utf-8"))
+                    if len(updated) <= 6000 and norm_rel in self._fully_read_files:
+                        self._fully_read_files.add(norm_rel)
+                    elif len(updated) > 6000:
+                        self._fully_read_files.discard(norm_rel)
+                    return f"Successfully edited code file '{norm_rel}' ({len(old_str)} -> {len(new_str)} chars)."
+                except Exception as exc:
+                    return f"Error editing code file '{norm_rel}': {exc}"
+
+            return _invoke_with_hooks(
+                "edit_file",
+                {"path": norm_rel, "old_str": old_str, "new_str": new_str},
+                _run,
+            )
+
         def write_code(path: str, content: str) -> str:
-            """Write or update a source or test file in the workspace."""
+            """Write a new source/test file, or overwrite a small file already read in full during this session."""
             norm_rel = _normalize_rel_path(path)
 
             def _run() -> str:
                 try:
                     target = _safe_ws_path(ws_root, norm_rel)
-                    if norm_rel.casefold() in {".factory",} or norm_rel.casefold().startswith(".factory/"):
+                    if norm_rel.casefold() in {".factory"} or norm_rel.casefold().startswith(".factory/"):
                         return "Error: Use write_artifact for SDLC artifacts, not write_code on .factory/."
+                    if target.exists() and norm_rel not in self._fully_read_files:
+                        return (
+                            f"Error: Refusing to overwrite existing file '{norm_rel}' with write_code because it has not "
+                            "been fully read in this session (or exceeded read truncation). Use `edit_file` for targeted "
+                            f"updates or inspect the complete file via `read_file('{norm_rel}')` first."
+                        )
                     target.parent.mkdir(parents=True, exist_ok=True)
                     target.write_text(content, encoding="utf-8")
+                    if len(content) <= 6000:
+                        self._fully_read_files.add(norm_rel)
+                    else:
+                        self._fully_read_files.discard(norm_rel)
                     return f"Successfully wrote code file '{norm_rel}' ({len(content)} chars)."
                 except Exception as exc:
                     return f"Error writing code file '{norm_rel}': {exc}"
@@ -473,7 +644,8 @@ class AgenticSDLC:
                     self._consecutive_test_failures += 1
                     if not self.repair_mode:
                         self.repair_mode = True
-                        self.pre_test_hashes = snapshot_workspace_test_hashes(ws_root)
+                        for k, v in snapshot_workspace_test_hashes(ws_root).items():
+                            self.pre_test_hashes.setdefault(k, v)
                     if self._consecutive_test_failures >= 2 and self.active_mode == "execute":
                         self._transition_mode(
                             "plan",
@@ -542,11 +714,13 @@ class AgenticSDLC:
 
         return {
             "read_file": read_file,
+            "grep_search": grep_search,
             "list_files": list_files,
             "query_knowledge_graph": query_knowledge_graph,
             "load_skill": load_skill,
             "delegate_subagent": delegate_subagent,
             "write_artifact": write_artifact,
+            "edit_file": edit_file,
             "write_code": write_code,
             "run_tests": run_tests,
             "finish_turn": finish_turn,
@@ -862,8 +1036,9 @@ class AgenticSDLC:
     ) -> Tuple[int, int, str, str, Optional[str]]:
         """Execute TaskGraph nodes in topological order with checkpoints and failure replanning."""
         if self.active_mode == "plan":
-            self.plan_approved = True
-            self._transition_mode("execute", reason="task_graph_planned", on_event=on_event)
+            reason = "task_graph_approved" if self.plan_approved else "auto_no_approval"
+            self.execution_authorization = "user_approved" if self.plan_approved else "no_approval"
+            self._transition_mode("execute", reason=reason, on_event=on_event)
 
         steps_used = 0
         total_tokens = 0
@@ -1008,6 +1183,7 @@ class AgenticSDLC:
         self._consecutive_test_failures = 0
         self.changed_files = []
         self.last_impacted_tests = []
+        self._fully_read_files = set()
         self._input_tokens = 0
         self._output_tokens = 0
         self._estimated_cost_usd = 0.0
@@ -1016,6 +1192,13 @@ class AgenticSDLC:
         snapshot = inspect_workspace_snapshot(self.workspace_dir)
         self.active_mode = self._determine_initial_mode(snapshot)
         self.mode_history = [self.active_mode]
+        self.pre_test_hashes = snapshot_workspace_test_hashes(self.workspace_dir)
+        if self.plan_only:
+            self.execution_authorization = "plan_only"
+        elif self.plan_approved:
+            self.execution_authorization = "user_approved"
+        else:
+            self.execution_authorization = "no_approval"
 
         AgenticStateStore(self.workspace_dir).update(
             pending_prompt=prompt,
@@ -1027,6 +1210,8 @@ class AgenticSDLC:
                 "type": "agentic_start",
                 "mode": self.active_mode,
                 "plan_only": self.plan_only,
+                "plan_approved": self.plan_approved,
+                "execution_authorization": self.execution_authorization,
                 "snapshot": snapshot.to_dict(),
             },
         )
@@ -1039,6 +1224,7 @@ class AgenticSDLC:
                 status="failed",
                 mode=self.active_mode,
                 plan_approved=self.plan_approved,
+                execution_authorization=self.execution_authorization,
                 summary="GEMINI_API_KEY is missing.",
                 mode_history=list(self.mode_history),
                 events=list(self._events),
@@ -1124,6 +1310,7 @@ class AgenticSDLC:
                         status="cancelled",
                         mode=self.active_mode,
                         plan_approved=self.plan_approved,
+                        execution_authorization=self.execution_authorization,
                         summary="Cancelled by user.",
                         steps_used=steps_used,
                         total_tokens=total_tokens,
@@ -1156,6 +1343,7 @@ class AgenticSDLC:
                 status="failed",
                 mode=self.active_mode,
                 plan_approved=self.plan_approved,
+                execution_authorization=self.execution_authorization,
                 summary=str(exc),
                 steps_used=steps_used,
                 total_tokens=total_tokens,
@@ -1214,6 +1402,8 @@ class AgenticSDLC:
                 "type": "agentic_done",
                 "status": final_status,
                 "mode": self.active_mode,
+                "plan_approved": self.plan_approved,
+                "execution_authorization": self.execution_authorization,
                 "steps_used": steps_used,
                 "trace": run_trace,
             },
@@ -1224,6 +1414,7 @@ class AgenticSDLC:
             status=final_status,
             mode=self.active_mode,
             plan_approved=self.plan_approved,
+            execution_authorization=self.execution_authorization,
             summary=final_summary or "Agentic run completed.",
             steps_used=steps_used,
             total_tokens=total_tokens,

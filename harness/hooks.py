@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import hashlib
 from pathlib import Path
-from typing import Any, Dict, List, Protocol, runtime_checkable
+from typing import Any, Dict, List, Protocol, Set, runtime_checkable
 
 from pipeline.gates import _compute_test_ast_hashes
 from tooling.knowledge_graph import CodeKnowledgeGraph, _is_test_filename, _normalize_rel_path
@@ -34,13 +35,27 @@ def _extract_target_path(args: Dict[str, Any]) -> str:
 
 
 def _is_test_target(rel_posix: str) -> bool:
+    """Return True for test files (`test_*.py`, `*_test.py`) and helper modules under `tests/`/`test/`."""
     if not rel_posix:
         return False
-    return _is_test_filename(rel_posix)
+    if _is_test_filename(rel_posix):
+        return True
+    parts = Path(_normalize_rel_path(rel_posix)).parts
+    return any(part.lower() in {"test", "tests"} for part in parts[:-1]) and rel_posix.endswith(".py")
+
+
+def _snapshotted_test_files(pre_test_hashes: Dict[str, str]) -> Set[str]:
+    files: Set[str] = set()
+    for key in pre_test_hashes:
+        if key.startswith("sha256::"):
+            files.add(key.split("::", 1)[1])
+        else:
+            files.add(key.split("::", 1)[0])
+    return files
 
 
 def snapshot_workspace_test_hashes(workspace_dir: Path) -> Dict[str, str]:
-    """Collect normalized AST hashes for all existing Python test files in `workspace_dir`."""
+    """Collect SHA-256 content hashes and AST hashes for all tests and `tests/` helpers in `workspace_dir`."""
     ws_root = workspace_dir.resolve()
     hashes: Dict[str, str] = {}
     if not ws_root.is_dir():
@@ -52,6 +67,10 @@ def snapshot_workspace_test_hashes(workspace_dir: Path) -> Dict[str, str]:
             continue
         rel = fpath.relative_to(ws_root).as_posix()
         if not _is_test_target(rel):
+            continue
+        try:
+            hashes[f"sha256::{rel}"] = hashlib.sha256(fpath.read_bytes()).hexdigest()
+        except OSError:
             continue
         try:
             hashes.update(_compute_test_ast_hashes(fpath, ws_root))
@@ -156,20 +175,30 @@ class TestIntegrityLockHook:
                 reason=f"[HARNESS BLOCKED] Direct mutation of '{target}' is forbidden.",
             )
 
-        if ctx.repair_mode and _is_test_target(target):
-            target_path = (ctx.workspace_dir / target).resolve()
-            if target_path.exists() or target in {k.split("::", 1)[0] for k in ctx.pre_test_hashes}:
+        if _is_test_target(target):
+            locked_files = _snapshotted_test_files(ctx.pre_test_hashes)
+            if target in locked_files:
                 return HookDecision(
                     allowed=False,
                     reason=(
-                        f"[HARNESS BLOCKED: TEST-INTEGRITY LOCK] Cannot modify existing test file "
-                        f"'{target}' during a repair loop. Fix the implementation source code instead."
+                        f"[HARNESS BLOCKED: TEST-INTEGRITY LOCK] Cannot modify pre-existing test/helper file "
+                        f"'{target}'. Fix the implementation source code instead."
                     ),
                 )
+            if ctx.repair_mode:
+                target_path = (ctx.workspace_dir / target).resolve()
+                if target_path.exists():
+                    return HookDecision(
+                        allowed=False,
+                        reason=(
+                            f"[HARNESS BLOCKED: TEST-INTEGRITY LOCK] Cannot modify existing test file "
+                            f"'{target}' during a repair loop. Fix the implementation source code instead."
+                        ),
+                    )
         return HookDecision(allowed=True)
 
     def after_tool(self, ctx: HookContext, output: str) -> HookDecision:
-        if not ctx.repair_mode or not ctx.pre_test_hashes:
+        if not ctx.pre_test_hashes:
             return HookDecision(allowed=True)
         if ctx.tool_name not in MUTATING_TOOLS:
             return HookDecision(allowed=True)
@@ -181,8 +210,8 @@ class TestIntegrityLockHook:
                 return HookDecision(
                     allowed=False,
                     reason=(
-                        f"[HARNESS VIOLATION: TEST-INTEGRITY LOCK] Pre-existing test '{key}' "
-                        "was altered or removed during repair."
+                        f"[HARNESS VIOLATION: TEST-INTEGRITY LOCK] Pre-existing test or helper '{key}' "
+                        "was altered or removed."
                     ),
                 )
         return HookDecision(allowed=True)
