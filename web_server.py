@@ -1129,6 +1129,7 @@ async def start_factory(req: FactoryRunRequest) -> Dict[str, Any]:
         "loop": loop,
         "prompt": prompt_text,
         "iterate": req.iterate,
+        "execution_mode": req.execution_mode,
         "status": "running",
         "error": None,
         "last_activity": time.monotonic(),
@@ -1164,6 +1165,8 @@ async def start_factory(req: FactoryRunRequest) -> Dict[str, Any]:
         ev_type = payload.get("type")
         if ev_type == "pipeline_done":
             session_state["status"] = "completed"
+        elif ev_type == "agentic_done":
+            session_state["status"] = str(payload.get("status") or "completed")
         elif ev_type == "pipeline_error":
             session_state["status"] = "failed"
             session_state["error"] = payload.get("error")
@@ -1192,7 +1195,11 @@ async def start_factory(req: FactoryRunRequest) -> Dict[str, Any]:
 
     with _SESSIONS_LOCK:
         expired = _expire_stale_sessions_locked()
-        busy = any(not s.get("done", False) for s in SESSIONS.values()) or _FIX_LOCK.locked()
+        busy = (
+            any(not s.get("done", False) for s in SESSIONS.values())
+            or _FIX_LOCK.locked()
+            or _AGENTIC_LOCK.locked()
+        )
         if not busy:
             SESSIONS[session_id] = session_state
     if expired:
@@ -1270,16 +1277,67 @@ async def start_factory(req: FactoryRunRequest) -> Dict[str, Any]:
 
     def worker() -> None:
         try:
-            run_software_factory(
-                user_request=prompt_text,
-                on_event=push_event,
-                confirm_fn=confirm_fn,
-                auto_approve_tests=req.auto_approve_tests,
-                iterate=req.iterate,
-                pause_after_spec=req.pause_after_spec,
-                spec_approval_fn=spec_approval_fn if (req.pause_after_spec and not req.iterate) else None,
-                cancel_event=cancel_event,
-            )
+            if req.execution_mode == "pipeline":
+                run_software_factory(
+                    user_request=prompt_text,
+                    on_event=push_event,
+                    confirm_fn=confirm_fn,
+                    auto_approve_tests=req.auto_approve_tests,
+                    iterate=req.iterate,
+                    pause_after_spec=req.pause_after_spec,
+                    spec_approval_fn=spec_approval_fn if (req.pause_after_spec and not req.iterate) else None,
+                    cancel_event=cancel_event,
+                )
+            else:
+                ws = tools.get_workspace_dir().resolve()
+                bounded_steps = max(1, min(100, int(req.max_steps)))
+                effective_mode = "plan_only" if (req.pause_after_spec and not req.iterate) else req.mode
+
+                def on_agentic_event(ev: Dict[str, Any]) -> None:
+                    if ev.get("type") == "tool_call" and isinstance(ev.get("args"), dict):
+                        args = ev["args"]
+                        fp = args.get("path") or args.get("file_path") or args.get("name") or ""
+                        push_event({**ev, "file_path": fp})
+                        return
+                    push_event(ev)
+
+                with _AGENTIC_LOCK:
+                    harness = AgenticSDLC(
+                        workspace_dir=ws,
+                        mode=effective_mode,
+                        plan_only=(effective_mode == "plan_only"),
+                        max_steps=bounded_steps,
+                        use_planner=req.use_planner,
+                    )
+                    res = harness.run(prompt_text, on_event=on_agentic_event, cancel_event=cancel_event)
+                    payload = res.to_dict()
+                    if res.status == "cancelled":
+                        push_event({
+                            "type": "pipeline_cancelled",
+                            "execution_mode": "agentic",
+                            "trace": payload.get("trace"),
+                        })
+                    elif res.success:
+                        push_event({
+                            "type": "agentic_done",
+                            "execution_mode": "agentic",
+                            "status": res.status,
+                            "ok": True,
+                            "summary": res.summary,
+                            "steps_used": res.steps_used,
+                            "total_tokens": res.total_tokens,
+                            "elapsed_sec": res.elapsed_sec,
+                            "files_written": payload.get("files_written", []),
+                            "trace": payload.get("trace"),
+                        })
+                    else:
+                        push_event({
+                            "type": "pipeline_error",
+                            "execution_mode": "agentic",
+                            "failed_stage": "AgenticSDLC",
+                            "error": res.error or res.summary or "Agentic SDLC run failed.",
+                            "trace": payload.get("trace"),
+                        })
         except Exception as exc:
             push_event({"type": "pipeline_error", "failed_stage": "Runtime", "error": str(exc)})
         finally:
@@ -1304,6 +1362,7 @@ def get_active_factory() -> Dict[str, Any]:
                     "session_id": sid,
                     "prompt": state.get("prompt", ""),
                     "iterate": bool(state.get("iterate", False)),
+                    "execution_mode": state.get("execution_mode", "agentic"),
                     "pending_gate": state.get("pending_gate"),
                     "last_event_index": state.get("next_index", 0) - 1,
                     "trace": state.get("trace"),

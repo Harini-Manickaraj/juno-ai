@@ -528,6 +528,150 @@ class TestAgenticHarness(IsolatedWorkspaceTestCase):
         self.assertIn("return 42", (self._temp_dir / "mod.py").read_text(encoding="utf-8"))
         self.assertTrue((self._temp_dir / "tests" / "test_extra_new.py").is_file())
 
+    def test_default_factory_start_invokes_agentic_sdlc_and_preserves_pipeline_option(self):
+        """Default POST /api/factory/start and UI Run launch AgenticSDLC while keeping 6-stage pipeline optional."""
+        import json
+        from pathlib import Path
+
+        self.assertEqual(web_server.FactoryRunRequest(prompt="hello").execution_mode, "agentic")
+
+        turns = [
+            _mock_fn_response("write_artifact", {"name": "plan.md", "content": "# Plan\n1. Create add.py\n"}),
+            _mock_fn_response("write_code", {"path": "add.py", "content": "def add(a, b):\n    return a + b\n"}),
+            _mock_fn_response("finish_turn", {"summary": "Built add.py via default AgenticSDLC."}),
+        ]
+        idx = {"i": 0}
+
+        def fake_agentic_gemini(self_harness, client, system_prompt, contents, tool_decls):
+            resp = turns[idx["i"]]
+            idx["i"] += 1
+            return resp
+
+        headers = {"X-Juno-Token": web_server.SESSION_TOKEN}
+        with TestClient(web_server.app) as client:
+            with patch.dict("os.environ", {"GEMINI_API_KEY": "dummy-key"}), patch(
+                "harness.loop.AgenticSDLC._call_gemini", new=fake_agentic_gemini
+            ):
+                start_res = client.post(
+                    "/api/factory/start",
+                    json={"prompt": "Build add.py"},
+                    headers=headers,
+                )
+                self.assertEqual(start_res.status_code, 200)
+                sid = start_res.json()["session_id"]
+
+                with client.stream(
+                    "GET",
+                    f"/api/factory/stream/{sid}?token={web_server.SESSION_TOKEN}",
+                ) as stream_resp:
+                    self.assertEqual(stream_resp.status_code, 200)
+                    events = [
+                        json.loads(line[6:])
+                        for line in stream_resp.iter_lines()
+                        if line.startswith("data: ")
+                    ]
+
+        event_types = [e.get("type") for e in events]
+        self.assertIn("agentic_done", event_types)
+        self.assertNotIn("stage_start", event_types)
+        self.assertEqual((self._temp_dir / "add.py").read_text(encoding="utf-8"), "def add(a, b):\n    return a + b\n")
+
+        with TestClient(web_server.app) as client:
+            trace_res = client.get(f"/api/factory/trace/{sid}")
+            self.assertEqual(trace_res.status_code, 200)
+            roles = [a["agent_role"] for a in trace_res.json()["agents"]]
+            self.assertIn("AgenticSDLC", roles)
+
+        root = Path(__file__).resolve().parent.parent
+        html = (root / "static" / "index.html").read_text(encoding="utf-8")
+        app_js = (root / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertIn('id="executionEngineSelect"', html)
+        self.assertIn('<option value="agentic" selected>', html)
+        self.assertIn('<option value="pipeline">', html)
+        self.assertIn('id="stageChecklistCard" class="stage-checklist-card" aria-label="SDLC Pipeline Stages" hidden', html)
+        self.assertIn("execution_mode: executionMode", app_js)
+        self.assertIn("agentic_done", app_js)
+
+    def test_agentic_cli_entrypoint_and_sdlc_role_subagents(self):
+        """python -m harness, orchestrator --agentic, and optional 6-stage role subagents invoke AgenticSDLC cleanly."""
+        import contextlib
+        import io
+        import json
+        import subprocess
+        import sys
+
+        from harness.__main__ import main as harness_cli_main
+        from harness.subagents import SUBAGENT_POLICIES, spawn_subagent
+        from pipeline.orchestrator import main as orchestrator_main
+
+        cli_turns = [
+            _mock_fn_response("write_code", {"path": "cli_mod.py", "content": "X = 7\n"}),
+            _mock_fn_response("finish_turn", {"summary": "CLI task finished."}),
+        ]
+        cli_idx = {"i": 0}
+
+        def fake_cli_gemini(self_harness, client, system_prompt, contents, tool_decls):
+            r = cli_turns[cli_idx["i"]]
+            cli_idx["i"] += 1
+            return r
+
+        buf = io.StringIO()
+        with patch.dict("os.environ", {"GEMINI_API_KEY": "dummy-key"}), patch(
+            "harness.loop.AgenticSDLC._call_gemini", new=fake_cli_gemini
+        ), contextlib.redirect_stdout(buf):
+            rc = harness_cli_main(["--workspace", str(self._temp_dir), "--mode", "execute", "--json", "Add cli_mod"])
+        self.assertEqual(rc, 0)
+        parsed = json.loads(buf.getvalue())
+        self.assertTrue(parsed["ok"])
+        self.assertEqual((self._temp_dir / "cli_mod.py").read_text(encoding="utf-8"), "X = 7\n")
+
+        # pipeline.orchestrator --agentic delegates to AgenticSDLC
+        orch_turns = [_mock_fn_response("finish_turn", {"summary": "Orchestrator --agentic ok."})]
+        orch_buf = io.StringIO()
+        with patch.dict("os.environ", {"GEMINI_API_KEY": "dummy-key"}), patch(
+            "harness.loop.AgenticSDLC._call_gemini", new=lambda *a, **k: orch_turns.pop(0)
+        ), patch.object(sys, "argv", ["orchestrator.py", "--agentic", "--mode", "execute", "Quick check"]), contextlib.redirect_stdout(orch_buf):
+            orchestrator_main()
+        self.assertIn("AGENTIC SDLC SUCCEEDED", orch_buf.getvalue())
+
+        # Optional 6-stage SDLC role subagent (`analyst`) works inside spawn_subagent
+        self.assertIn("analyst", SUBAGENT_POLICIES)
+        self.assertIn("reviewer", SUBAGENT_POLICIES)
+
+        sub_turns = [
+            _mock_fn_response(
+                "write_file",
+                {"file_path": ".factory/01_requirements.md", "content": "# Req\n- FR-1: CLI support.\n"},
+            ),
+            _mock_fn_response("finish_turn", {"summary": "Requirements drafted."}),
+        ]
+
+        def fake_role_gemini(self_agent, client, contents, tool_config):
+            if sub_turns:
+                return sub_turns.pop(0)
+            from tests._helpers import _mock_text_response
+
+            return _mock_text_response("Requirements complete.")
+
+        with patch.dict("os.environ", {"GEMINI_API_KEY": "dummy-key"}), patch(
+            "agents.base_agent.SpecializedAgent._call_gemini", new=fake_role_gemini
+        ):
+            sub_res = spawn_subagent("analyst", self._temp_dir, "Specify CLI requirements")
+        self.assertTrue(sub_res.success)
+        self.assertEqual(sub_res.role, "Product Analyst")
+        self.assertIn(".factory/01_requirements.md", sub_res.files_written)
+        self.assertTrue((self._temp_dir / ".factory" / "01_requirements.md").is_file())
+
+        # Verify `python -m harness --help` CLI entrypoint cleanly exits 0
+        help_proc = subprocess.run(
+            [sys.executable, "-m", "harness", "--help"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(help_proc.returncode, 0)
+        self.assertIn("AgenticSDLC CLI", help_proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

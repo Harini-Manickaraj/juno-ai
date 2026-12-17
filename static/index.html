@@ -266,7 +266,7 @@
             <circle cx="16" cy="16" r="2.2" fill="#f4f4f6"/>
           </svg>
           <h3>Let&rsquo;s build</h3>
-          <p>Describe a project or modification below. Juno&rsquo;s 6-stage pipeline will specify, architect, implement, test, document, and review it.</p>
+          <p>Describe a project or modification below. Juno&rsquo;s <strong>Agentic SDLC</strong> harness will plan, implement, test, and review it cleanly (or switch to the optional 6-stage pipeline).</p>
         </div>
 
         <div id="sessionPromptCard" class="session-prompt-card" hidden>
@@ -276,7 +276,7 @@
 
         <div id="agenticLoopCard" class="agentic-loop-card" aria-label="Agentic SDLC Harness">
           <div class="agentic-card-header">
-            <span class="checklist-title">Agentic SDLC</span>
+            <span class="checklist-title">Agentic SDLC (Default)</span>
             <button type="button" id="kgBadge" class="kg-badge" title="Inspect Knowledge Graph, Blast Radius &amp; Traceability">KG: 0n &middot; 0e</button>
           </div>
           <div id="artifactPillsRow" class="artifact-pills-row" aria-label="Artifact States">
@@ -296,9 +296,9 @@
           </div>
         </div>
 
-        <div id="stageChecklistCard" class="stage-checklist-card" aria-label="SDLC Pipeline Stages">
+        <div id="stageChecklistCard" class="stage-checklist-card" aria-label="SDLC Pipeline Stages" hidden>
           <div class="checklist-header">
-            <span class="checklist-title">6-Stage SDLC Pipeline</span>
+            <span class="checklist-title">6-Stage SDLC Pipeline (Optional)</span>
             <span id="checklistProgress" class="checklist-progress">0/6</span>
           </div>
           <div class="checklist-rows">
@@ -372,6 +372,10 @@
                   <button type="button" data-example="3">JSON Task Manager</button>
                 </div>
               </div>
+              <select id="executionEngineSelect" class="mode-select" aria-label="Execution Mode" title="Default: Agentic SDLC loop. Switch to 6-Stage Pipeline for fixed sequential stages.">
+                <option value="agentic" selected>Agentic SDLC</option>
+                <option value="pipeline">6-Stage Pipeline</option>
+              </select>
               <select id="buildModeSelect" class="mode-select" aria-label="Build Mode">
                 <option value="new">New Build</option>
                 <option value="iterate">Iterate Existing</option>
@@ -379,7 +383,7 @@
               <button type="button" id="clearPromptBtn" class="composer-chip-btn" title="Clear prompt">Clear</button>
             </div>
             <div class="composer-right">
-              <button type="button" id="runBtn" class="btn-primary composer-submit-btn" disabled>Run</button>
+              <button type="button" id="runBtn" class="btn-primary composer-submit-btn" title="Run Agentic SDLC (Ctrl+Enter)" disabled>Run</button>
               <button type="button" id="stopBtn" class="btn-danger composer-submit-btn" hidden disabled>Stop</button>
             </div>
           </div>

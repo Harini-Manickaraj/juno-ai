@@ -43,7 +43,11 @@ class FactoryRunRequest(BaseModel):
     prompt: str
     auto_approve_tests: bool = False
     iterate: bool = False
-    pause_after_spec: bool = False  # pause after Stage 2 for user spec review before Stage 3
+    pause_after_spec: bool = False  # Plan-only pause before execution (or Stage 2 pause in pipeline mode)
+    execution_mode: Literal["agentic", "pipeline"] = "agentic"
+    mode: Literal["auto", "plan_only", "execute"] = "auto"
+    max_steps: int = 24
+    use_planner: Optional[bool] = None
 
 
 StartFactoryRequest = FactoryRunRequest

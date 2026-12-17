@@ -1352,11 +1352,32 @@ function autoResizePrompt() {
   promptEl.style.height = `${next}px`;
 }
 
+function getSelectedExecutionMode() {
+  const engineEl = $('executionEngineSelect');
+  return engineEl && engineEl.value === 'pipeline' ? 'pipeline' : 'agentic';
+}
+
+function syncExecutionModeUi(forceMode = null) {
+  const mode = forceMode || getSelectedExecutionMode();
+  const stageCard = $('stageChecklistCard');
+  if (stageCard) {
+    stageCard.hidden = mode !== 'pipeline';
+  }
+  const runBtn = $('runBtn');
+  if (runBtn && !isDemoMode) {
+    runBtn.title =
+      mode === 'pipeline'
+        ? 'Run fixed 6-Stage Pipeline (Ctrl+Enter)'
+        : 'Run Agentic SDLC (Ctrl+Enter)';
+  }
+}
+
 function updatePromptControls() {
   const promptEl = $('promptInput');
   const runBtn = $('runBtn');
   const stopBtn = $('stopBtn');
   const modeEl = $('buildModeSelect');
+  const engineEl = $('executionEngineSelect');
   const hasPrompt = Boolean(promptEl && promptEl.value.trim());
   if (runBtn) {
     runBtn.hidden = isPipelineRunning;
@@ -1364,6 +1385,9 @@ function updatePromptControls() {
   }
   if (modeEl) {
     modeEl.disabled = isDemoMode || isPipelineRunning;
+  }
+  if (engineEl) {
+    engineEl.disabled = isDemoMode || isPipelineRunning;
   }
   if (stopBtn) {
     stopBtn.hidden = !isPipelineRunning;
@@ -1402,6 +1426,7 @@ function applyDemoModeUi() {
     'cmdRunBtn',
     'cmdInput',
     'promptInput',
+    'executionEngineSelect',
     'buildModeSelect',
     'autoApprove',
     'pauseAfterSpec'
@@ -2012,6 +2037,7 @@ async function handleFactoryEvent(data, { isDemoReplay = false } = {}) {
   }
 
   if (data.type === 'stage_start') {
+    syncExecutionModeUi('pipeline');
     stageState.currentStageKey = data.stage_key;
     stageState.currentStageIndex = data.stage_index || 1;
     stageState.stageStepCounts[stageState.currentStageKey] = 0;
@@ -2032,7 +2058,12 @@ async function handleFactoryEvent(data, { isDemoReplay = false } = {}) {
     createToolPill(data, pendingToolPills);
   } else if (data.type === 'tool_result') {
     applyToolResultToPill(data, pendingToolPills);
-    if (data.tool === 'write_file' || data.tool === 'edit_file') {
+    if (
+      data.tool === 'write_file' ||
+      data.tool === 'edit_file' ||
+      data.tool === 'write_code' ||
+      data.tool === 'write_artifact'
+    ) {
       if (isDemoReplay && demoReplayFiles) {
         const targetPath = data.file_path;
         if (targetPath && Object.prototype.hasOwnProperty.call(demoReplayFiles, targetPath)) {
@@ -2049,8 +2080,28 @@ async function handleFactoryEvent(data, { isDemoReplay = false } = {}) {
         }
       } else {
         await refreshWorkspace(false);
+        if (data.tool === 'write_artifact' || data.tool === 'edit_file' || data.tool === 'write_code') {
+          await refreshAgenticStatus();
+        }
       }
     }
+  } else if (data.type === 'mode_transition') {
+    setUiStatus(`Agentic (${data.to || 'execute'})\u2026`, 'running');
+    addFeedText('Mode Transition:', `${data.from || ''} \u2192 ${data.to || ''} (${data.reason || ''})`, 'stage');
+  } else if (data.type === 'task_started') {
+    addFeedText('Task Started:', `${data.task_id || ''}: ${data.title || ''}`, 'stage');
+  } else if (data.type === 'task_completed') {
+    addFeedText('Task Completed:', `${data.task_id || ''}: ${data.title || ''}`, data.ok === false ? 'err' : 'pass');
+    if (!isDemoReplay) {
+      await refreshAgenticStatus();
+    }
+  } else if (data.type === 'task_replanned') {
+    addFeedText('Task Replanned:', `${data.task_id || ''} (${data.source || 'llm'})`, 'stage');
+  } else if (data.type === 'subagent_start') {
+    addFeedText('Subagent Started:', `${data.role || 'subagent'}`, 'stage');
+  } else if (data.type === 'subagent_done') {
+    const written = Array.isArray(data.files_written) && data.files_written.length ? data.files_written.join(', ') : 'none';
+    addFeedText('Subagent Complete:', `${data.role || 'subagent'} (files: ${written})`, 'pass');
   } else if (data.type === 'qa_feedback_loop_start') {
     const healMsg = data.detail || 'Tests failed \u2014 fixing code without touching tests\u2026';
     stageState.stageStatusOverrides = stageState.stageStatusOverrides || {};
@@ -2182,6 +2233,24 @@ async function handleFactoryEvent(data, { isDemoReplay = false } = {}) {
     } else {
       await refreshWorkspace(false);
       await refreshDiff();
+    }
+  } else if (data.type === 'agentic_done') {
+    if (data.trace) {
+      renderAgentTrace(data.trace);
+    }
+    stage6Completed = true;
+    setProgressBar(100, 'done');
+    const doneLabel = data.status === 'awaiting_plan_approval' ? 'Plan Ready for Approval' : 'Agentic SDLC \u00b7 Done';
+    setUiStatus(doneLabel, 'done');
+    addFeedText(
+      `Agentic SDLC (${data.status || 'completed'}):`,
+      data.summary || `Total: ${data.steps_used || 0} steps, ${data.total_tokens || 0} tokens in ${data.elapsed_sec || 0}s.`,
+      'pass'
+    );
+    if (!isDemoReplay) {
+      await refreshWorkspace(false);
+      await refreshDiff();
+      await refreshAgenticStatus();
     }
   } else if (data.type === 'pipeline_error') {
     if (data.trace) {
@@ -2366,6 +2435,7 @@ async function startFactory(iterateOverride = null) {
 
   const modeEl = $('buildModeSelect');
   const modeVal = modeEl ? modeEl.value : 'new';
+  const executionMode = getSelectedExecutionMode();
   const iterate = iterateOverride !== null ? Boolean(iterateOverride) : modeVal === 'iterate';
   const autoApproveEl = $('autoApprove');
   const pauseSpecEl = $('pauseAfterSpec');
@@ -2380,7 +2450,13 @@ async function startFactory(iterateOverride = null) {
   pendingToolPills = [];
   setSessionHeader(prompt);
   resetStagePills(stageState);
-  setUiStatus(iterate ? 'Updating project\u2026' : 'Starting build\u2026', 'running');
+  syncExecutionModeUi(executionMode);
+  setUiStatus(
+    executionMode === 'agentic'
+      ? (iterate ? 'Updating via Agentic SDLC\u2026' : 'Running Agentic SDLC\u2026')
+      : (iterate ? 'Updating project\u2026' : 'Starting 6-stage pipeline\u2026'),
+    'running'
+  );
   setProgressBar(5, 'running');
   updatePromptControls();
   updateEditorChrome();
@@ -2392,6 +2468,7 @@ async function startFactory(iterateOverride = null) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         prompt,
+        execution_mode: executionMode,
         auto_approve_tests: autoApprove,
         iterate,
         pause_after_spec: pauseAfterSpec
@@ -2712,6 +2789,7 @@ function wireEventListeners() {
     }
   });
   on($('folderSelectPrimaryBtn'), 'click', () => handleSelectWorkspaceFolder(null));
+  on($('executionEngineSelect'), 'change', () => syncExecutionModeUi());
   on($('agenticPlanBtn'), 'click', () => startAgenticRun('plan_only'));
   on($('agenticApprovePlanBtn'), 'click', handleApproveAgenticPlan);
   on($('agenticAutoBtn'), 'click', () => startAgenticRun('auto'));
@@ -2935,6 +3013,7 @@ function wireEventListeners() {
 
 async function initApp() {
   wireEventListeners();
+  syncExecutionModeUi();
   updatePromptControls();
   updateEditorChrome();
   await refreshHealth();

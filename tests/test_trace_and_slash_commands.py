@@ -126,7 +126,7 @@ class TestTraceAndSlashCommands(IsolatedWorkspaceTestCase):
             start_res = client.post(
                 "/api/factory/start",
                 headers=headers,
-                json={"prompt": "Build calc.py", "auto_approve_tests": True},
+                json={"prompt": "Build calc.py", "execution_mode": "pipeline", "auto_approve_tests": True},
             )
             self.assertEqual(start_res.status_code, 200)
             session_id = start_res.json()["session_id"]

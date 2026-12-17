@@ -46,6 +46,39 @@ REVIEW_ALLOWED_ARTIFACTS = {
     ".factory/06_review.md": ".factory/06_review.md",
 }
 
+_SDLC_ROLE_POLICIES: Dict[str, Dict[str, Any]] = {
+    "analyst": {
+        "description": "Optional SDLC Product Analyst subagent writing structured requirements in `.factory/01_requirements.md`.",
+        "allowed_reads": "task prompt",
+        "write_scope": ".factory/01_requirements.md",
+    },
+    "architect": {
+        "description": "Optional SDLC System Architect subagent designing architecture and tasks in `.factory/02_architecture.md` / `.factory/03_tasks.md`.",
+        "allowed_reads": ".factory/01_requirements.md",
+        "write_scope": ".factory/02_architecture.md, .factory/03_tasks.md",
+    },
+    "developer": {
+        "description": "Optional SDLC Senior Developer subagent implementing source and test files.",
+        "allowed_reads": "all non-secret workspace files",
+        "write_scope": "source and test files outside .factory/",
+    },
+    "qa_debugger": {
+        "description": "Optional SDLC QA & Debugger subagent running tests and writing `.factory/04_qa_report.md`.",
+        "allowed_reads": "all non-secret workspace files",
+        "write_scope": ".factory/04_qa_report.md and source fixes (existing tests locked)",
+    },
+    "writer": {
+        "description": "Optional SDLC Technical Writer subagent authoring `README.md` / docs.",
+        "allowed_reads": "all non-secret workspace files",
+        "write_scope": "README.md and markdown docs",
+    },
+    "reviewer": {
+        "description": "Optional SDLC Code Reviewer subagent producing `.factory/06_review.md`.",
+        "allowed_reads": "all non-secret workspace files",
+        "write_scope": ".factory/06_review.md only",
+    },
+}
+
 SUBAGENT_POLICIES: Dict[str, Dict[str, Any]] = {
     "blind_test_writer": {
         "description": (
@@ -63,6 +96,7 @@ SUBAGENT_POLICIES: Dict[str, Dict[str, Any]] = {
         "allowed_reads": "all non-secret workspace files",
         "write_scope": "REVIEW.md only",
     },
+    **_SDLC_ROLE_POLICIES,
 }
 
 
@@ -411,6 +445,82 @@ def _build_subagent_system_prompt(role: str) -> str:
     raise ValueError(f"Unknown subagent role: '{role}'")
 
 
+def _run_sdlc_role_subagent(
+    role: str,
+    ws_root: Path,
+    prompt: str,
+    *,
+    max_steps: int,
+    on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
+) -> SubagentResult:
+    """Delegate an optional 6-stage SDLC role agent (`analyst`..`reviewer`) as a scoped subagent."""
+    from agents.roles import create_sdlc_agents
+    import tools
+
+    prev_ws = tools.get_workspace_dir().resolve()
+    switched = prev_ws != ws_root
+    if switched:
+        tools.set_workspace_dir(ws_root, persist_recent=False)
+
+    files_written: List[str] = []
+    pending_target = {"path": ""}
+    if on_event:
+        on_event({"type": "subagent_start", "role": role, "prompt": prompt.strip()})
+
+    def _bridge_event(ev: Dict[str, Any]) -> None:
+        ev_type = ev.get("type")
+        if ev_type == "tool_call" and ev.get("tool") in {"write_file", "edit_file"}:
+            args = ev.get("args") or {}
+            pending_target["path"] = _normalize_rel_path(str(args.get("file_path") or args.get("path") or ""))
+        elif ev_type == "tool_result" and ev.get("tool") in {"write_file", "edit_file"}:
+            out_txt = str(ev.get("output") or "")
+            if (
+                pending_target["path"]
+                and not out_txt.startswith(("Error", "[PERMISSION DENIED]", "Access denied"))
+                and pending_target["path"] not in files_written
+            ):
+                files_written.append(pending_target["path"])
+            pending_target["path"] = ""
+        if on_event and ev_type in {"tool_call", "tool_result"}:
+            on_event({
+                "type": "subagent_tool",
+                "role": role,
+                "tool": ev.get("tool"),
+                "args": ev.get("args", {}),
+                "output": ev.get("output", ""),
+            })
+
+    try:
+        agents = create_sdlc_agents()
+        agent = agents[role]
+        agent.max_steps = max(1, int(max_steps))
+        res = agent.run(prompt.strip(), on_event=_bridge_event)
+        if on_event:
+            on_event({
+                "type": "subagent_done",
+                "role": role,
+                "files_written": list(files_written),
+                "blocked_actions": [],
+            })
+        return SubagentResult(
+            role=agent.role,
+            success=res.success,
+            summary=res.summary,
+            steps_used=res.steps_used,
+            total_tokens=res.total_tokens,
+            elapsed_sec=res.elapsed_sec,
+            files_written=files_written,
+            error=res.error,
+            model_used=res.model_used,
+            input_tokens=res.input_tokens,
+            output_tokens=res.output_tokens,
+            estimated_cost_usd=res.estimated_cost_usd,
+        )
+    finally:
+        if switched:
+            tools.set_workspace_dir(prev_ws, persist_recent=False)
+
+
 def spawn_subagent(
     role: str,
     workspace_dir: str | Path,
@@ -430,6 +540,14 @@ def spawn_subagent(
 
     ws_root = Path(workspace_dir).expanduser().resolve()
     ws_root.mkdir(parents=True, exist_ok=True)
+    if role in _SDLC_ROLE_POLICIES:
+        return _run_sdlc_role_subagent(
+            role,
+            ws_root,
+            prompt,
+            max_steps=max_steps,
+            on_event=on_event,
+        )
     api_key = get_gemini_api_key()
     if not api_key:
         return SubagentResult(

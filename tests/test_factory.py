@@ -403,6 +403,7 @@ class TestAgenticSoftwareFactory(IsolatedWorkspaceTestCase):
                     "/api/factory/start",
                     json={
                         "prompt": "Verify calc.py",
+                        "execution_mode": "pipeline",
                         "auto_approve_tests": False,
                         "iterate": True,
                         "pause_after_spec": False,
@@ -463,6 +464,7 @@ class TestAgenticSoftwareFactory(IsolatedWorkspaceTestCase):
                     "/api/factory/start",
                     json={
                         "prompt": "Timeout test",
+                        "execution_mode": "pipeline",
                         "auto_approve_tests": False,
                         "iterate": True,
                         "pause_after_spec": False,
@@ -558,7 +560,7 @@ class TestAgenticSoftwareFactory(IsolatedWorkspaceTestCase):
             ):
                 start_res = client.post(
                     "/api/factory/start",
-                    json={"prompt": "Build cancellable app", "auto_approve_tests": False},
+                    json={"prompt": "Build cancellable app", "execution_mode": "pipeline", "auto_approve_tests": False},
                     headers=self._auth_headers(),
                 )
                 self.assertEqual(start_res.status_code, 200)

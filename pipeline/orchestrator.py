@@ -876,6 +876,17 @@ def main() -> None:
                         help="Pause after Stage 2 for manual spec review before Stage 3")
     parser.add_argument("--undo", action="store_true", help="Roll back the last workspace checkpoint")
     parser.add_argument(
+        "--agentic",
+        action="store_true",
+        help="Run the non-linear AgenticSDLC harness instead of the fixed 6-stage pipeline",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=("auto", "plan_only", "execute"),
+        default="auto",
+        help="Execution mode when using --agentic (default: auto)",
+    )
+    parser.add_argument(
         "--export-branch",
         default=None,
         help="Export verified workspace to a Git branch after a successful factory run",
@@ -902,6 +913,34 @@ def main() -> None:
     if not user_prompt:
         print("Error: Empty project description.")
         sys.exit(1)
+
+    if getattr(args, "agentic", False):
+        from harness.loop import AgenticSDLC
+
+        agentic_res = AgenticSDLC(
+            workspace_dir=tools.get_workspace_dir().resolve(),
+            mode=args.mode,
+            plan_only=(args.mode == "plan_only"),
+        ).run(user_prompt)
+        print("\n" + "=" * 65)
+        print(f"AGENTIC SDLC {'SUCCEEDED' if agentic_res.success else 'FAILED'} ({agentic_res.status})")
+        print(
+            f"Total Steps: {agentic_res.steps_used} | Total Tokens: {agentic_res.total_tokens} | "
+            f"Time: {agentic_res.elapsed_sec}s"
+        )
+        print("=" * 65)
+        if args.export_branch and agentic_res.success:
+            export_res = tools.export_workspace_to_branch(
+                branch_name=args.export_branch,
+                push=args.push_branch,
+                create_pr=args.create_pr,
+            )
+            if export_res.get("ok"):
+                print(f"Exported Branch: {export_res.get('branch')}")
+                print(f"Commit SHA:      {export_res.get('commit_sha')}")
+            else:
+                print(f"Export Error:    {export_res.get('error', 'Unknown export error.')}")
+        return
 
     def cli_spec_approval() -> bool:
         answer = input("Approve specs and begin implementation? [y/n]: ").strip().lower()

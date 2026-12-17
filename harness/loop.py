@@ -280,9 +280,9 @@ class AgenticSDLC:
             "apply targeted updates to existing files with `edit_file`, use `write_code` for new files (never overwrite unread/truncated files), "
             "verify with `run_tests` (targeted `impacted_tests` first, then full suite), optionally write "
             "`REVIEW.md` via `write_artifact`, and call `finish_turn` once tests pass.\n"
-            "- Load specialized markdown playbooks on demand via `load_skill`, and delegate unbiased "
-            "test authoring or auditing to isolated subagents via `delegate_subagent` "
-            "(`blind_test_writer`, `independent_reviewer`).\n"
+            "- Load specialized markdown playbooks on demand via `load_skill`, and delegate tasks to "
+            "isolated subagents via `delegate_subagent` (`blind_test_writer`, `independent_reviewer`, or "
+            "optional SDLC specialist roles `analyst`, `architect`, `developer`, `qa_debugger`, `writer`, `reviewer`).\n"
             "- Never modify existing `test_*.py` files while in a repair loop after a failing test; "
             "fix the implementation instead.\n\n"
             f"## Repository Context (JUNO.md)\n{juno_text}\n\n"
@@ -668,7 +668,7 @@ class AgenticSDLC:
             return _invoke_with_hooks("load_skill", {"name": name}, _run)
 
         def delegate_subagent(role: str, prompt: str, max_steps: int = 12) -> str:
-            """Delegate a task to an isolated context-scoped subagent (`blind_test_writer` or `independent_reviewer`)."""
+            """Delegate a task to a scoped subagent (`blind_test_writer`, `independent_reviewer`, or SDLC role)."""
             def _run() -> str:
                 sub_res = spawn_subagent(
                     role=role,
