@@ -15,9 +15,9 @@ import tools
 tools.load_app_env()
 
 _DEFAULT_MODEL_CHAIN = (
-    "gemini-3.5-flash-lite",
     "gemini-3.8-flash",
-    "gemini-3.5-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
 )
 _env_model = os.environ.get("GEMINI_MODEL", "").strip()
 MODEL_CHAIN = (
@@ -26,16 +26,16 @@ MODEL_CHAIN = (
     else list(_DEFAULT_MODEL_CHAIN)
 )
 
-# Approximate USD rates per 1M tokens: (input_usd_per_1m, output_usd_per_1m)
+# Verified USD rates per 1M tokens: (input_usd_per_1m, output_usd_per_1m)
 MODEL_PRICING_PER_1M: Dict[str, Tuple[float, float]] = {
-    "gemini-3.5-flash-lite": (0.075, 0.30),
-    "gemini-3.8-flash": (0.15, 0.60),
-    "gemini-3.5-flash": (0.15, 0.60),
+    "gemini-3.8-flash": (0.75, 3.75),
+    "gemini-3.6-flash": (0.50, 2.50),
+    "gemini-3.5-flash-lite": (0.10, 0.40),
     "gemini-2.5-flash": (0.15, 0.60),
     "gemini-2.5-pro": (1.25, 10.00),
     "gemini-3.1-pro-preview": (1.25, 10.00),
 }
-_DEFAULT_PRICING_PER_1M: Tuple[float, float] = (0.15, 0.60)
+_DEFAULT_PRICING_PER_1M: Tuple[float, float] = (0.50, 2.50)
 
 
 def estimate_cost_usd(
@@ -52,7 +52,9 @@ def estimate_cost_usd(
     rates = MODEL_PRICING_PER_1M.get(model_key)
     if rates is None:
         if "flash-lite" in model_key or "lite" in model_key:
-            rates = (0.075, 0.30)
+            rates = (0.10, 0.40)
+        elif "3.8" in model_key:
+            rates = (0.75, 3.75)
         elif "pro" in model_key:
             rates = (1.25, 10.00)
         else:

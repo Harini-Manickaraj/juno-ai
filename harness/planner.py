@@ -10,7 +10,9 @@ import re
 import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set
 
-from tooling.sandbox import get_workspace_dir
+from harness.hooks import HookContext, TestIntegrityLockHook
+from tooling.knowledge_graph import _is_test_filename, _normalize_rel_path
+from tooling.sandbox import _is_env_name, get_workspace_dir
 
 TASK_GRAPH_REL_PATH = ".juno/task_graph.json"
 VALID_TASK_STATUSES = frozenset({"pending", "in_progress", "completed", "failed", "skipped"})
@@ -32,6 +34,7 @@ class TaskNode:
     checkpoint_commit: Optional[str] = None
     attempts: int = 0
     last_error: str = ""
+    replan_source: Optional[str] = None
 
     def __post_init__(self) -> None:
         self.id = str(self.id).strip()
@@ -45,6 +48,7 @@ class TaskNode:
         self.attempts = max(0, int(self.attempts or 0))
         self.checkpoint_commit = str(self.checkpoint_commit).strip() if self.checkpoint_commit else None
         self.last_error = str(self.last_error or "")
+        self.replan_source = str(self.replan_source).strip() if self.replan_source else None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -58,6 +62,7 @@ class TaskNode:
             "checkpoint_commit": self.checkpoint_commit,
             "attempts": self.attempts,
             "last_error": self.last_error,
+            "replan_source": self.replan_source,
         }
 
     @classmethod
@@ -73,7 +78,125 @@ class TaskNode:
             checkpoint_commit=data.get("checkpoint_commit"),
             attempts=int(data.get("attempts") or 0),
             last_error=str(data.get("last_error") or ""),
+            replan_source=data.get("replan_source"),
         )
+
+
+def validate_replan_subtasks(
+    nodes: List[TaskNode],
+    workspace_dir: Path,
+    *,
+    existing_ids: Set[str],
+    failed_node_id: str,
+) -> None:
+    """Validate proposed replan subtasks against path-confinement, test-lock, and ACL guardrails."""
+    if not nodes:
+        raise ValueError("Proposed replan subtasks cannot be empty.")
+
+    root = workspace_dir.resolve()
+    lock_hook = TestIntegrityLockHook()
+    seen_new_ids: Set[str] = set()
+    allowed_existing = existing_ids - {failed_node_id}
+
+    for node in nodes:
+        if not node.id:
+            raise ValueError("Proposed subtask id cannot be empty.")
+        if node.id in seen_new_ids or node.id in allowed_existing:
+            raise ValueError(f"Proposed subtask id '{node.id}' collides with existing task.")
+        seen_new_ids.add(node.id)
+        if not node.title:
+            raise ValueError(f"Proposed subtask '{node.id}' must have a title.")
+
+        for raw_target in node.target_files:
+            norm_rel = _normalize_rel_path(raw_target)
+            if not norm_rel:
+                raise PermissionError(f"[REPLAN BLOCKED] Empty target file in subtask '{node.id}'.")
+            raw_path = root / norm_rel
+            for parent in [raw_path, *raw_path.parents]:
+                if parent == root:
+                    break
+                if parent.is_symlink():
+                    raise PermissionError(f"[REPLAN BLOCKED] Symlink path '{raw_target}' is forbidden.")
+            resolved = raw_path.resolve()
+            if not resolved.is_relative_to(root):
+                raise PermissionError(f"[REPLAN BLOCKED] '{raw_target}' escapes workspace.")
+
+            rel_parts = [p.rstrip(". ").casefold() for p in resolved.relative_to(root).parts]
+            if any(p in {".git", ".factory", ".juno"} or _is_env_name(p) for p in rel_parts):
+                raise PermissionError(
+                    f"[REPLAN BLOCKED] Subtask '{node.id}' cannot target protected path '{raw_target}'."
+                )
+
+            if _is_test_filename(norm_rel):
+                raise PermissionError(
+                    f"[REPLAN BLOCKED: TEST-INTEGRITY LOCK] Subtask '{node.id}' cannot modify test file '{raw_target}'."
+                )
+
+            hook_dec = lock_hook.before_tool(
+                HookContext(
+                    tool_name="write_code",
+                    args={"path": norm_rel, "content": ""},
+                    mode="execute",
+                    workspace_dir=root,
+                    repair_mode=True,
+                )
+            )
+            if not hook_dec.allowed:
+                raise PermissionError(hook_dec.reason)
+
+
+def parse_replan_json(
+    raw_text: str,
+    *,
+    failed_node: TaskNode,
+) -> List[TaskNode]:
+    """Parse JSON array (or `{'subtasks': [...]}`) proposed by an LLM into `TaskNode` objects."""
+    cleaned = (raw_text or "").strip()
+    if not cleaned:
+        raise ValueError("LLM replan output was empty.")
+
+    fence_match = re.search(r"```(?:json)?\s*(.*?)```", cleaned, flags=re.IGNORECASE | re.DOTALL)
+    if fence_match:
+        cleaned = fence_match.group(1).strip()
+
+    parsed = json.loads(cleaned)
+    if isinstance(parsed, dict):
+        items = parsed.get("subtasks") or parsed.get("tasks") or parsed.get("nodes")
+    elif isinstance(parsed, list):
+        items = parsed
+    else:
+        raise ValueError("LLM replan JSON must be a list of subtask objects.")
+
+    if not isinstance(items, list) or not items:
+        raise ValueError("LLM replan JSON did not contain any subtasks.")
+
+    result: List[TaskNode] = []
+    for idx, item in enumerate(items, start=1):
+        if not isinstance(item, dict):
+            raise ValueError(f"Subtask entry {idx} must be a JSON object.")
+        sub_id = str(item.get("id") or f"{failed_node.id}__llm_{idx}").strip()
+        title = str(item.get("title") or sub_id).strip()
+        description = str(item.get("description") or "").strip()
+        raw_targets = item.get("target_files") or []
+        if not isinstance(raw_targets, list):
+            raise ValueError(f"Subtask '{sub_id}' target_files must be a list.")
+        raw_deps = item.get("depends_on") or []
+        if not isinstance(raw_deps, list):
+            raise ValueError(f"Subtask '{sub_id}' depends_on must be a list.")
+        verify_cmd = str(item.get("verification_cmd") or "").strip()
+        result.append(
+            TaskNode(
+                id=sub_id,
+                title=title,
+                description=description,
+                target_files=[str(t) for t in raw_targets],
+                depends_on=[str(d) for d in raw_deps],
+                verification_cmd=verify_cmd,
+                status="pending",
+                replan_source="llm",
+            )
+        )
+    return result
 
 
 class TaskGraph:
@@ -98,6 +221,8 @@ class TaskGraph:
         now = time.time()
         self.created_at: float = float(created_at if created_at is not None else now)
         self.updated_at: float = float(updated_at if updated_at is not None else now)
+        self.last_replan_source: Optional[str] = None
+        self.last_replan_error: str = ""
         if self.nodes:
             self.validate()
 
@@ -271,6 +396,7 @@ class TaskGraph:
             depends_on=list(failed_node.depends_on),
             verification_cmd="",
             status="pending",
+            replan_source="fallback",
         )
         verify_node = TaskNode(
             id=verify_id,
@@ -280,8 +406,55 @@ class TaskGraph:
             depends_on=[diag_id],
             verification_cmd=failed_node.verification_cmd,
             status="pending",
+            replan_source="fallback",
         )
         return [repair_node, verify_node]
+
+    def _apply_replacement_nodes(
+        self,
+        failed_node: TaskNode,
+        new_nodes: List[TaskNode],
+    ) -> List[TaskNode]:
+        """Splice `new_nodes` in place of `failed_node`, rewire dependents, and validate acyclicity."""
+        new_ids = {n.id for n in new_nodes}
+        for rep in new_nodes:
+            if not rep.depends_on and failed_node.depends_on:
+                rep.depends_on = list(failed_node.depends_on)
+            if rep.status not in VALID_TASK_STATUSES:
+                rep.status = "pending"
+
+        internal_deps = {dep for rep in new_nodes for dep in rep.depends_on if dep in new_ids}
+        terminal_ids = [rep.id for rep in new_nodes if rep.id not in internal_deps] or [new_nodes[-1].id]
+
+        downstream_ids = self._downstream_ids(failed_node.id)
+        snapshot_nodes = [TaskNode.from_dict(n.to_dict()) for n in self.nodes]
+        updated_nodes: List[TaskNode] = []
+        for node in self.nodes:
+            if node.id == failed_node.id:
+                updated_nodes.extend(new_nodes)
+                continue
+            cloned = TaskNode.from_dict(node.to_dict())
+            if failed_node.id in cloned.depends_on and failed_node.id not in new_ids:
+                rewired: List[str] = []
+                for dep in cloned.depends_on:
+                    if dep == failed_node.id:
+                        rewired.extend(terminal_ids)
+                    else:
+                        rewired.append(dep)
+                cloned.depends_on = list(dict.fromkeys(rewired))
+            if cloned.id in downstream_ids and cloned.status in {"failed", "skipped"}:
+                cloned.status = "pending"
+                cloned.attempts = 0
+                cloned.last_error = ""
+            updated_nodes.append(cloned)
+
+        self.nodes = updated_nodes
+        try:
+            self.validate()
+        except Exception:
+            self.nodes = snapshot_nodes
+            raise
+        return new_nodes
 
     def replan_failed_subgraph(
         self,
@@ -289,10 +462,11 @@ class TaskGraph:
         replacement_nodes: Optional[List[TaskNode]] = None,
         *,
         replanner_fn: Optional[Callable[[TaskNode, "TaskGraph"], List[TaskNode]]] = None,
+        llm_replan_fn: Optional[Callable[[TaskNode, "TaskGraph"], str]] = None,
         force: bool = False,
         persist: bool = True,
     ) -> List[TaskNode]:
-        """Replace a failed node (when attempts >= 2) and rewire downstream dependencies."""
+        """Replace a failed node (when attempts >= 2) using LLM replanning + hook guardrails or fallback."""
         failed_node = self.get_node(failed_node_id)
         if not force and failed_node.attempts < 2:
             raise ValueError(
@@ -300,50 +474,54 @@ class TaskGraph:
                 "replanning triggers at attempts >= 2."
             )
 
+        existing_ids = {n.id for n in self.nodes}
+        self.last_replan_error = ""
+
         if replacement_nodes is not None:
             new_nodes = list(replacement_nodes)
+            validate_replan_subtasks(
+                new_nodes,
+                self.workspace_dir,
+                existing_ids=existing_ids,
+                failed_node_id=failed_node_id,
+            )
+            source = new_nodes[0].replan_source or "llm"
+            self.last_replan_source = source
+            self._apply_replacement_nodes(failed_node, new_nodes)
         elif replanner_fn is not None:
             new_nodes = list(replanner_fn(failed_node, self))
+            validate_replan_subtasks(
+                new_nodes,
+                self.workspace_dir,
+                existing_ids=existing_ids,
+                failed_node_id=failed_node_id,
+            )
+            source = new_nodes[0].replan_source or "llm"
+            self.last_replan_source = source
+            self._apply_replacement_nodes(failed_node, new_nodes)
+        elif llm_replan_fn is not None:
+            try:
+                raw_json = llm_replan_fn(failed_node, self)
+                proposed = parse_replan_json(raw_json, failed_node=failed_node)
+                validate_replan_subtasks(
+                    proposed,
+                    self.workspace_dir,
+                    existing_ids=existing_ids,
+                    failed_node_id=failed_node_id,
+                )
+                self._apply_replacement_nodes(failed_node, proposed)
+                new_nodes = proposed
+                self.last_replan_source = "llm"
+            except Exception as exc:
+                self.last_replan_error = str(exc)
+                self.last_replan_source = "fallback"
+                new_nodes = self._default_replan_nodes(failed_node)
+                self._apply_replacement_nodes(failed_node, new_nodes)
         else:
+            self.last_replan_source = "fallback"
             new_nodes = self._default_replan_nodes(failed_node)
+            self._apply_replacement_nodes(failed_node, new_nodes)
 
-        if not new_nodes:
-            raise ValueError("Replacement nodes for replanning cannot be empty.")
-
-        new_ids = {n.id for n in new_nodes}
-        # Ensure entry nodes of the replacement subgraph inherit failed_node.depends_on when unset.
-        for rep in new_nodes:
-            if not rep.depends_on and failed_node.depends_on:
-                rep.depends_on = list(failed_node.depends_on)
-            if rep.status not in {"pending", "in_progress", "completed", "failed", "skipped"}:
-                rep.status = "pending"
-
-        # Terminal nodes of replacement subgraph: nodes not referenced as dependency by other replacement nodes.
-        internal_deps = {dep for rep in new_nodes for dep in rep.depends_on if dep in new_ids}
-        terminal_ids = [rep.id for rep in new_nodes if rep.id not in internal_deps] or [new_nodes[-1].id]
-
-        downstream_ids = self._downstream_ids(failed_node_id)
-        updated_nodes: List[TaskNode] = []
-        for node in self.nodes:
-            if node.id == failed_node_id:
-                updated_nodes.extend(new_nodes)
-                continue
-            if failed_node_id in node.depends_on and failed_node_id not in new_ids:
-                rewired: List[str] = []
-                for dep in node.depends_on:
-                    if dep == failed_node_id:
-                        rewired.extend(terminal_ids)
-                    else:
-                        rewired.append(dep)
-                node.depends_on = list(dict.fromkeys(rewired))
-            if node.id in downstream_ids and node.status in {"failed", "skipped"}:
-                node.status = "pending"
-                node.attempts = 0
-                node.last_error = ""
-            updated_nodes.append(node)
-
-        self.nodes = updated_nodes
-        self.validate()
         self.updated_at = time.time()
         if persist:
             self.save()

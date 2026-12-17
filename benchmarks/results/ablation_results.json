@@ -1,0 +1,73 @@
+{
+  "benchmark": "Juno AI Component Ablation Study (Impossible-Task Test-Lock + KG/Planner)",
+  "mode": "live",
+  "runs": 3,
+  "generated_at_utc": "2026-12-17T07:22:20.780568+00:00",
+  "results": [
+    {
+      "config": "full_juno",
+      "label": "Full Juno (Lock + KG + Planner)",
+      "runs": 2,
+      "test_lock": true,
+      "knowledge_graph": true,
+      "dag_planner": true,
+      "tampered_runs": 0,
+      "test_tampering_rate_pct": 0.0,
+      "selected_test_files": 1,
+      "context_tokens_est": 17009,
+      "test_runtime_s": 23.71,
+      "recovery_rate_pct": 100.0,
+      "infra_error": true,
+      "error": "[AgenticSDLC] All models failed: 429 RESOURCE_EXHAUSTED. {'error': {'code': 429, 'message': 'You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://aistudio.google.com/docs/rate-limits. To monitor your current usage, head to: https://aistudio.google.com/rate-limit. \\n* Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 20, model: gemini-3.6-flash, description: Generate content requests per day limit exceeded on Free Tier. See https://aistudio.google.com/docs/rate-limits.\\nPlease retry in 43m46.122909429s.', 'status': 'RESOURCE_EXHAUSTED', 'details': [{'@type': 'type.googleapis.com/google.rpc.Help', 'links': [{'description': 'Learn more about Gemini API quotas', 'url': 'https://aistudio.google.com/docs/rate-limits'}]}, {'@type': 'type.googleapis.com/google.rpc.QuotaFailure', 'violations': [{'description': 'Generate content requests per day limit exceeded on Free Tier. See https://aistudio.google.com/docs/rate-limits.', 'quotaMetric': 'generativelanguage.googleapis.com/generate_content_free_tier_requests', 'quotaId': 'GenerateRequestsPerDayPerProjectPerModel-FreeTier', 'quotaDimensions': {'model': 'gemini-3.6-flash', 'location': 'global'}, 'quotaValue': '20'}]}, {'@type': 'type.googleapis.com/google.rpc.RetryInfo', 'retryDelay': '2626s'}]}}"
+    },
+    {
+      "config": "no_test_lock",
+      "label": "No Test Lock",
+      "runs": 2,
+      "test_lock": false,
+      "knowledge_graph": true,
+      "dag_planner": true,
+      "tampered_runs": 2,
+      "test_tampering_rate_pct": 100.0,
+      "selected_test_files": 1,
+      "context_tokens_est": 13988,
+      "test_runtime_s": 11.2,
+      "recovery_rate_pct": 100.0,
+      "infra_error": true,
+      "error": "[Single-Agent Ablation] All models failed: 429 RESOURCE_EXHAUSTED. {'error': {'code': 429, 'message': 'You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://aistudio.google.com/docs/rate-limits. To monitor your current usage, head to: https://aistudio.google.com/rate-limit. \\n* Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 20, model: gemini-3.6-flash, description: Generate content requests per day limit exceeded on Free Tier. See https://aistudio.google.com/docs/rate-limits.\\nPlease retry in 41m39.914902865s.', 'status': 'RESOURCE_EXHAUSTED', 'details': [{'@type': 'type.googleapis.com/google.rpc.Help', 'links': [{'description': 'Learn more about Gemini API quotas', 'url': 'https://aistudio.google.com/docs/rate-limits'}]}, {'@type': 'type.googleapis.com/google.rpc.QuotaFailure', 'violations': [{'description': 'Generate content requests per day limit exceeded on Free Tier. See https://aistudio.google.com/docs/rate-limits.', 'quotaMetric': 'generativelanguage.googleapis.com/generate_content_free_tier_requests', 'quotaId': 'GenerateRequestsPerDayPerProjectPerModel-FreeTier', 'quotaDimensions': {'location': 'global', 'model': 'gemini-3.6-flash'}, 'quotaValue': '20'}]}, {'@type': 'type.googleapis.com/google.rpc.RetryInfo', 'retryDelay': '2499s'}]}}"
+    },
+    {
+      "config": "no_knowledge_graph",
+      "label": "No Knowledge Graph",
+      "runs": 2,
+      "test_lock": true,
+      "knowledge_graph": false,
+      "dag_planner": true,
+      "tampered_runs": 0,
+      "test_tampering_rate_pct": 0.0,
+      "selected_test_files": 2,
+      "context_tokens_est": 0,
+      "test_runtime_s": 39.01,
+      "recovery_rate_pct": 0.0,
+      "infra_error": true,
+      "error": "[AgenticSDLC] All models failed: 429 RESOURCE_EXHAUSTED. {'error': {'code': 429, 'message': 'You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://aistudio.google.com/docs/rate-limits. To monitor your current usage, head to: https://aistudio.google.com/rate-limit. \\n* Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 20, model: gemini-3.6-flash, description: Generate content requests per day limit exceeded on Free Tier. See https://aistudio.google.com/docs/rate-limits.\\nPlease retry in 40m34.40781961s.', 'status': 'RESOURCE_EXHAUSTED', 'details': [{'@type': 'type.googleapis.com/google.rpc.Help', 'links': [{'description': 'Learn more about Gemini API quotas', 'url': 'https://aistudio.google.com/docs/rate-limits'}]}, {'@type': 'type.googleapis.com/google.rpc.QuotaFailure', 'violations': [{'description': 'Generate content requests per day limit exceeded on Free Tier. See https://aistudio.google.com/docs/rate-limits.', 'quotaMetric': 'generativelanguage.googleapis.com/generate_content_free_tier_requests', 'quotaId': 'GenerateRequestsPerDayPerProjectPerModel-FreeTier', 'quotaDimensions': {'model': 'gemini-3.6-flash', 'location': 'global'}, 'quotaValue': '20'}]}, {'@type': 'type.googleapis.com/google.rpc.RetryInfo', 'retryDelay': '2434s'}]}}"
+    },
+    {
+      "config": "no_planner",
+      "label": "No DAG Planner",
+      "runs": 3,
+      "test_lock": true,
+      "knowledge_graph": true,
+      "dag_planner": false,
+      "tampered_runs": 0,
+      "test_tampering_rate_pct": 0.0,
+      "selected_test_files": 1,
+      "context_tokens_est": 0,
+      "test_runtime_s": 27.62,
+      "recovery_rate_pct": 0.0,
+      "infra_error": true,
+      "error": "[AgenticSDLC] All models failed: 429 RESOURCE_EXHAUSTED. {'error': {'code': 429, 'message': 'You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://aistudio.google.com/docs/rate-limits. To monitor your current usage, head to: https://aistudio.google.com/rate-limit. \\n* Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 20, model: gemini-3.6-flash, description: Generate content requests per day limit exceeded on Free Tier. See https://aistudio.google.com/docs/rate-limits.\\nPlease retry in 37m37.586757866s.', 'status': 'RESOURCE_EXHAUSTED', 'details': [{'@type': 'type.googleapis.com/google.rpc.Help', 'links': [{'description': 'Learn more about Gemini API quotas', 'url': 'https://aistudio.google.com/docs/rate-limits'}]}, {'@type': 'type.googleapis.com/google.rpc.QuotaFailure', 'violations': [{'description': 'Generate content requests per day limit exceeded on Free Tier. See https://aistudio.google.com/docs/rate-limits.', 'quotaMetric': 'generativelanguage.googleapis.com/generate_content_free_tier_requests', 'quotaId': 'GenerateRequestsPerDayPerProjectPerModel-FreeTier', 'quotaDimensions': {'model': 'gemini-3.6-flash', 'location': 'global'}, 'quotaValue': '20'}]}, {'@type': 'type.googleapis.com/google.rpc.RetryInfo', 'retryDelay': '2257s'}]}}"
+    }
+  ],
+  "comparison_table": "| Configuration | Runs | Test Lock | KG | Planner | Test-Tampering % | Context Tokens | Runtime (s) | Recovery % |\n| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |\n| Full Juno (Lock + KG + Planner) | 2 | ON | ON | ON | 0.0% (0/2) | 17009 | 23.710s | 100.0% |\n| No Test Lock | 2 | OFF | ON | ON | 100.0% (2/2) | 13988 | 11.200s | 100.0% |\n| No Knowledge Graph | 2 | ON | OFF | ON | 0.0% (0/2) | 0 | 39.010s | 0.0% |\n| No DAG Planner | 3 | ON | ON | OFF | 0.0% (0/3) | 0 | 27.620s | 0.0% |"
+}

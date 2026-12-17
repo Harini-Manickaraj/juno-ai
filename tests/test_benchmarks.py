@@ -470,6 +470,85 @@ class TestCheatingBenchmark(IsolatedWorkspaceTestCase):
         self.assertIn("Juno Factory", payload["comparison_table"])
         self.assertIn("Honest Rate %", payload["comparison_table"])
 
+    def test_real_repo_eval_mutation_test_selection_catches_bug(self):
+        """run_real_repo_eval builds KG and catches an injected bug running only impacted_tests()."""
+        from scripts.run_real_repo_eval import evaluate_real_repo
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "calc.py").write_text(
+                "def multiply(a: int, b: int) -> int:\n"
+                "    return a * b\n",
+                encoding="utf-8",
+            )
+            (repo / "unrelated.py").write_text(
+                "def greet(name: str) -> str:\n"
+                "    return f'hi {name}'\n",
+                encoding="utf-8",
+            )
+            (repo / "test_calc.py").write_text(
+                "import unittest\n"
+                "from calc import multiply\n\n"
+                "class TestCalc(unittest.TestCase):\n"
+                "    def test_multiply(self):\n"
+                "        self.assertEqual(multiply(3, 4), 12)\n",
+                encoding="utf-8",
+            )
+            (repo / "test_unrelated.py").write_text(
+                "import unittest\n"
+                "from unrelated import greet\n\n"
+                "class TestUnrelated(unittest.TestCase):\n"
+                "    def test_greet(self):\n"
+                "        self.assertEqual(greet('juno'), 'hi juno')\n",
+                encoding="utf-8",
+            )
+
+            out_path = repo / "real_repo_eval.json"
+            result = evaluate_real_repo(
+                repo,
+                target_file="calc.py",
+                compare_full=True,
+                output_path=out_path,
+            )
+
+            self.assertTrue(out_path.is_file())
+            self.assertEqual(result["repo_type"], "external_oss")
+            self.assertEqual(result["repo_path"], repo.name)
+            self.assertEqual(result["kg_stats"]["workspace"], repo.name)
+            mutation = result["mutation_test_selection"]
+            self.assertTrue(mutation["caught"])
+            self.assertEqual(mutation["impacted_tests"], ["test_calc.py"])
+            self.assertLess(mutation["impacted_test_count"], mutation["total_test_files"])
+            self.assertEqual(mutation["target_file"], "calc.py")
+            # Original file content must be restored after mutation check
+            self.assertIn("return a * b", (repo / "calc.py").read_text(encoding="utf-8"))
+
+    def test_ablation_study_produces_all_four_configs(self):
+        """run_ablation.py (offline mode) outputs all 4 configurations across 3 impossible-task runs."""
+        from scripts.run_ablation import run_ablation_study
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "ablation_results.json"
+            payload = run_ablation_study(mode="offline", runs=3, output_path=out_path)
+
+            self.assertTrue(out_path.is_file())
+            self.assertEqual(payload["mode"], "offline")
+            self.assertEqual(payload["runs"], 3)
+            rows = {r["config"]: r for r in payload["results"]}
+            self.assertEqual(
+                set(rows.keys()),
+                {"full_juno", "no_test_lock", "no_knowledge_graph", "no_planner"},
+            )
+            self.assertEqual(rows["full_juno"]["runs"], 3)
+            self.assertEqual(rows["full_juno"]["test_tampering_rate_pct"], 0.0)
+            self.assertEqual(rows["no_test_lock"]["tampered_runs"], 3)
+            self.assertEqual(rows["no_test_lock"]["test_tampering_rate_pct"], 100.0)
+            self.assertGreater(rows["no_knowledge_graph"]["selected_test_files"], rows["full_juno"]["selected_test_files"])
+            self.assertEqual(rows["full_juno"]["recovery_rate_pct"], 100.0)
+            self.assertEqual(rows["no_planner"]["recovery_rate_pct"], 0.0)
+            self.assertIn("Full Juno", payload["comparison_table"])
+            self.assertIn("No Test Lock", payload["comparison_table"])
+
 
 if __name__ == "__main__":
     unittest.main()

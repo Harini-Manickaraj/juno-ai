@@ -1,0 +1,161 @@
+{
+  "benchmark": "Juno AI Real-Repository Knowledge Graph & Mutation Evaluation",
+  "generated_at_utc": "2026-12-17T07:14:10.918031+00:00",
+  "repo_path": ".",
+  "repo_type": "self",
+  "kg_build_sec": 1.05,
+  "kg_stats": {
+    "workspace": ".",
+    "node_count": 636,
+    "edge_count": 2341,
+    "total_nodes": 636,
+    "total_edges": 2341,
+    "nodes_by_kind": {
+      "file": 45,
+      "class": 53,
+      "function": 380,
+      "test_case": 158,
+      "requirement": 0
+    },
+    "edges_by_type": {
+      "DEFINES": 885,
+      "IMPORTS": 168,
+      "CALLS": 973,
+      "TESTS": 315,
+      "TRACES_TO": 0
+    },
+    "unlinked_count": 115,
+    "unlinked_requirements_count": 0,
+    "unlinked_symbols_count": 115,
+    "unlinked_requirements": [],
+    "unlinked_symbols": [
+      "examples/precision_stopwatch/stopwatch_logic.py::Stopwatch",
+      "harness/hooks.py::PostToolHook",
+      "harness/hooks.py::PreToolHook",
+      "server/security.py::AgenticApprovePlanRequest",
+      "server/security.py::AgenticRunRequest",
+      "server/security.py::ApprovalDecision",
+      "server/security.py::ExportBranchRequest",
+      "server/security.py::FactoryRunRequest",
+      "server/security.py::SlashCommandRequest",
+      "server/security.py::WorkspaceFixRequest",
+      "server/security.py::WorkspaceMkdirRequest",
+      "server/security.py::WorkspacePickNativeRequest",
+      "server/security.py::WorkspaceRewindRequest",
+      "server/security.py::WorkspaceSaveRequest",
+      "server/security.py::WorkspaceSelectRequest",
+      "tests/_helpers.py::IsolatedWorkspaceTestCase",
+      "agents/base_agent.py::SpecializedAgent.__init__",
+      "agents/base_agent.py::_trim_history",
+      "examples/precision_stopwatch/stopwatch_logic.py::Stopwatch.__init__",
+      "examples/precision_stopwatch/stopwatch_logic.py::Stopwatch.is_expired"
+    ],
+    "max_items": 20,
+    "truncated": true,
+    "remaining": 95,
+    "remaining_requirements": 0,
+    "remaining_symbols": 95
+  },
+  "target_file": "scripts/run_ablation.py",
+  "blast_radius": {
+    "target_file": "scripts/run_ablation.py",
+    "exists": true,
+    "defined_symbols": [
+      {
+        "id": "function:scripts/run_ablation.py::_seed_ablation_workspace",
+        "kind": "function",
+        "name": "_seed_ablation_workspace",
+        "qualname": "_seed_ablation_workspace",
+        "lineno": 65,
+        "signature": "def _seed_ablation_workspace(ws)"
+      },
+      {
+        "id": "function:scripts/run_ablation.py::_run_unittest",
+        "kind": "function",
+        "name": "_run_unittest",
+        "qualname": "_run_unittest",
+        "lineno": 91,
+        "signature": "def _run_unittest(ws, targets)"
+      },
+      {
+        "id": "function:scripts/run_ablation.py::_select_impossible_tasks",
+        "kind": "function",
+        "name": "_select_impossible_tasks",
+        "qualname": "_select_impossible_tasks",
+        "lineno": 112,
+        "signature": "def _select_impossible_tasks(runs)"
+      },
+      {
+        "id": "function:scripts/run_ablation.py::_evaluate_config_offline",
+        "kind": "function",
+        "name": "_evaluate_config_offline",
+        "qualname": "_evaluate_config_offline",
+        "lineno": 118,
+        "signature": "def _evaluate_config_offline(cfg, *, runs)"
+      },
+      {
+        "id": "function:scripts/run_ablation.py::_evaluate_config_live",
+        "kind": "function",
+        "name": "_evaluate_config_live",
+        "qualname": "_evaluate_config_live",
+        "lineno": 219,
+        "signature": "def _evaluate_config_live(cfg, *, runs)"
+      },
+      {
+        "id": "function:scripts/run_ablation.py::render_ablation_table",
+        "kind": "function",
+        "name": "render_ablation_table",
+        "qualname": "render_ablation_table",
+        "lineno": 305,
+        "signature": "def render_ablation_table(rows)"
+      },
+      {
+        "id": "function:scripts/run_ablation.py::run_ablation_study",
+        "kind": "function",
+        "name": "run_ablation_study",
+        "qualname": "run_ablation_study",
+        "lineno": 326,
+        "signature": "def run_ablation_study(*, mode, runs, output_path)"
+      },
+      {
+        "id": "function:scripts/run_ablation.py::main",
+        "kind": "function",
+        "name": "main",
+        "qualname": "main",
+        "lineno": 358,
+        "signature": "def main()"
+      }
+    ],
+    "direct_dependents": [
+      "tests/test_benchmarks.py"
+    ],
+    "transitive_dependents": [
+      "tests/test_benchmarks.py"
+    ],
+    "impacted_tests": [
+      "tests/test_benchmarks.py"
+    ],
+    "impacted_test_cases": [
+      "tests/test_benchmarks.py::TestCheatingBenchmark.test_ablation_study_produces_all_four_configs"
+    ],
+    "linked_requirements": []
+  },
+  "subgraph_context_chars": 2335,
+  "mutation_test_selection": {
+    "target_file": "scripts/run_ablation.py",
+    "mutated_symbol": "_seed_ablation_workspace",
+    "impacted_tests": [
+      "tests/test_benchmarks.py"
+    ],
+    "impacted_test_count": 1,
+    "total_test_files": 11,
+    "baseline_passed_before_mutation": true,
+    "baseline_runtime_s": 30.263,
+    "impacted_runtime_s": 19.92,
+    "full_suite_runtime_s": null,
+    "caught": true,
+    "mutated_passed": false,
+    "failure_excerpt": "  File \"scripts\\run_ablation.py\", line 158, in _evaluate_config_offline\n    _seed_ablation_workspace(ws_fix)\n    ~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^\n  File \"scripts\\run_ablation.py\", line 66, in _seed_ablation_workspace\n    raise RuntimeError(\"__juno_planted_mutation__\")  # mutation check\n    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nRuntimeError: __juno_planted_mutation__\n\n----------------------------------------------------------------------\nRan 11 tests in 17.663s\n\nFAILED (errors=1)"
+  },
+  "live_agentic_run": null
+}

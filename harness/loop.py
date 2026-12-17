@@ -764,6 +764,91 @@ class AgenticSDLC:
             "Complete this task node using the workspace tools and call `finish_turn` when ready."
         )
 
+    def _propose_replan_json(
+        self,
+        client: genai.Client,
+        failed_node: TaskNode,
+        graph: TaskGraph,
+    ) -> str:
+        """Ask Gemini to propose JSON recovery subtasks using workspace files and KG context."""
+        ws_files: List[str] = []
+        if self.workspace_dir.is_dir():
+            for root, dirs, files in os.walk(self.workspace_dir):
+                dirs[:] = sorted(
+                    d
+                    for d in dirs
+                    if d not in {".git", ".venv", "venv", "__pycache__", "node_modules", ".pytest_cache"}
+                    and not _is_env_name(d)
+                )
+                rel_root = Path(root).relative_to(self.workspace_dir)
+                for fname in sorted(files):
+                    if _is_env_name(fname):
+                        continue
+                    ws_files.append((rel_root / fname).as_posix())
+
+        kg = CodeKnowledgeGraph.from_workspace(self.workspace_dir, persist=False)
+        targets = failed_node.target_files or [f for f in ws_files if f.endswith(".py")][:4]
+        kg_ctx = (
+            kg.get_subgraph_context(targets, depth=1, max_chars=2000)
+            if targets
+            else "Knowledge Graph is empty."
+        )
+
+        replan_sys = (
+            "You are Juno AI's recovery planner. Output ONLY a valid JSON array of replacement "
+            "subtask objects (no prose, no markdown outside JSON). Each object must have keys: "
+            '"id", "title", "description", "target_files", "depends_on", "verification_cmd". '
+            "Never propose subtasks whose target_files modify test_*.py, *_test.py, .factory/, .git/, or .env*."
+        )
+        replan_user = (
+            f"Overall Goal: {graph.goal}\n"
+            f"Failed Task: id={failed_node.id!r}, title={failed_node.title!r}, attempts={failed_node.attempts}\n"
+            f"Description: {failed_node.description}\n"
+            f"Target Files: {failed_node.target_files}\n"
+            f"Verification Cmd: {failed_node.verification_cmd or 'none'}\n"
+            f"Last Error:\n{failed_node.last_error or '(none)'}\n\n"
+            f"Workspace Files:\n{chr(10).join(ws_files[:60]) or '(empty)'}\n\n"
+            f"Knowledge Graph Context:\n{kg_ctx}\n\n"
+            "Propose 1-3 concrete replacement subtasks to fix the failure without modifying any test files."
+        )
+        contents = [types.Content(role="user", parts=[types.Part.from_text(text=replan_user)])]
+        response = self._call_gemini(client, replan_sys, contents, [])
+        in_tok, out_tok, _tot_tok = extract_usage_tokens(getattr(response, "usage_metadata", None))
+        self._input_tokens += in_tok
+        self._output_tokens += out_tok
+        self._estimated_cost_usd += estimate_cost_usd(self._last_model_used, in_tok, out_tok)
+
+        candidate = response.candidates[0] if response.candidates else None
+        parts = candidate.content.parts if (candidate and candidate.content) else []
+        text = "\n".join(p.text for p in parts if getattr(p, "text", None)).strip()
+        if not text:
+            raise ValueError("LLM replan response did not contain JSON text.")
+        return text
+
+    def _trigger_replan(
+        self,
+        graph: TaskGraph,
+        target_node: TaskNode,
+        client: genai.Client,
+        on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> List[TaskNode]:
+        """Run LLM-driven replanning with hook validation and deterministic fallback."""
+        new_nodes = graph.replan_failed_subgraph(
+            target_node.id,
+            llm_replan_fn=lambda fn, g: self._propose_replan_json(client, fn, g),
+        )
+        self._emit(
+            on_event,
+            {
+                "type": "task_replanned",
+                "failed_task_id": target_node.id,
+                "replan_source": graph.last_replan_source or "fallback",
+                "new_task_ids": [n.id for n in new_nodes],
+                "fallback_reason": graph.last_replan_error if graph.last_replan_source == "fallback" else None,
+            },
+        )
+        return new_nodes
+
     def _execute_task_graph(
         self,
         graph: TaskGraph,
@@ -800,15 +885,7 @@ class AgenticSDLC:
                 if replan_candidates and replans_used < max_replans:
                     target = replan_candidates[0]
                     replans_used += 1
-                    new_nodes = graph.replan_failed_subgraph(target.id)
-                    self._emit(
-                        on_event,
-                        {
-                            "type": "task_replanned",
-                            "failed_task_id": target.id,
-                            "new_task_ids": [n.id for n in new_nodes],
-                        },
-                    )
+                    self._trigger_replan(graph, target, client, on_event=on_event)
                     continue
                 retry_candidates = [n for n in graph.nodes if n.status == "failed" and n.attempts < 2]
                 if retry_candidates:
@@ -900,15 +977,7 @@ class AgenticSDLC:
                 if graph.needs_replan(node.id):
                     if replans_used < max_replans:
                         replans_used += 1
-                        new_nodes = graph.replan_failed_subgraph(node.id)
-                        self._emit(
-                            on_event,
-                            {
-                                "type": "task_replanned",
-                                "failed_task_id": node.id,
-                                "new_task_ids": [n.id for n in new_nodes],
-                            },
-                        )
+                        self._trigger_replan(graph, node, client, on_event=on_event)
                     else:
                         return steps_used, total_tokens, err_msg or "Replan limit reached.", "failed", "max_replans_exceeded"
                 else:

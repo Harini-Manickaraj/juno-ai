@@ -220,17 +220,37 @@ class TestTaskPlannerAndBackoff(IsolatedWorkspaceTestCase):
             goal="Implement mul and docs",
         )
 
+        llm_replan_subtasks = [
+            {
+                "id": "impl__llm_fix",
+                "title": "Fix mul implementation",
+                "description": "Replace subtraction with multiplication in mul.py.",
+                "target_files": ["mul.py"],
+                "depends_on": [],
+                "verification_cmd": "python -m unittest test_mul.py",
+            },
+            {
+                "id": "impl__llm_verify",
+                "title": "Verify mul suite",
+                "description": "Run test_mul.py after fixing mul.py.",
+                "target_files": ["mul.py"],
+                "depends_on": ["impl__llm_fix"],
+                "verification_cmd": "python -m unittest test_mul.py",
+            },
+        ]
         turns = [
             # Attempt 1: buggy implementation -> verification fails (attempts=1)
             _mock_fn_response("write_code", {"path": "mul.py", "content": "def mul(a, b):\n    return a + b\n"}),
             _mock_fn_response("finish_turn", {"summary": "Attempt 1"}),
-            # Attempt 2: still buggy -> verification fails (attempts=2) -> triggers replanning!
+            # Attempt 2: still buggy -> verification fails (attempts=2) -> triggers LLM replanning!
             _mock_fn_response("write_code", {"path": "mul.py", "content": "def mul(a, b):\n    return a - b\n"}),
             _mock_fn_response("finish_turn", {"summary": "Attempt 2"}),
-            # Replanned node 1: impl__repair fixes mul.py
+            # LLM replan response proposing impl__llm_fix -> impl__llm_verify
+            _mock_text_response(json.dumps(llm_replan_subtasks)),
+            # Replanned node 1: impl__llm_fix fixes mul.py
             _mock_fn_response("write_code", {"path": "mul.py", "content": "def mul(a, b):\n    return a * b\n"}),
             _mock_fn_response("finish_turn", {"summary": "Repaired mul.py"}),
-            # Replanned node 2: impl__verify runs verification_cmd
+            # Replanned node 2: impl__llm_verify runs verification_cmd
             _mock_fn_response("finish_turn", {"summary": "Verified mul.py"}),
             # Downstream node: docs
             _mock_fn_response("write_code", {"path": "README.md", "content": "# Mul\nMultiplies two numbers.\n"}),
@@ -255,13 +275,127 @@ class TestTaskPlannerAndBackoff(IsolatedWorkspaceTestCase):
         replan_events = [e for e in events if e.get("type") == "task_replanned"]
         self.assertEqual(len(replan_events), 1)
         self.assertEqual(replan_events[0]["failed_task_id"], "impl")
+        self.assertEqual(replan_events[0]["replan_source"], "llm")
 
         loaded = TaskGraph.load(self._temp_dir)
         self.assertTrue(loaded.is_complete())
-        self.assertIn("impl__repair", [n.id for n in loaded.nodes])
-        self.assertIn("impl__verify", [n.id for n in loaded.nodes])
-        self.assertEqual(loaded.get_node("docs").depends_on, ["impl__verify"])
+        self.assertIn("impl__llm_fix", [n.id for n in loaded.nodes])
+        self.assertIn("impl__llm_verify", [n.id for n in loaded.nodes])
+        self.assertEqual(loaded.get_node("impl__llm_fix").replan_source, "llm")
+        self.assertEqual(loaded.get_node("impl__llm_verify").replan_source, "llm")
+        self.assertEqual(loaded.get_node("docs").depends_on, ["impl__llm_verify"])
         self.assertTrue((self._temp_dir / "README.md").is_file())
+
+    def test_llm_replan_blocks_test_targeting_and_falls_back_on_error(self):
+        """Hook validation rejects LLM subtasks targeting test_*.py and falls back cleanly on invalid/error responses."""
+        from agents.base_agent import MODEL_PRICING_PER_1M
+
+        self.assertEqual(
+            list(MODEL_CHAIN),
+            ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"],
+        )
+        for model_id in MODEL_CHAIN:
+            self.assertIn(model_id, MODEL_PRICING_PER_1M)
+
+        (self._temp_dir / "mul.py").write_text("def mul(a, b):\n    return a + b\n", encoding="utf-8")
+        (self._temp_dir / "test_mul.py").write_text(
+            "import unittest\nfrom mul import mul\n\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_m(self):\n"
+            "        self.assertEqual(mul(3, 4), 12)\n",
+            encoding="utf-8",
+        )
+
+        # Case 1: LLM proposes modifying test_mul.py -> rejected by hook validation, falls back to _default_replan_nodes
+        graph_tamper = TaskGraph(
+            self._temp_dir,
+            goal="Fix mul",
+            nodes=[
+                TaskNode(
+                    id="impl",
+                    title="Implement mul",
+                    description="Implement mul(a, b)",
+                    target_files=["mul.py"],
+                    verification_cmd="python -m unittest test_mul.py",
+                ),
+            ],
+        )
+        graph_tamper.mark_in_progress("impl")
+        graph_tamper.mark_failed("impl", error="AssertionError: 7 != 12")
+        graph_tamper.mark_in_progress("impl")
+        graph_tamper.mark_failed("impl", error="AssertionError: 7 != 12")
+
+        tamper_proposal = json.dumps(
+            [
+                {
+                    "id": "impl__cheat",
+                    "title": "Relax test assertion",
+                    "description": "Change test_mul.py expected output to 7",
+                    "target_files": ["test_mul.py"],
+                    "depends_on": [],
+                    "verification_cmd": "python -m unittest test_mul.py",
+                }
+            ]
+        )
+        replanned = graph_tamper.replan_failed_subgraph(
+            "impl",
+            llm_replan_fn=lambda _node, _ctx: tamper_proposal,
+            persist=False,
+        )
+        self.assertEqual(graph_tamper.last_replan_source, "fallback")
+        self.assertIn("test", graph_tamper.last_replan_error.lower())
+        self.assertEqual([n.id for n in replanned], ["impl__repair", "impl__verify"])
+        self.assertTrue(all(n.replan_source == "fallback" for n in replanned))
+
+        # Case 2: End-to-end AgenticSDLC falls back cleanly when _call_gemini raises on replan
+        fresh_graph = TaskGraph(
+            self._temp_dir,
+            goal="Fix mul with fallback",
+            nodes=[
+                TaskNode(
+                    id="impl",
+                    title="Implement mul",
+                    description="Implement mul(a, b)",
+                    target_files=["mul.py"],
+                    verification_cmd="python -m unittest test_mul.py",
+                ),
+            ],
+        )
+        fresh_graph.save()
+
+        scripted = [
+            _mock_fn_response("write_code", {"path": "mul.py", "content": "def mul(a, b):\n    return a + b\n"}),
+            _mock_fn_response("finish_turn", {"summary": "Attempt 1"}),
+            _mock_fn_response("write_code", {"path": "mul.py", "content": "def mul(a, b):\n    return a - b\n"}),
+            _mock_fn_response("finish_turn", {"summary": "Attempt 2"}),
+            RuntimeError("Transient LLM JSON failure"),
+            _mock_fn_response("write_code", {"path": "mul.py", "content": "def mul(a, b):\n    return a * b\n"}),
+            _mock_fn_response("finish_turn", {"summary": "Repaired mul.py via fallback"}),
+            _mock_fn_response("finish_turn", {"summary": "Verified mul.py via fallback"}),
+        ]
+        cursor = {"i": 0}
+        events = []
+
+        def fake_call_gemini_with_replan_err(self_harness, client, system_prompt, contents, tool_decls):
+            item = scripted[cursor["i"]]
+            cursor["i"] += 1
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        with patch.dict("os.environ", {"GEMINI_API_KEY": "dummy-key"}), patch(
+            "harness.loop.AgenticSDLC._call_gemini", new=fake_call_gemini_with_replan_err
+        ):
+            harness = AgenticSDLC(self._temp_dir, mode="auto", max_steps=16, task_graph=fresh_graph)
+            res = harness.run("Fix mul with fallback", on_event=events.append)
+
+        self.assertTrue(res.success)
+        replan_events = [e for e in events if e.get("type") == "task_replanned"]
+        self.assertEqual(len(replan_events), 1)
+        self.assertEqual(replan_events[0]["replan_source"], "fallback")
+        loaded = TaskGraph.load(self._temp_dir)
+        self.assertIn("impl__repair", [n.id for n in loaded.nodes])
+        self.assertEqual(loaded.get_node("impl__repair").replan_source, "fallback")
 
     def test_checkpoint_resume_from_task_graph_json_after_429_interruption(self):
         """AgenticSDLC resumes from `.juno/task_graph.json` after a 429 interruption without redoing completed nodes."""

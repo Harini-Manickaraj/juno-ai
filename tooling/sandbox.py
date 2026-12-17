@@ -210,8 +210,11 @@ def resolve_env_file() -> Path:
     override = os.getenv("JUNO_ENV_FILE", "").strip()
     if override:
         return Path(override).expanduser().resolve()
-    home_env = Path.home() / ".juno" / ".env"
-    if home_env.is_file():
+    try:
+        home_env = Path.home() / ".juno" / ".env"
+    except RuntimeError:
+        home_env = None
+    if home_env is not None and home_env.is_file():
         return home_env.resolve()
     return (BASE_DIR / ".env").resolve()
 
