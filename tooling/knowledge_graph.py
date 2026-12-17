@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import threading
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from tooling.sandbox import _is_env_name, get_workspace_dir
@@ -34,20 +35,41 @@ REQUIREMENT_DOC_PATHS = (
 KNOWLEDGE_GRAPH_REL_PATH = ".factory/knowledge_graph.json"
 JUNO_KNOWLEDGE_GRAPH_REL_PATH = ".juno/knowledge_graph.json"
 
+JS_TS_EXTENSIONS = frozenset({".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts"})
+SUPPORTED_CODE_EXTENSIONS = frozenset({".py", *JS_TS_EXTENSIONS})
+
 NODE_KINDS = ("file", "class", "function", "test_case", "requirement")
 EDGE_TYPES = ("DEFINES", "IMPORTS", "CALLS", "TESTS", "TRACES_TO")
+
+_GRAPH_CACHE: Dict[Path, "CodeKnowledgeGraph"] = {}
+_GRAPH_CACHE_LOCK = threading.RLock()
 
 
 def _sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
 
 
+def _is_js_ts_filename(rel_posix: str) -> bool:
+    return Path(rel_posix).suffix.lower() in JS_TS_EXTENSIONS
+
+
+def _is_supported_code_file(rel_posix: str) -> bool:
+    return Path(rel_posix).suffix.lower() in SUPPORTED_CODE_EXTENSIONS
+
+
 def _is_test_filename(rel_posix: str) -> bool:
-    """Return True if `rel_posix` is a Python test module (`test_*.py` or `*_test.py`)."""
-    name = Path(rel_posix).name.lower()
-    if not name.endswith(".py"):
-        return False
-    return name.startswith("test_") or name.endswith("_test.py")
+    """Return True if `rel_posix` is a Python or JS/TS test file."""
+    p = Path(rel_posix)
+    name = p.name.lower()
+    suffix = p.suffix.lower()
+    if suffix == ".py":
+        return name.startswith("test_") or name.endswith("_test.py")
+    if suffix in JS_TS_EXTENSIONS:
+        stem = p.stem.lower()
+        if ".test." in name or ".spec." in name or stem.startswith("test_") or stem.endswith("_test"):
+            return True
+        return any(part.lower() == "__tests__" for part in p.parts[:-1])
+    return False
 
 
 def _normalize_rel_path(raw: str) -> str:
@@ -80,6 +102,42 @@ def _format_signature(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
     return f"{prefix}{node.name}({', '.join(parts)})"
 
 
+_PROMPT_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "that", "this", "from", "into", "your", "have",
+    "has", "are", "was", "were", "will", "would", "could", "should", "can",
+    "fix", "add", "update", "create", "build", "implement", "make", "change",
+    "modify", "edit", "write", "read", "check", "verify", "ensure", "use",
+    "using", "file", "files", "code", "bug", "error", "issue", "feature",
+    "function", "class", "method", "module", "test", "tests", "spec", "plan",
+    "only", "when", "where", "python", "py", "all", "new", "existing",
+})
+
+
+def _extract_prompt_terms(prompt: str) -> Tuple[Set[str], Set[str]]:
+    """Return `(exact_terms, sub_terms)` extracted from a user prompt."""
+    exact_terms: Set[str] = set()
+    sub_terms: Set[str] = set()
+    for raw_tok in re.findall(r"[A-Za-z0-9_./\\-]+", prompt or ""):
+        norm = raw_tok.replace("\\", "/").strip(".,:;!?()[]{}\"'`")
+        if not norm:
+            continue
+        low = norm.lower()
+        if low not in _PROMPT_STOPWORDS and len(low) >= 2:
+            exact_terms.add(low)
+            exact_terms.add(Path(low).name)
+        for seg in re.split(r"[/._-]+", norm):
+            if not seg:
+                continue
+            seg_low = seg.lower()
+            if seg_low not in _PROMPT_STOPWORDS and len(seg_low) >= 2:
+                sub_terms.add(seg_low)
+            for camel in re.findall(r"[A-Z]?[a-z]+|[A-Z]+(?=[A-Z][a-z]|\b)|[0-9]+", seg):
+                c_low = camel.lower()
+                if c_low not in _PROMPT_STOPWORDS and len(c_low) >= 3:
+                    sub_terms.add(c_low)
+    return exact_terms, sub_terms
+
+
 def _dotted_name(node: ast.AST) -> Optional[str]:
     """Return dotted attribute chain for `Name` / `Attribute` AST expressions."""
     if isinstance(node, ast.Name):
@@ -90,6 +148,36 @@ def _dotted_name(node: ast.AST) -> Optional[str]:
             return f"{base}.{node.attr}"
         return node.attr
     return None
+
+
+_JS_CLASS_RE = re.compile(
+    r"^\s*(?:export\s+(?:default\s+)?)?(?:abstract\s+)?class\s+([A-Za-z_$][A-Za-z0-9_$]*)\b"
+)
+_JS_FUNC_RE = re.compile(
+    r"^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>]+>)?\s*\(([^)]*)\)"
+)
+_JS_ARROW_RE = re.compile(
+    r"^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=]+)?=\s*(?:async\s*)?(?:<[^>]+>)?\s*(?:\(([^)]*)\)|([A-Za-z_$][A-Za-z0-9_$]*))(?:\s*:\s*[^={;\n]+)?\s*=>"
+)
+_JS_CONST_FN_RE = re.compile(
+    r"^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=]+)?=\s*(?:async\s+)?function\b[^(]*\(([^)]*)\)"
+)
+_JS_TEST_CASE_RE = re.compile(
+    r"""^\s*(?:it|test|describe)\s*(?:\.\s*(?:only|skip|todo))?\s*\(\s*(['"`])(.+?)\1"""
+)
+_JS_IMPORT_FROM_RE = re.compile(
+    r"""import\s+(?:type\s+)?([\s\S]*?)\s+from\s+['"]([^'"]+)['"]"""
+)
+_JS_IMPORT_SIDE_RE = re.compile(r"""^\s*import\s+['"]([^'"]+)['"]""", re.MULTILINE)
+_JS_EXPORT_FROM_RE = re.compile(r"""export\s+(?:\*|\{[^}]*\})\s+from\s+['"]([^'"]+)['"]""")
+_JS_REQUIRE_RE = re.compile(
+    r"""(?:(?:const|let|var)\s+(\{[^}]+\}|[A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*)?require\(\s*['"]([^'"]+)['"]\s*\)"""
+)
+_JS_CALL_RE = re.compile(r"\b([A-Za-z_$][A-Za-z0-9_$]*)\s*\(")
+_JS_MEMBER_CALL_RE = re.compile(r"\b([A-Za-z_$][A-Za-z0-9_$]*)\.([A-Za-z_$][A-Za-z0-9_$]*)\s*\(")
+_JS_KEYWORDS = frozenset({
+    "if", "else", "for", "while", "switch", "catch", "return", "throw", "typeof", "await", "new",
+})
 
 
 class CodeKnowledgeGraph:
@@ -104,6 +192,7 @@ class CodeKnowledgeGraph:
         self.nodes: Dict[str, Dict[str, Any]] = {}
         self.edges: List[Dict[str, str]] = []
         self.file_hashes: Dict[str, str] = {}
+        self.file_mtimes: Dict[str, Tuple[int, int]] = {}
         self._edge_keys: Set[Tuple[str, str, str]] = set()
         self._outgoing: Dict[str, List[Dict[str, str]]] = {}
         self._incoming: Dict[str, List[Dict[str, str]]] = {}
@@ -120,9 +209,30 @@ class CodeKnowledgeGraph:
         self.nodes.clear()
         self.edges.clear()
         self.file_hashes.clear()
+        self.file_mtimes.clear()
         self._edge_keys.clear()
         self._outgoing.clear()
         self._incoming.clear()
+
+    def _clone(self) -> "CodeKnowledgeGraph":
+        """Return an isolated in-memory copy of this graph preserving cached hashes and mtimes."""
+        copy_graph = CodeKnowledgeGraph(workspace_dir=self.workspace_dir)
+        copy_graph.nodes = {k: dict(v) for k, v in self.nodes.items()}
+        copy_graph.edges = [dict(e) for e in self.edges]
+        copy_graph.file_hashes = dict(self.file_hashes)
+        copy_graph.file_mtimes = dict(self.file_mtimes)
+        copy_graph._rebuild_edge_indices()
+        return copy_graph
+
+    @classmethod
+    def invalidate_cache(cls, workspace_dir: Optional[Path | str] = None) -> None:
+        """Clear cached graph state for `workspace_dir`, or for all workspaces if None."""
+        with _GRAPH_CACHE_LOCK:
+            if workspace_dir is None:
+                _GRAPH_CACHE.clear()
+            else:
+                ws_root = Path(workspace_dir).expanduser().resolve()
+                _GRAPH_CACHE.pop(ws_root, None)
 
     def add_node(self, node_id: str, **attrs: Any) -> Dict[str, Any]:
         existing = self.nodes.get(node_id)
@@ -146,8 +256,9 @@ class CodeKnowledgeGraph:
         self._incoming.setdefault(target, []).append(edge)
 
     def build(self, *, persist: bool = True) -> "CodeKnowledgeGraph":
-        """Scan the workspace filesystem and build the complete AST knowledge graph."""
+        """Scan the workspace filesystem and build the complete AST/JS-TS knowledge graph."""
         files: Dict[str, str] = {}
+        mtimes: Dict[str, Tuple[int, int]] = {}
         if self.workspace_dir.is_dir():
             for root, dirs, filenames in os.walk(self.workspace_dir):
                 root_path = Path(root)
@@ -163,18 +274,23 @@ class CodeKnowledgeGraph:
                     if fpath.is_symlink() or _is_env_name(fname):
                         continue
                     rel = fpath.relative_to(self.workspace_dir).as_posix()
-                    if fname.endswith(".py") or rel in REQUIREMENT_DOC_PATHS or rel.startswith(".factory/"):
+                    if _is_supported_code_file(fname) or rel in REQUIREMENT_DOC_PATHS or rel.startswith(".factory/"):
                         try:
+                            stat = fpath.stat()
                             raw = fpath.read_bytes()
                             if b"\x00" in raw[:1024]:
                                 continue
                             files[rel] = raw.decode("utf-8", errors="replace")
+                            mtimes[rel] = (stat.st_mtime_ns, stat.st_size)
                         except OSError:
                             continue
 
         self.build_from_sources(files)
+        self.file_mtimes = mtimes
         if persist:
             self.save()
+        with _GRAPH_CACHE_LOCK:
+            _GRAPH_CACHE[self.workspace_dir] = self._clone()
         return self
 
     @classmethod
@@ -183,9 +299,27 @@ class CodeKnowledgeGraph:
         workspace_dir: Optional[Path | str] = None,
         *,
         persist: bool = False,
+        changed_files: Optional[List[str]] = None,
     ) -> "CodeKnowledgeGraph":
-        """Build a `CodeKnowledgeGraph` for `workspace_dir` (defaulting to active workspace)."""
-        return cls(workspace_dir=workspace_dir).build(persist=persist)
+        """Return an incrementally updated `CodeKnowledgeGraph` using the per-workspace cache."""
+        ws_root = (
+            Path(workspace_dir).expanduser().resolve()
+            if workspace_dir is not None
+            else get_workspace_dir().resolve()
+        )
+        with _GRAPH_CACHE_LOCK:
+            cached = _GRAPH_CACHE.get(ws_root)
+            if cached is not None:
+                cached.update_incremental(changed_files=changed_files, persist=persist, _from_cache=True)
+                return cached._clone()
+
+            graph = cls(workspace_dir=ws_root)
+            if graph._load_persisted_into_self():
+                graph.update_incremental(changed_files=changed_files, persist=persist, _from_cache=True)
+            else:
+                graph.build(persist=persist)
+            _GRAPH_CACHE[ws_root] = graph._clone()
+            return graph._clone()
 
     def build_from_sources(self, files: Dict[str, str]) -> "CodeKnowledgeGraph":
         """Construct the knowledge graph from an in-memory `{rel_posix_path: text}` map."""
@@ -205,6 +339,13 @@ class CodeKnowledgeGraph:
             rel: text
             for rel, text in norm_files.items()
             if rel.endswith(".py")
+            and not rel.startswith(".factory/")
+            and not any(part in IGNORED_DIRS for part in Path(rel).parts)
+        }
+        js_files: Dict[str, str] = {
+            rel: text
+            for rel, text in norm_files.items()
+            if _is_js_ts_filename(rel)
             and not rel.startswith(".factory/")
             and not any(part in IGNORED_DIRS for part in Path(rel).parts)
         }
@@ -233,6 +374,20 @@ class CodeKnowledgeGraph:
             parsed_trees[rel] = tree
             symbol_index[rel] = self._extract_file_symbols(rel, tree, is_test=is_test)
 
+        for rel, source in js_files.items():
+            self.file_hashes[rel] = _sha256_text(source)
+            is_test = _is_test_filename(rel)
+            self.add_node(
+                f"file:{rel}",
+                kind="file",
+                name=Path(rel).name,
+                path=rel,
+                is_test=is_test,
+                lines=len(source.splitlines()),
+            )
+            file_req_mentions[rel] = set(REQ_MARKER_RE.findall(source))
+            symbol_index[rel] = self._extract_js_ts_symbols(rel, source, is_test=is_test)
+
         for req_rel in REQUIREMENT_DOC_PATHS:
             if req_rel in norm_files:
                 self.file_hashes[req_rel] = _sha256_text(norm_files[req_rel])
@@ -251,6 +406,18 @@ class CodeKnowledgeGraph:
                 imports=import_tables.get(rel, {}),
                 symbol_index=symbol_index,
             )
+
+        if js_files:
+            all_js_paths = set(js_files.keys())
+            for rel, source in js_files.items():
+                self._extract_js_ts_edges(
+                    rel=rel,
+                    source=source,
+                    is_test=_is_test_filename(rel),
+                    known_js_paths=all_js_paths,
+                    symbol_index=symbol_index,
+                    req_mentions=file_req_mentions.get(rel, set()),
+                )
 
         self._extract_requirement_traces(norm_files, py_files, parsed_trees, file_req_mentions)
         return self
@@ -359,6 +526,239 @@ class CodeKnowledgeGraph:
                 local_symbols[stmt.name] = fn_id
 
         return local_symbols
+
+    @staticmethod
+    def _strip_js_comments(source: str) -> str:
+        """Blank out /*...*/ and //... comments while preserving line count."""
+        no_block = re.sub(
+            r"/\*[\s\S]*?\*/",
+            lambda m: "\n" * m.group(0).count("\n"),
+            source,
+        )
+        return re.sub(r"//[^\n]*", "", no_block)
+
+    def _extract_js_ts_symbols(self, rel: str, source: str, *, is_test: bool) -> Dict[str, str]:
+        """Register class, function, and test_case nodes and DEFINES edges for a JS/TS file."""
+        file_node = f"file:{rel}"
+        local_symbols: Dict[str, str] = {}
+        cleaned = self._strip_js_comments(source)
+
+        for lineno, line in enumerate(cleaned.splitlines(), start=1):
+            m_cls = _JS_CLASS_RE.match(line)
+            if m_cls:
+                cls_name = m_cls.group(1)
+                cls_id = f"class:{rel}::{cls_name}"
+                self.add_node(
+                    cls_id,
+                    kind="class",
+                    name=cls_name,
+                    qualname=cls_name,
+                    path=rel,
+                    lineno=lineno,
+                    end_lineno=lineno,
+                    docstring="",
+                )
+                self.add_edge(file_node, cls_id, "DEFINES")
+                local_symbols[cls_name] = cls_id
+                continue
+
+            m_test = _JS_TEST_CASE_RE.match(line)
+            if m_test:
+                raw_title = m_test.group(2).strip()
+                tc_name = re.sub(r"\s+", "_", raw_title)[:64] or f"case_{lineno}"
+                tc_id = f"test_case:{rel}::{tc_name}"
+                if tc_id in local_symbols.values():
+                    tc_id = f"test_case:{rel}::{tc_name}_{lineno}"
+                self.add_node(
+                    tc_id,
+                    kind="test_case",
+                    name=tc_name,
+                    qualname=tc_name,
+                    path=rel,
+                    lineno=lineno,
+                    end_lineno=lineno,
+                    signature=f"test({raw_title!r})",
+                    docstring="",
+                )
+                self.add_edge(file_node, tc_id, "DEFINES")
+                local_symbols[tc_name] = tc_id
+                continue
+
+            m_fn = _JS_FUNC_RE.match(line) or _JS_CONST_FN_RE.match(line)
+            if m_fn:
+                fn_name = m_fn.group(1)
+                params = (m_fn.group(2) or "").strip()
+                kind = "test_case" if (is_test and fn_name.lower().startswith("test")) else "function"
+                fn_id = f"{kind}:{rel}::{fn_name}"
+                self.add_node(
+                    fn_id,
+                    kind=kind,
+                    name=fn_name,
+                    qualname=fn_name,
+                    path=rel,
+                    lineno=lineno,
+                    end_lineno=lineno,
+                    signature=f"function {fn_name}({params})",
+                    docstring="",
+                )
+                self.add_edge(file_node, fn_id, "DEFINES")
+                local_symbols[fn_name] = fn_id
+                continue
+
+            m_arr = _JS_ARROW_RE.match(line)
+            if m_arr:
+                fn_name = m_arr.group(1)
+                params = (m_arr.group(2) or m_arr.group(3) or "").strip()
+                kind = "test_case" if (is_test and fn_name.lower().startswith("test")) else "function"
+                fn_id = f"{kind}:{rel}::{fn_name}"
+                self.add_node(
+                    fn_id,
+                    kind=kind,
+                    name=fn_name,
+                    qualname=fn_name,
+                    path=rel,
+                    lineno=lineno,
+                    end_lineno=lineno,
+                    signature=f"const {fn_name} = ({params}) =>",
+                    docstring="",
+                )
+                self.add_edge(file_node, fn_id, "DEFINES")
+                local_symbols[fn_name] = fn_id
+
+        return local_symbols
+
+    @staticmethod
+    def _resolve_js_ts_import(current_rel: str, spec: str, known_js_paths: Set[str]) -> Optional[str]:
+        """Resolve relative JS/TS module specifier (`./app`, `../lib/math.js`) to a tracked file path."""
+        cleaned = (spec or "").strip()
+        if not cleaned or not cleaned.startswith("."):
+            return None
+        base_dir = Path(current_rel).parent
+        raw_path = Path(os.path.normpath((base_dir / cleaned).as_posix())).as_posix()
+        raw_path = _normalize_rel_path(raw_path)
+        candidates = [raw_path]
+        stem_no_ext = raw_path
+        if Path(raw_path).suffix.lower() in JS_TS_EXTENSIONS:
+            stem_no_ext = raw_path[: -len(Path(raw_path).suffix)]
+        for ext in (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"):
+            candidates.append(f"{raw_path}{ext}")
+            if stem_no_ext != raw_path:
+                candidates.append(f"{stem_no_ext}{ext}")
+        for idx_ext in (".ts", ".tsx", ".js", ".jsx"):
+            candidates.append(f"{raw_path}/index{idx_ext}")
+        for cand in candidates:
+            if cand in known_js_paths:
+                return cand
+        return None
+
+    def _extract_js_ts_edges(
+        self,
+        *,
+        rel: str,
+        source: str,
+        is_test: bool,
+        known_js_paths: Set[str],
+        symbol_index: Dict[str, Dict[str, str]],
+        req_mentions: Set[str],
+    ) -> None:
+        """Populate IMPORTS, CALLS, TESTS, and TRACES_TO edges for a JS/TS file."""
+        file_node = f"file:{rel}"
+        cleaned = self._strip_js_comments(source)
+        imported_symbols: Dict[str, Tuple[str, Optional[str]]] = {}
+        imported_files: Set[str] = set()
+
+        def _bind_named_bindings(binding_spec: str, target_rel: str) -> None:
+            for braced in re.findall(r"\{([^}]+)\}", binding_spec):
+                for item in braced.split(","):
+                    part = item.strip()
+                    if not part:
+                        continue
+                    part = re.sub(r"^type\s+", "", part)
+                    if " as " in part:
+                        orig, alias = [s.strip() for s in part.split(" as ", 1)]
+                    else:
+                        orig = alias = part.strip()
+                    if orig and alias:
+                        imported_symbols[alias] = (target_rel, orig)
+            ns_m = re.search(r"\*\s+as\s+([A-Za-z_$][A-Za-z0-9_$]*)", binding_spec)
+            if ns_m:
+                imported_symbols[ns_m.group(1)] = (target_rel, None)
+            def_part = re.sub(r"\{[^}]*\}", "", binding_spec)
+            def_part = re.sub(r"\*\s+as\s+[A-Za-z_$][A-Za-z0-9_$]*", "", def_part).replace(",", " ").strip()
+            if def_part and re.match(r"^[A-Za-z_$][A-Za-z0-9_$]*$", def_part):
+                imported_symbols[def_part] = (target_rel, def_part)
+
+        for m in _JS_IMPORT_FROM_RE.finditer(cleaned):
+            clause, mod_spec = m.group(1), m.group(2)
+            target_rel = self._resolve_js_ts_import(rel, mod_spec, known_js_paths)
+            if target_rel and target_rel != rel:
+                imported_files.add(target_rel)
+                self.add_edge(file_node, f"file:{target_rel}", "IMPORTS")
+                _bind_named_bindings(clause, target_rel)
+
+        for m in _JS_REQUIRE_RE.finditer(cleaned):
+            clause, mod_spec = (m.group(1) or ""), m.group(2)
+            target_rel = self._resolve_js_ts_import(rel, mod_spec, known_js_paths)
+            if target_rel and target_rel != rel:
+                imported_files.add(target_rel)
+                self.add_edge(file_node, f"file:{target_rel}", "IMPORTS")
+                if clause.startswith("{"):
+                    _bind_named_bindings(clause, target_rel)
+                elif clause:
+                    imported_symbols[clause] = (target_rel, None)
+
+        for pat in (_JS_IMPORT_SIDE_RE, _JS_EXPORT_FROM_RE):
+            for m in pat.finditer(cleaned):
+                target_rel = self._resolve_js_ts_import(rel, m.group(1), known_js_paths)
+                if target_rel and target_rel != rel:
+                    imported_files.add(target_rel)
+                    self.add_edge(file_node, f"file:{target_rel}", "IMPORTS")
+
+        local_syms = symbol_index.get(rel, {})
+        for target_rel, orig in imported_symbols.values():
+            if orig and orig in symbol_index.get(target_rel, {}):
+                target_nid = symbol_index[target_rel][orig]
+                self.add_edge(file_node, target_nid, "IMPORTS")
+                if is_test:
+                    self.add_edge(file_node, target_nid, "TESTS")
+
+        if is_test:
+            for target_rel in imported_files:
+                self.add_edge(file_node, f"file:{target_rel}", "TESTS")
+
+        # Resolve function/method calls across imported and local symbols
+        for call_m in _JS_MEMBER_CALL_RE.finditer(cleaned):
+            obj_name, attr_name = call_m.group(1), call_m.group(2)
+            if obj_name in imported_symbols:
+                target_rel, orig = imported_symbols[obj_name]
+                sym_map = symbol_index.get(target_rel, {})
+                lookup_name = attr_name if orig is None else f"{orig}.{attr_name}"
+                target_nid = sym_map.get(lookup_name) or sym_map.get(attr_name)
+                if target_nid:
+                    self.add_edge(file_node, target_nid, "CALLS")
+                    if is_test:
+                        self.add_edge(file_node, target_nid, "TESTS")
+
+        for call_m in _JS_CALL_RE.finditer(cleaned):
+            fn_name = call_m.group(1)
+            if fn_name in _JS_KEYWORDS:
+                continue
+            target_nid: Optional[str] = None
+            if fn_name in imported_symbols:
+                target_rel, orig = imported_symbols[fn_name]
+                sym_map = symbol_index.get(target_rel, {})
+                target_nid = sym_map.get(orig or fn_name) or f"file:{target_rel}"
+            elif fn_name in local_syms:
+                target_nid = local_syms[fn_name]
+            if target_nid and target_nid != file_node:
+                self.add_edge(file_node, target_nid, "CALLS")
+                if is_test and target_nid.split(":", 2)[0] != "test_case":
+                    self.add_edge(file_node, target_nid, "TESTS")
+
+        for req_id in req_mentions:
+            req_nid = f"requirement:{req_id}"
+            if req_nid in self.nodes:
+                self.add_edge(file_node, req_nid, "TRACES_TO")
 
     def _resolve_import_module(
         self,
@@ -775,6 +1175,95 @@ class CodeKnowledgeGraph:
                 matches.append(nid)
         return sorted(matches)
 
+    def select_relevant_targets_for_prompt(
+        self,
+        prompt: str,
+        *,
+        max_files: int = 10,
+    ) -> List[str]:
+        """Rank relevant workspace files for `prompt` by symbol/file match + 1-hop KG edge expansion."""
+        if not self.nodes or not (prompt or "").strip():
+            return []
+        exact_terms, sub_terms = _extract_prompt_terms(prompt)
+        if not exact_terms and not sub_terms:
+            return []
+
+        node_scores: Dict[str, int] = {}
+        file_direct_scores: Dict[str, int] = {}
+        file_hop_scores: Dict[str, int] = {}
+
+        for nid, attrs in self.nodes.items():
+            kind = attrs.get("kind", "")
+            path = str(attrs.get("path") or "")
+            name = str(attrs.get("name") or "")
+            qualname = str(attrs.get("qualname") or "")
+            score = 0
+            if path:
+                path_low = path.lower()
+                base_low = Path(path).name.lower()
+                stem_low = Path(path).stem.lower()
+                if path_low in exact_terms or base_low in exact_terms:
+                    score += 12
+                elif stem_low in exact_terms or stem_low in sub_terms:
+                    score += 6
+                elif any(t in path_low for t in sub_terms if len(t) >= 3):
+                    score += 3
+            if name or qualname:
+                name_low = name.lower()
+                qual_low = qualname.lower()
+                if name_low in exact_terms or qual_low in exact_terms:
+                    score += 10
+                elif name_low in sub_terms:
+                    score += 6
+                elif any(t in qual_low for t in sub_terms if len(t) >= 3):
+                    score += 3
+            if kind == "file" and attrs.get("is_test") and score == 0:
+                continue
+            if score > 0:
+                node_scores[nid] = score
+                if path:
+                    file_direct_scores[path] = max(file_direct_scores.get(path, 0), score)
+
+        if not node_scores:
+            return []
+
+        ranked_seeds = sorted(node_scores.keys(), key=lambda n: (-node_scores[n], n))[:8]
+        expansion_roots: Set[str] = set(ranked_seeds)
+        for seed in list(ranked_seeds):
+            if self.nodes.get(seed, {}).get("kind") == "file":
+                for e in self._outgoing.get(seed, []):
+                    if e.get("type") == "DEFINES":
+                        expansion_roots.add(e["target"])
+
+        edge_weights = {"TESTS": 5, "CALLS": 4, "IMPORTS": 4, "TRACES_TO": 3}
+        for root_id in expansion_roots:
+            for e in self._outgoing.get(root_id, []):
+                etype = e.get("type", "")
+                if etype not in edge_weights:
+                    continue
+                nb_path = str(self.nodes.get(e["target"], {}).get("path") or "")
+                if nb_path:
+                    file_hop_scores[nb_path] = file_hop_scores.get(nb_path, 0) + edge_weights[etype]
+            for e in self._incoming.get(root_id, []):
+                etype = e.get("type", "")
+                if etype not in edge_weights:
+                    continue
+                nb_path = str(self.nodes.get(e["source"], {}).get("path") or "")
+                if nb_path:
+                    file_hop_scores[nb_path] = file_hop_scores.get(nb_path, 0) + edge_weights[etype]
+
+        candidate_paths = set(file_direct_scores.keys()) | set(file_hop_scores.keys())
+        ranked_paths = sorted(
+            candidate_paths,
+            key=lambda p: (
+                0 if p in file_direct_scores else 1,
+                -file_direct_scores.get(p, 0),
+                -file_hop_scores.get(p, 0),
+                p,
+            ),
+        )
+        return ranked_paths[: max(1, int(max_files))]
+
     def get_subgraph_context(
         self,
         targets: List[str],
@@ -967,11 +1456,11 @@ class CodeKnowledgeGraph:
         self._incoming = incoming
 
     def _scan_workspace_py_and_reqs(self) -> Tuple[Dict[str, Path], Dict[str, Path]]:
-        """Return `(py_files_by_rel, req_docs_by_rel)` present in `self.workspace_dir`."""
-        py_map: Dict[str, Path] = {}
+        """Return `(code_files_by_rel, req_docs_by_rel)` present in `self.workspace_dir`."""
+        code_map: Dict[str, Path] = {}
         req_map: Dict[str, Path] = {}
         if not self.workspace_dir.is_dir():
-            return py_map, req_map
+            return code_map, req_map
         for root, dirs, filenames in os.walk(self.workspace_dir):
             root_path = Path(root)
             dirs[:] = sorted(
@@ -986,11 +1475,11 @@ class CodeKnowledgeGraph:
                 if fpath.is_symlink() or _is_env_name(fname):
                     continue
                 rel = fpath.relative_to(self.workspace_dir).as_posix()
-                if fname.endswith(".py") and not rel.startswith(".factory/"):
-                    py_map[rel] = fpath
+                if _is_supported_code_file(fname) and not rel.startswith(".factory/"):
+                    code_map[rel] = fpath
                 elif rel in REQUIREMENT_DOC_PATHS:
                     req_map[rel] = fpath
-        return py_map, req_map
+        return code_map, req_map
 
     @staticmethod
     def _read_utf8_if_text(fpath: Path) -> Optional[str]:
@@ -1045,43 +1534,65 @@ class CodeKnowledgeGraph:
         changed_files: Optional[List[str]] = None,
         *,
         persist: bool = True,
+        _from_cache: bool = False,
     ) -> "CodeKnowledgeGraph":
-        """Re-parse only added/modified `.py` files and prune deleted files using SHA-256 hashes."""
+        """Re-parse only added/modified Python & JS/TS files and prune deleted files."""
         if not self.nodes and not self.file_hashes:
             if not self._load_persisted_into_self():
                 return self.build(persist=persist)
 
-        dirty_py: Dict[str, Tuple[str, str]] = {}
-        deleted_py: Set[str] = set()
+        dirty_code: Dict[str, Tuple[str, str]] = {}
+        deleted_code: Set[str] = set()
         reqs_changed = False
 
         if changed_files is None:
-            disk_py, disk_reqs = self._scan_workspace_py_and_reqs()
-            known_py = {
-                rel for rel in self.file_hashes if rel.endswith(".py")
+            disk_code, disk_reqs = self._scan_workspace_py_and_reqs()
+            known_code = {
+                rel for rel in self.file_hashes if _is_supported_code_file(rel)
             } | {
                 attrs["path"]
                 for attrs in self.nodes.values()
-                if attrs.get("kind") == "file" and attrs.get("path", "").endswith(".py")
+                if attrs.get("kind") == "file" and _is_supported_code_file(attrs.get("path", ""))
             }
-            deleted_py = {rel for rel in known_py if rel not in disk_py}
-            for rel, fpath in disk_py.items():
+            deleted_code = {rel for rel in known_code if rel not in disk_code}
+            for rel, fpath in disk_code.items():
+                try:
+                    stat = fpath.stat()
+                    mtime_sig = (stat.st_mtime_ns, stat.st_size)
+                except OSError:
+                    continue
+                if (
+                    rel in self.file_hashes
+                    and self.file_mtimes.get(rel) == mtime_sig
+                    and f"file:{rel}" in self.nodes
+                ):
+                    continue
                 text = self._read_utf8_if_text(fpath)
                 if text is None:
                     continue
+                self.file_mtimes[rel] = mtime_sig
                 sha = _sha256_text(text)
                 if self.file_hashes.get(rel) != sha or f"file:{rel}" not in self.nodes:
-                    dirty_py[rel] = (text, sha)
+                    dirty_code[rel] = (text, sha)
 
             known_reqs = {rel for rel in self.file_hashes if rel in REQUIREMENT_DOC_PATHS}
             if known_reqs != set(disk_reqs.keys()):
                 reqs_changed = True
             else:
                 for rel, fpath in disk_reqs.items():
+                    try:
+                        stat = fpath.stat()
+                        mtime_sig = (stat.st_mtime_ns, stat.st_size)
+                    except OSError:
+                        continue
+                    if rel in self.file_hashes and self.file_mtimes.get(rel) == mtime_sig:
+                        continue
                     text = self._read_utf8_if_text(fpath)
-                    if text is not None and self.file_hashes.get(rel) != _sha256_text(text):
-                        reqs_changed = True
-                        break
+                    if text is not None:
+                        self.file_mtimes[rel] = mtime_sig
+                        if self.file_hashes.get(rel) != _sha256_text(text):
+                            reqs_changed = True
+                            break
         else:
             for raw_path in changed_files:
                 rel = _normalize_rel_path(raw_path)
@@ -1090,47 +1601,56 @@ class CodeKnowledgeGraph:
                 if rel in REQUIREMENT_DOC_PATHS:
                     reqs_changed = True
                     continue
-                if not rel.endswith(".py") or rel.startswith(".factory/"):
+                if not _is_supported_code_file(rel) or rel.startswith(".factory/"):
                     continue
                 if any(part in IGNORED_DIRS or _is_env_name(part) for part in Path(rel).parts):
                     continue
                 fpath = self.workspace_dir / rel
                 if not fpath.is_file() or fpath.is_symlink():
                     if rel in self.file_hashes or f"file:{rel}" in self.nodes:
-                        deleted_py.add(rel)
+                        deleted_code.add(rel)
                     continue
                 text = self._read_utf8_if_text(fpath)
                 if text is None:
                     continue
+                try:
+                    stat = fpath.stat()
+                    self.file_mtimes[rel] = (stat.st_mtime_ns, stat.st_size)
+                except OSError:
+                    pass
                 sha = _sha256_text(text)
                 if self.file_hashes.get(rel) != sha or f"file:{rel}" not in self.nodes:
-                    dirty_py[rel] = (text, sha)
+                    dirty_code[rel] = (text, sha)
 
-        if not dirty_py and not deleted_py and not reqs_changed:
+        if not dirty_code and not deleted_code and not reqs_changed:
             if persist and not self.storage_path.is_file():
                 self.save()
+            if not _from_cache:
+                with _GRAPH_CACHE_LOCK:
+                    _GRAPH_CACHE[self.workspace_dir] = self._clone()
             return self
 
         if reqs_changed:
             return self.build(persist=persist)
 
-        if deleted_py:
+        if deleted_code:
             deleted_node_ids = {
                 nid
                 for nid, attrs in self.nodes.items()
-                if attrs.get("kind") != "requirement" and attrs.get("path") in deleted_py
+                if attrs.get("kind") != "requirement" and attrs.get("path") in deleted_code
             }
             for nid in deleted_node_ids:
                 self.nodes.pop(nid, None)
-            for rel in deleted_py:
+            for rel in deleted_code:
                 self.file_hashes.pop(rel, None)
+                self.file_mtimes.pop(rel, None)
             self.edges = [
                 e
                 for e in self.edges
                 if e.get("source") not in deleted_node_ids and e.get("target") not in deleted_node_ids
             ]
 
-        dirty_paths = set(dirty_py.keys())
+        dirty_paths = set(dirty_code.keys())
         if dirty_paths:
             dirty_node_ids = {
                 nid
@@ -1158,9 +1678,9 @@ class CodeKnowledgeGraph:
         parsed_trees: Dict[str, ast.Module] = {}
         file_req_mentions: Dict[str, Set[str]] = {}
         py_sources: Dict[str, str] = {}
-        for rel, (source, sha) in dirty_py.items():
+        dirty_js: Dict[str, str] = {}
+        for rel, (source, sha) in dirty_code.items():
             self.file_hashes[rel] = sha
-            py_sources[rel] = source
             is_test = _is_test_filename(rel)
             self.add_node(
                 f"file:{rel}",
@@ -1171,37 +1691,62 @@ class CodeKnowledgeGraph:
                 lines=len(source.splitlines()),
             )
             file_req_mentions[rel] = set(REQ_MARKER_RE.findall(source))
-            try:
-                tree = ast.parse(source, filename=rel)
-            except SyntaxError:
-                continue
-            parsed_trees[rel] = tree
-            self._extract_file_symbols(rel, tree, is_test=is_test)
+            if rel.endswith(".py"):
+                py_sources[rel] = source
+                try:
+                    tree = ast.parse(source, filename=rel)
+                except SyntaxError:
+                    continue
+                parsed_trees[rel] = tree
+                self._extract_file_symbols(rel, tree, is_test=is_test)
+            elif _is_js_ts_filename(rel):
+                dirty_js[rel] = source
+                self._extract_js_ts_symbols(rel, source, is_test=is_test)
 
-        if parsed_trees:
-            all_py_paths = [
-                attrs["path"]
-                for attrs in self.nodes.values()
-                if attrs.get("kind") == "file" and attrs.get("path", "").endswith(".py")
-            ]
-            module_map = self._build_module_index(all_py_paths)
+        if parsed_trees or dirty_js:
             symbol_index = self._build_symbol_index_from_nodes()
-            import_tables: Dict[str, Dict[str, Tuple[str, Optional[str]]]] = {}
-            for rel, tree in parsed_trees.items():
-                import_tables[rel] = self._extract_imports(rel, tree, module_map, symbol_index)
-            for rel, tree in parsed_trees.items():
-                self._extract_calls_and_tests(
-                    rel=rel,
-                    tree=tree,
-                    is_test=_is_test_filename(rel),
-                    imports=import_tables.get(rel, {}),
-                    symbol_index=symbol_index,
-                )
-            self._extract_requirement_traces({}, py_sources, parsed_trees, file_req_mentions)
+            if parsed_trees:
+                all_py_paths = [
+                    attrs["path"]
+                    for attrs in self.nodes.values()
+                    if attrs.get("kind") == "file" and attrs.get("path", "").endswith(".py")
+                ]
+                module_map = self._build_module_index(all_py_paths)
+                import_tables: Dict[str, Dict[str, Tuple[str, Optional[str]]]] = {}
+                for rel, tree in parsed_trees.items():
+                    import_tables[rel] = self._extract_imports(rel, tree, module_map, symbol_index)
+                for rel, tree in parsed_trees.items():
+                    self._extract_calls_and_tests(
+                        rel=rel,
+                        tree=tree,
+                        is_test=_is_test_filename(rel),
+                        imports=import_tables.get(rel, {}),
+                        symbol_index=symbol_index,
+                    )
+                self._extract_requirement_traces({}, py_sources, parsed_trees, file_req_mentions)
+
+            if dirty_js:
+                all_js_paths = {
+                    attrs["path"]
+                    for attrs in self.nodes.values()
+                    if attrs.get("kind") == "file" and _is_js_ts_filename(attrs.get("path", ""))
+                }
+                for rel, source in dirty_js.items():
+                    self._extract_js_ts_edges(
+                        rel=rel,
+                        source=source,
+                        is_test=_is_test_filename(rel),
+                        known_js_paths=all_js_paths,
+                        symbol_index=symbol_index,
+                        req_mentions=file_req_mentions.get(rel, set()),
+                    )
 
         self._rebuild_edge_indices()
         if persist:
             self.save()
+        if not _from_cache:
+            with _GRAPH_CACHE_LOCK:
+                _GRAPH_CACHE[self.workspace_dir] = self._clone()
         return self
 
     def get_requirement_traceability(

@@ -143,6 +143,158 @@ def _safe_ws_path(ws_root: Path, rel_path: str) -> Path:
     return resolved
 
 
+_COMPACT_HEADER_PREFIX = "[Compacted History Summary"
+_FILE_REF_RE = re.compile(r"[A-Za-z0-9_./\\-]+\.(?:py|md|json|txt|html|js|css|toml|yml|yaml)")
+_TEST_LINE_RE = re.compile(r"(?:Ran \d+ tests?.*|Exit Code:\s*-?\d+|FAILED \(.*\)|\bOK\b(?:\s*\(.*\))?)")
+_ERR_HINT_RE = re.compile(
+    r"(?:^Error:|\[HARNESS (?:BLOCKED|VIOLATION)[^\]]*\]|\[PERMISSION DENIED\]|AssertionError|Traceback|FAILED)",
+    re.IGNORECASE,
+)
+
+
+def _estimate_contents_chars(contents: List[types.Content]) -> int:
+    """Estimate serialized character size across Gemini `Content` turns."""
+    total = 0
+    for msg in contents:
+        for part in getattr(msg, "parts", None) or []:
+            txt = getattr(part, "text", None)
+            if isinstance(txt, str):
+                total += len(txt)
+            fc = getattr(part, "function_call", None)
+            if fc is not None:
+                total += len(str(getattr(fc, "name", "") or "")) + len(str(getattr(fc, "args", "") or ""))
+            fr = getattr(part, "function_response", None)
+            if fr is not None:
+                total += len(str(getattr(fr, "name", "") or "")) + len(str(getattr(fr, "response", "") or ""))
+    return total
+
+
+def _extract_result_signal(tool_name: str, result_text: str) -> str:
+    """Summarize one tool response while preserving file paths, errors, and test outcomes."""
+    text = result_text or ""
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    paths = list(dict.fromkeys(_FILE_REF_RE.findall(text)))[:4]
+    err_lines = [ln[:140] for ln in lines if _ERR_HINT_RE.search(ln)][:2]
+    verdict_lines = [ln[:120] for ln in lines if re.search(r"^(?:OK\b|FAILED\b)", ln)]
+    other_test_lines = [ln[:120] for ln in lines if _TEST_LINE_RE.search(ln)]
+    test_lines = list(dict.fromkeys(verdict_lines + other_test_lines))[:3]
+
+    bits: List[str] = []
+    if paths:
+        bits.append("files=" + ",".join(paths))
+    if test_lines:
+        bits.append("tests=" + " | ".join(test_lines))
+    if err_lines:
+        bits.append("error=" + " | ".join(dict.fromkeys(err_lines)))
+    if not bits and lines:
+        if len(text) > 300:
+            bits.append(f"{len(text)} chars ({len(lines)} lines)")
+        else:
+            bits.append(lines[0][:110])
+    detail = "; ".join(bits) if bits else "ok"
+    return f"- {tool_name}: {detail}"
+
+
+def _summarize_compacted_segment(segment: List[types.Content], *, max_chars: int = 3500) -> str:
+    """Compress older conversation turns into concise bullet points."""
+    bullets: List[str] = []
+    seen: Set[str] = set()
+    prior_compacted = 0
+
+    def _add_bullet(entry: str) -> None:
+        cleaned = " ".join(entry.split()).strip()
+        if not cleaned or cleaned in seen:
+            return
+        seen.add(cleaned)
+        bullets.append(cleaned)
+
+    for msg in segment:
+        for part in getattr(msg, "parts", None) or []:
+            txt = getattr(part, "text", None)
+            if isinstance(txt, str) and txt.strip():
+                if txt.lstrip().startswith(_COMPACT_HEADER_PREFIX):
+                    prior_compacted += 1
+                    for line in txt.splitlines():
+                        line_s = line.strip()
+                        if line_s.startswith("- "):
+                            _add_bullet(line_s)
+                else:
+                    first = txt.strip().splitlines()[0][:140]
+                    role = getattr(msg, "role", "msg") or "msg"
+                    _add_bullet(f"- {role}: {first}")
+
+            fc = getattr(part, "function_call", None)
+            if fc is not None:
+                args = dict(getattr(fc, "args", None) or {})
+                target = (
+                    args.get("path")
+                    or args.get("file_path")
+                    or args.get("name")
+                    or args.get("targets")
+                    or args.get("pattern")
+                    or ""
+                )
+                target_str = f"({target})" if target else "()"
+                _add_bullet(f"- call {fc.name}{str(target_str)[:80]}")
+
+            fr = getattr(part, "function_response", None)
+            if fr is not None:
+                resp_obj = getattr(fr, "response", None)
+                if isinstance(resp_obj, dict):
+                    res_text = str(resp_obj.get("result", ""))
+                else:
+                    res_text = str(resp_obj or "")
+                _add_bullet(_extract_result_signal(str(getattr(fr, "name", "tool")), res_text))
+
+    header = f"{_COMPACT_HEADER_PREFIX} ({len(segment) + prior_compacted} earlier exchanges compressed)]"
+    if not bullets:
+        return header
+
+    body_lines = list(bullets)
+    budget = max(250, int(max_chars))
+    rendered = header + "\n" + "\n".join(body_lines)
+    while len(rendered) > budget and len(body_lines) > 1:
+        body_lines.pop(0)
+        rendered = header + "\n" + "\n".join(body_lines)
+    if len(rendered) > budget:
+        rendered = rendered[: budget - 3].rstrip() + "..."
+    return rendered
+
+
+def compact_conversation_history(
+    contents: List[types.Content],
+    *,
+    char_threshold: int = 24000,
+    turn_threshold: int = 10,
+    keep_recent_turns: int = 3,
+    summary_max_chars: int = 3500,
+) -> Tuple[List[types.Content], bool]:
+    """Keep initial task and most recent turns intact while compacting older turns when thresholds trigger."""
+    if not contents:
+        return [], False
+    tail_count = max(1, int(keep_recent_turns)) * 2
+    middle_end = len(contents) - tail_count
+    if middle_end <= 1:
+        return list(contents), False
+
+    middle = contents[1:middle_end]
+    # Avoid re-compacting if middle is already solely a compacted summary node
+    if len(middle) == 1:
+        only_parts = getattr(middle[0], "parts", None) or []
+        if only_parts and str(getattr(only_parts[0], "text", "") or "").lstrip().startswith(_COMPACT_HEADER_PREFIX):
+            return list(contents), False
+
+    total_chars = _estimate_contents_chars(contents)
+    max_msg_count = 1 + max(1, int(turn_threshold)) * 2
+    if total_chars <= int(char_threshold) and len(contents) <= max_msg_count:
+        return list(contents), False
+
+    summary_text = _summarize_compacted_segment(middle, max_chars=summary_max_chars)
+    summary_msg = types.Content(role="user", parts=[types.Part.from_text(text=summary_text)])
+    compacted = [contents[0], summary_msg, *contents[middle_end:]]
+    return compacted, True
+
+
 class AgenticSDLC:
     """Artifact-driven, non-linear agentic SDLC harness ("The Loop")."""
 
@@ -156,6 +308,9 @@ class AgenticSDLC:
         hook_registry: Optional[HookRegistry] = None,
         use_planner: Optional[bool] = None,
         task_graph: Optional[TaskGraph] = None,
+        history_char_threshold: int = 24000,
+        history_turn_threshold: int = 10,
+        compaction_keep_recent_turns: int = 3,
     ) -> None:
         self.workspace_dir: Path = (
             Path(workspace_dir).expanduser().resolve()
@@ -168,6 +323,9 @@ class AgenticSDLC:
         self.hook_registry = hook_registry or create_default_hook_registry()
         self.use_planner: Optional[bool] = use_planner
         self.task_graph: Optional[TaskGraph] = task_graph
+        self.history_char_threshold = max(500, int(history_char_threshold))
+        self.history_turn_threshold = max(2, int(history_turn_threshold))
+        self.compaction_keep_recent_turns = max(1, int(compaction_keep_recent_turns))
 
         self.active_mode: str = "plan" if self.plan_only else "execute"
         self.plan_approved: bool = False
@@ -257,13 +415,14 @@ class AgenticSDLC:
             self._transition_mode("execute", reason="plan_approved")
         return inspect_workspace_snapshot(self.workspace_dir)
 
-    def _build_system_prompt(self, snapshot: WorkspaceSnapshot) -> str:
+    def _build_system_prompt(self, snapshot: WorkspaceSnapshot, prompt: str = "") -> str:
         juno_text = str(snapshot.juno_md.get("content") or "").strip()
         if len(juno_text) > 2500:
             juno_text = juno_text[:2500].rstrip() + "\n... [truncated]"
 
-        targets = snapshot.source_files[:6] + snapshot.test_files[:4]
         kg = CodeKnowledgeGraph.from_workspace(self.workspace_dir, persist=False)
+        matched_targets = kg.select_relevant_targets_for_prompt(prompt, max_files=10) if prompt else []
+        targets = matched_targets or (snapshot.source_files[:6] + snapshot.test_files[:4])
         kg_slice = (
             kg.get_subgraph_context(targets, depth=1, max_chars=2400)
             if targets
@@ -809,6 +968,26 @@ class AgenticSDLC:
                 return steps_used, total_tokens, final_summary, True
 
             steps_used = step
+            before_chars = _estimate_contents_chars(contents)
+            before_msgs = len(contents)
+            compacted, did_compact = compact_conversation_history(
+                contents,
+                char_threshold=self.history_char_threshold,
+                turn_threshold=self.history_turn_threshold,
+                keep_recent_turns=self.compaction_keep_recent_turns,
+            )
+            if did_compact:
+                contents[:] = compacted
+                self._emit(
+                    on_event,
+                    {
+                        "type": "history_compacted",
+                        "before_chars": before_chars,
+                        "after_chars": _estimate_contents_chars(contents),
+                        "before_messages": before_msgs,
+                        "after_messages": len(contents),
+                    },
+                )
             response = self._call_gemini(client, system_prompt, contents, tool_decls)
             in_tok, out_tok, tot_tok = extract_usage_tokens(getattr(response, "usage_metadata", None))
             self._input_tokens += in_tok
@@ -1246,7 +1425,7 @@ class AgenticSDLC:
             )
         ]
 
-        system_prompt = self._build_system_prompt(snapshot)
+        system_prompt = self._build_system_prompt(snapshot, prompt=prompt)
         active_graph: Optional[TaskGraph] = None
         if not self.plan_only:
             active_graph, was_resumed = self._resolve_task_graph(

@@ -8,7 +8,12 @@ from pathlib import Path
 from typing import Any, Dict, List, Protocol, Set, runtime_checkable
 
 from pipeline.gates import _compute_test_ast_hashes
-from tooling.knowledge_graph import CodeKnowledgeGraph, _is_test_filename, _normalize_rel_path
+from tooling.knowledge_graph import (
+    CodeKnowledgeGraph,
+    _is_supported_code_file,
+    _is_test_filename,
+    _normalize_rel_path,
+)
 from tooling.sandbox import _is_env_name
 
 PLAN_MODE_MUTATING_ARTIFACTS = frozenset({
@@ -232,14 +237,13 @@ class PostEditKnowledgeGraphHook:
         if target and target not in ctx.changed_files:
             ctx.changed_files.append(target)
 
-        should_refresh = target.endswith(".py") or target.casefold() in PLAN_MODE_MUTATING_ARTIFACTS
+        should_refresh = _is_supported_code_file(target) or target.casefold() in PLAN_MODE_MUTATING_ARTIFACTS
         if not should_refresh:
             return HookDecision(allowed=True)
 
-        kg = CodeKnowledgeGraph.load(ctx.workspace_dir)
-        kg.update_incremental([target], persist=True)
-        py_changed = [p for p in ctx.changed_files if p.endswith(".py")]
-        impacted = kg.impacted_tests(py_changed or [target])
+        kg = CodeKnowledgeGraph.from_workspace(ctx.workspace_dir, changed_files=[target], persist=True)
+        code_changed = [p for p in ctx.changed_files if _is_supported_code_file(p)]
+        impacted = kg.impacted_tests(code_changed or [target])
         ctx.last_impacted_tests = impacted
         return HookDecision(
             allowed=True,

@@ -672,6 +672,104 @@ class TestAgenticHarness(IsolatedWorkspaceTestCase):
         self.assertEqual(help_proc.returncode, 0)
         self.assertIn("AgenticSDLC CLI", help_proc.stdout)
 
+    def test_history_compaction_shrinks_older_tool_outputs_preserving_recent_and_errors(self):
+        """History compaction summarizes older tool turns while keeping system prompt, initial task, and recent turns."""
+        filler = "\n".join(f"LINE_{i} = '{'z' * 50}'" for i in range(70))
+        (self._temp_dir / "verbose.py").write_text(f"{filler}\ndef calc(x):\n    return x\n", encoding="utf-8")
+        (self._temp_dir / "test_verbose.py").write_text(
+            "import unittest\nfrom verbose import calc\n"
+            "class TV(unittest.TestCase):\n"
+            "    def test_c(self): self.assertEqual(calc(2), 4)\n",
+            encoding="utf-8",
+        )
+
+        turns = [
+            _mock_fn_response("read_file", {"path": "verbose.py"}),
+            _mock_fn_response("edit_file", {"path": "verbose.py", "old_str": "NONEXISTENT_TOKEN", "new_str": "pass"}),
+            _mock_fn_response("run_tests", {"full": True}),
+            _mock_fn_response("edit_file", {"path": "verbose.py", "old_str": "    return x", "new_str": "    return x * 2"}),
+            _mock_fn_response("run_tests", {"full": True}),
+            _mock_fn_response("finish_turn", {"summary": "Fixed verbose.py after compacting old turns."}),
+        ]
+        captured_calls = []
+        events = []
+
+        def fake_call_gemini(self_harness, client, system_prompt, contents, tool_decls):
+            captured_calls.append((system_prompt, list(contents)))
+            return turns.pop(0)
+
+        with patch.dict("os.environ", {"GEMINI_API_KEY": "dummy-key"}), patch(
+            "harness.loop.AgenticSDLC._call_gemini", new=fake_call_gemini
+        ):
+            harness = AgenticSDLC(
+                self._temp_dir,
+                mode="execute",
+                max_steps=12,
+                history_char_threshold=800,
+                history_turn_threshold=2,
+                compaction_keep_recent_turns=1,
+            )
+            res = harness.run("Fix calc in verbose.py", on_event=events.append)
+
+        self.assertTrue(res.success)
+        comp_events = [e for e in events if e.get("type") == "history_compacted"]
+        self.assertTrue(comp_events, "Expected history_compacted event to be emitted.")
+        self.assertLess(comp_events[-1]["after_chars"], comp_events[-1]["before_chars"])
+
+        final_sys, final_contents = captured_calls[-1]
+        self.assertIn("You are Juno AI", final_sys)
+        self.assertIn("Fix calc in verbose.py", final_contents[0].parts[0].text)
+        summary_text = final_contents[1].parts[0].text
+        self.assertTrue(summary_text.startswith("[Compacted History Summary"))
+        self.assertIn("verbose.py", summary_text)
+        self.assertIn("old_str not found", summary_text)
+        self.assertIn("FAILED", summary_text)
+        # Raw 50-char filler lines from read_file must not bloat the compacted summary
+        self.assertNotIn("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", summary_text)
+        # Most recent turn (run_tests after fix -> OK) stays intact verbatim at the tail
+        self.assertEqual(len(final_contents), 4)
+        tail_resp_text = final_contents[-1].parts[0].function_response.response["result"]
+        self.assertIn("OK", tail_resp_text)
+
+    def test_prompt_matched_kg_context_selects_relevant_file_and_linked_test(self):
+        """Prompt terms match KG symbols/files and pull in 1-hop linked test files ahead of unrelated files."""
+        from tooling.knowledge_graph import CodeKnowledgeGraph
+
+        for idx in range(8):
+            (self._temp_dir / f"a{idx:02d}_noise.py").write_text(
+                f"def noise_{idx}():\n    return {idx}\n",
+                encoding="utf-8",
+            )
+        (self._temp_dir / "z99_billing.py").write_text(
+            "def compute_invoice_total(amount: int) -> int:\n    return amount + 1\n",
+            encoding="utf-8",
+        )
+        tests_dir = self._temp_dir / "tests"
+        tests_dir.mkdir(exist_ok=True)
+        (tests_dir / "test_z99_invoice.py").write_text(
+            "import unittest\nfrom z99_billing import compute_invoice_total\n"
+            "class TestInv(unittest.TestCase):\n"
+            "    def test_tot(self): self.assertEqual(compute_invoice_total(10), 11)\n",
+            encoding="utf-8",
+        )
+
+        kg = CodeKnowledgeGraph.from_workspace(self._temp_dir, persist=False)
+        selected = kg.select_relevant_targets_for_prompt("Fix compute_invoice_total rounding bug", max_files=6)
+        self.assertEqual(selected[0], "z99_billing.py")
+        self.assertIn("tests/test_z99_invoice.py", selected)
+        self.assertNotIn("a00_noise.py", selected)
+
+        snapshot = inspect_workspace_snapshot(self._temp_dir)
+        harness = AgenticSDLC(self._temp_dir)
+        matched_sys = harness._build_system_prompt(snapshot, prompt="Fix compute_invoice_total rounding bug")
+        self.assertIn("z99_billing.py", matched_sys)
+        self.assertIn("tests/test_z99_invoice.py", matched_sys)
+        self.assertNotIn("a00_noise.py", matched_sys.split("## Initial Knowledge Graph Slice", 1)[1])
+
+        # Unmatched prompt falls back cleanly to initial snapshot file slice
+        fallback_sys = harness._build_system_prompt(snapshot, prompt="Create brand new weather widget")
+        self.assertIn("a00_noise.py", fallback_sys.split("## Initial Knowledge Graph Slice", 1)[1])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -413,6 +413,89 @@ class TestKnowledgeGraphAndRepoContext(IsolatedWorkspaceTestCase):
         )
         self.assertEqual(kg.impacted_tests(["src/mypkg/core.py"]), ["tests/test_core.py"])
 
+    def test_from_workspace_caches_graph_and_updates_incrementally_on_single_edit(self):
+        """Querying from_workspace twice reuses memory cache and updates incrementally on single-file edits."""
+        self._seed_multi_module_workspace(self._temp_dir)
+        CodeKnowledgeGraph.invalidate_cache(self._temp_dir)
+
+        with patch("tooling.knowledge_graph.ast.parse", wraps=ast.parse) as mock_parse_init:
+            kg1 = CodeKnowledgeGraph.from_workspace(self._temp_dir, persist=False)
+        file_nodes = [n for n in kg1.nodes.values() if n.get("kind") == "file"]
+        self.assertGreaterEqual(len(file_nodes), 4)
+        self.assertEqual(mock_parse_init.call_count, len(file_nodes))
+
+        with patch("tooling.knowledge_graph.ast.parse", wraps=ast.parse) as mock_parse_hit, patch.object(
+            CodeKnowledgeGraph, "build", autospec=True
+        ) as mock_build:
+            kg2 = CodeKnowledgeGraph.from_workspace(self._temp_dir, persist=False)
+        self.assertEqual(mock_parse_hit.call_count, 0)
+        self.assertEqual(mock_build.call_count, 0)
+        self.assertEqual(len(kg2.nodes), len(kg1.nodes))
+        self.assertEqual(len(kg2.edges), len(kg1.edges))
+
+        (self._temp_dir / "core.py").write_text(
+            (self._temp_dir / "core.py").read_text(encoding="utf-8") + "\ndef mul_nums(a, b):\n    return a * b\n",
+            encoding="utf-8",
+        )
+        with patch("tooling.knowledge_graph.ast.parse", wraps=ast.parse) as mock_parse_inc, patch.object(
+            CodeKnowledgeGraph, "build", autospec=True
+        ) as mock_build_inc:
+            kg3 = CodeKnowledgeGraph.from_workspace(self._temp_dir, persist=False)
+        self.assertEqual(mock_build_inc.call_count, 0)
+        self.assertEqual(mock_parse_inc.call_count, 1)
+        self.assertEqual(mock_parse_inc.call_args.kwargs.get("filename"), "core.py")
+        self.assertIn("function:core.py::mul_nums", kg3.nodes)
+        self.assertEqual(kg3.impacted_tests(["core.py"]), ["test_service.py"])
+
+    def test_js_ts_repository_nodes_edges_and_incremental_update(self):
+        """Lightweight JS/TS parser extracts files, classes, functions, tests, imports, calls, and transitive impacts."""
+        src_dir = self._temp_dir / "src"
+        src_dir.mkdir(parents=True, exist_ok=True)
+        (src_dir / "helpers.ts").write_text(
+            "export const formatPrice = (v: number): string => `$${v.toFixed(2)}`;\n",
+            encoding="utf-8",
+        )
+        (src_dir / "app.js").write_text(
+            "import { formatPrice } from './helpers';\n\n"
+            "export class CartService {\n"
+            "  constructor() {}\n"
+            "}\n\n"
+            "export function calcTotal(items) {\n"
+            "  return formatPrice(items.length);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (src_dir / "app.test.js").write_text(
+            "import { calcTotal } from './app';\n\n"
+            "test('computes total', () => {\n"
+            "  return calcTotal([1, 2]);\n"
+            "});\n",
+            encoding="utf-8",
+        )
+
+        CodeKnowledgeGraph.invalidate_cache(self._temp_dir)
+        kg = CodeKnowledgeGraph.from_workspace(self._temp_dir, persist=False)
+
+        self.assertIn("file:src/app.js", kg.nodes)
+        self.assertIn("file:src/helpers.ts", kg.nodes)
+        self.assertIn("file:src/app.test.js", kg.nodes)
+        self.assertIn("class:src/app.js::CartService", kg.nodes)
+        self.assertIn("function:src/app.js::calcTotal", kg.nodes)
+        self.assertIn("function:src/helpers.ts::formatPrice", kg.nodes)
+        self.assertIn("test_case:src/app.test.js::computes_total", kg.nodes)
+        self.assertTrue(any(e["type"] == "IMPORTS" and e["target"] == "file:src/helpers.ts" for e in kg.edges))
+        self.assertTrue(any(e["type"] == "CALLS" and e["target"] == "function:src/helpers.ts::formatPrice" for e in kg.edges))
+        self.assertTrue(any(e["type"] == "TESTS" and e["source"] == "file:src/app.test.js" for e in kg.edges))
+        self.assertEqual(kg.impacted_tests(["src/helpers.ts"]), ["src/app.test.js"])
+
+        # Incremental update picks up newly added JS symbol
+        (src_dir / "app.js").write_text(
+            (src_dir / "app.js").read_text(encoding="utf-8") + "\nexport function resetCart() { return []; }\n",
+            encoding="utf-8",
+        )
+        kg_updated = CodeKnowledgeGraph.from_workspace(self._temp_dir, persist=False)
+        self.assertIn("function:src/app.js::resetCart", kg_updated.nodes)
+
 
 if __name__ == "__main__":
     unittest.main()
