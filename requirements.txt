@@ -6,4 +6,4 @@ python-dotenv==1.0.1
 httpx==0.28.1
 pydantic==2.13.5
 rich==15.0.0
-chromadb>=1.0.0
+chromadb==1.5.9

@@ -238,7 +238,8 @@ class TestVectorStoreAndHybridRetrieval(IsolatedWorkspaceTestCase):
         self.assertIn("tests/test_pricing.py", hybrid)
         self.assertNotIn("tests/test_auth.py", hybrid)
 
-        # PostEditKnowledgeGraphHook incrementally calls vector_store.update_file alongside KG refresh
+        # PostEditKnowledgeGraphHook marks vector_store dirty lazily by default (0 immediate embed calls)
+        # and only embeds eagerly when JUNO_AUTO_EMBED=1, flushing dirty files on next search_semantic.
         (self._temp_dir / "pricing.py").write_text(
             (self._temp_dir / "pricing.py").read_text(encoding="utf-8")
             + "\ndef loyalty_bonus(points: int) -> int:\n    return points * 2\n",
@@ -256,9 +257,33 @@ class TestVectorStoreAndHybridRetrieval(IsolatedWorkspaceTestCase):
             dec = hook.after_tool(ctx, "Successfully edited code file 'pricing.py'.")
         self.assertTrue(dec.allowed)
         self.assertTrue(dec.metadata.get("knowledge_graph_refreshed"))
-        self.assertTrue(dec.metadata.get("vector_store_updated"))
-        self.assertEqual(len(embed_calls), calls_before_hook + 1)
-        self.assertIn("loyalty_bonus", embed_calls[-1]["contents"][0])
+        self.assertTrue(dec.metadata.get("vector_store_dirty"))
+        self.assertFalse(dec.metadata.get("vector_store_updated"))
+        self.assertEqual(len(embed_calls), calls_before_hook)
+        self.assertEqual(store.dirty_files, ["pricing.py"])
+
+        # Lazy flush embeds the dirty chunk right before search_semantic runs
+        lazy_hits = store.search_semantic("loyalty bonus discount", top_k=3)
+        self.assertTrue(lazy_hits)
+        self.assertEqual(store.dirty_files, [])
+        self.assertEqual(len(embed_calls), calls_before_hook + 2)  # 1 doc chunk + 1 query
+        self.assertIn("loyalty_bonus", embed_calls[-2]["contents"][0])
+
+        # With JUNO_AUTO_EMBED=1, the post-edit hook updates embeddings eagerly
+        (self._temp_dir / "pricing.py").write_text(
+            (self._temp_dir / "pricing.py").read_text(encoding="utf-8")
+            + "\ndef tier_rebate(amount: int) -> int:\n    return amount - 1\n",
+            encoding="utf-8",
+        )
+        with patch("harness.hooks.CodeVectorStore.for_workspace", return_value=store), patch.dict(
+            "os.environ", {"JUNO_AUTO_EMBED": "1"}
+        ):
+            calls_before_auto = len(embed_calls)
+            dec_auto = hook.after_tool(ctx, "Successfully edited code file 'pricing.py'.")
+        self.assertTrue(dec_auto.metadata.get("vector_store_updated"))
+        self.assertFalse(dec_auto.metadata.get("vector_store_dirty"))
+        self.assertEqual(len(embed_calls), calls_before_auto + 1)
+        self.assertIn("tier_rebate", embed_calls[-1]["contents"][0])
 
         # AgenticSDLC exposes semantic_search tool and seeds hybrid targets into system prompt
         harness = AgenticSDLC(self._temp_dir, mode="execute")

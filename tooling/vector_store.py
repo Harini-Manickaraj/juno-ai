@@ -11,8 +11,7 @@ import math
 import os
 from pathlib import Path
 import threading
-from typing import Any, Dict, List, Optional, Sequence, Tuple
-from unittest.mock import Base as MockBase
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from google import genai
 from google.genai import types
@@ -81,19 +80,9 @@ def _embeddings_disabled() -> bool:
     return raw in {"1", "true", "yes", "on"}
 
 
-def _is_embed_mocked(injected_client: Optional[Any] = None) -> bool:
-    if injected_client is not None:
-        return True
-    try:
-        if isinstance(genai.Client, MockBase):
-            return True
-        models_cls = getattr(genai, "models", None)
-        models_type = getattr(models_cls, "Models", None)
-        if models_type is not None and isinstance(getattr(models_type, "embed_content", None), MockBase):
-            return True
-    except Exception:
-        pass
-    return False
+def _auto_embed_enabled() -> bool:
+    raw = (os.environ.get("JUNO_AUTO_EMBED") or "").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
 
 
 def _clear_shared_chroma_systems(target_workspace: Optional[Path] = None) -> None:
@@ -413,6 +402,7 @@ class CodeVectorStore:
         self._injected_chroma_client = chroma_client
         self._chroma_client: Optional[Any] = chroma_client
         self._collection: Optional[Any] = None
+        self._dirty_files: Set[str] = set()
         self._lock = threading.RLock()
         self.last_error: Optional[str] = None
 
@@ -521,11 +511,41 @@ class CodeVectorStore:
     def _disabled_reason(self) -> Optional[str]:
         if chromadb is None and self._injected_chroma_client is None:
             return "chromadb is not installed"
-        if _embeddings_disabled() and not _is_embed_mocked(self._injected_genai_client):
+        if self._injected_genai_client is not None:
+            return None
+        if _embeddings_disabled():
             return "Embeddings disabled (JUNO_DISABLE_EMBEDDINGS=1)"
-        if self._injected_genai_client is None and not get_gemini_api_key():
+        if not get_gemini_api_key():
             return "GEMINI_API_KEY is missing"
         return None
+
+    def mark_dirty(self, file_path: str | Path) -> Optional[str]:
+        """Record a modified workspace file for lazy incremental re-embedding."""
+        raw_path = Path(file_path)
+        try:
+            if raw_path.is_absolute():
+                resolved = raw_path.resolve()
+                if not resolved.is_relative_to(self.workspace_dir):
+                    return None
+                rel_path = resolved.relative_to(self.workspace_dir).as_posix()
+            else:
+                rel_path = _normalize_rel_path(str(file_path))
+                resolved = (self.workspace_dir / rel_path).resolve()
+                if not resolved.is_relative_to(self.workspace_dir):
+                    return None
+        except Exception:
+            return None
+        if not rel_path or not _is_indexable_rel_path(rel_path):
+            return None
+        with self._lock:
+            self._dirty_files.add(rel_path)
+        return rel_path
+
+    @property
+    def dirty_files(self) -> List[str]:
+        """Return sorted relative paths currently queued for lazy re-embedding."""
+        with self._lock:
+            return sorted(self._dirty_files)
 
     @property
     def available(self) -> bool:
@@ -746,6 +766,7 @@ class CodeVectorStore:
                         ],
                     )
                     self.last_error = None
+                    self._dirty_files.clear()
                     return {
                         "available": True,
                         "files_scanned": len(disk_files),
@@ -836,6 +857,7 @@ class CodeVectorStore:
                     )
 
                 self.last_error = None
+                self._dirty_files.clear()
                 return {
                     "available": True,
                     "files_scanned": len(disk_files),
@@ -887,12 +909,15 @@ class CodeVectorStore:
                         or not resolved.is_file()
                         or resolved.is_symlink()
                     ):
+                        self._dirty_files.discard(rel_path)
                         return {"available": True, "embedded": 0, "unchanged": 0, "pruned": 0}
                     text = self._read_utf8_text(resolved)
                     if text is None:
+                        self._dirty_files.discard(rel_path)
                         return {"available": True, "embedded": 0, "unchanged": 0, "pruned": 0}
                     chunks = chunk_file_content(rel_path, text)
                     if not chunks:
+                        self._dirty_files.discard(rel_path)
                         return {"available": True, "embedded": 0, "unchanged": 0, "pruned": 0}
                     vectors = self._embed_texts([c.text for c in chunks], task_type="RETRIEVAL_DOCUMENT")
                     collection = self._ensure_collection()
@@ -913,6 +938,7 @@ class CodeVectorStore:
                             for c in chunks
                         ],
                     )
+                    self._dirty_files.discard(rel_path)
                     self.last_error = None
                     return {
                         "available": True,
@@ -941,16 +967,19 @@ class CodeVectorStore:
                 ):
                     if existing_ids:
                         collection.delete(ids=existing_ids)
+                    self._dirty_files.discard(rel_path)
                     return {"available": True, "embedded": 0, "unchanged": 0, "pruned": len(existing_ids)}
 
                 text = self._read_utf8_text(resolved)
                 if text is None:
                     if existing_ids:
                         collection.delete(ids=existing_ids)
+                    self._dirty_files.discard(rel_path)
                     return {"available": True, "embedded": 0, "unchanged": 0, "pruned": len(existing_ids)}
 
                 chunks = chunk_file_content(rel_path, text)
                 stats = self._sync_file_chunks(collection, rel_path, chunks, existing_by_id)
+                self._dirty_files.discard(rel_path)
                 self.last_error = None
                 return {"available": True, **stats}
             except Exception as exc:
@@ -970,6 +999,9 @@ class CodeVectorStore:
             if disabled_reason is not None:
                 self.last_error = disabled_reason
                 return []
+            if self._dirty_files:
+                for dirty_rel in sorted(self._dirty_files):
+                    self.update_file(dirty_rel)
             if (
                 self._chroma_client is None
                 and self._injected_chroma_client is None

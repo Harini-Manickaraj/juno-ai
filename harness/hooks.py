@@ -15,7 +15,7 @@ from tooling.knowledge_graph import (
     _normalize_rel_path,
 )
 from tooling.sandbox import _is_env_name
-from tooling.vector_store import CodeVectorStore, _is_indexable_rel_path
+from tooling.vector_store import CodeVectorStore, _auto_embed_enabled, _is_indexable_rel_path
 
 PLAN_MODE_MUTATING_ARTIFACTS = frozenset({
     "plan.md",
@@ -244,18 +244,27 @@ class PostEditKnowledgeGraphHook:
             return HookDecision(allowed=True)
 
         vector_updated = False
+        vector_dirty = False
         if should_refresh_vs:
             try:
                 vs = CodeVectorStore.for_workspace(ctx.workspace_dir)
-                vs_res = vs.update_file(target)
-                vector_updated = bool(vs_res.get("available"))
+                vs.mark_dirty(target)
+                vector_dirty = True
+                if _auto_embed_enabled():
+                    vs_res = vs.update_file(target)
+                    vector_updated = bool(vs_res.get("available"))
+                    if vector_updated:
+                        vector_dirty = False
             except Exception:
                 vector_updated = False
 
         if not should_refresh_kg:
             return HookDecision(
                 allowed=True,
-                metadata={"vector_store_updated": vector_updated},
+                metadata={
+                    "vector_store_dirty": vector_dirty,
+                    "vector_store_updated": vector_updated,
+                },
             )
 
         kg = CodeKnowledgeGraph.from_workspace(ctx.workspace_dir, changed_files=[target], persist=True)
@@ -266,6 +275,7 @@ class PostEditKnowledgeGraphHook:
             allowed=True,
             metadata={
                 "knowledge_graph_refreshed": True,
+                "vector_store_dirty": vector_dirty,
                 "vector_store_updated": vector_updated,
                 "impacted_tests": impacted,
                 "node_count": len(kg.nodes),
