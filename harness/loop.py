@@ -54,6 +54,7 @@ from tooling.sandbox import (
     get_gemini_api_key,
     get_workspace_dir,
 )
+from tooling.vector_store import CodeVectorStore
 
 ALLOWED_ARTIFACT_NAMES = {
     "intent.md": "intent.md",
@@ -415,13 +416,21 @@ class AgenticSDLC:
             self._transition_mode("execute", reason="plan_approved")
         return inspect_workspace_snapshot(self.workspace_dir)
 
+    def _get_vector_store(self) -> CodeVectorStore:
+        return CodeVectorStore.for_workspace(self.workspace_dir)
+
     def _build_system_prompt(self, snapshot: WorkspaceSnapshot, prompt: str = "") -> str:
         juno_text = str(snapshot.juno_md.get("content") or "").strip()
         if len(juno_text) > 2500:
             juno_text = juno_text[:2500].rstrip() + "\n... [truncated]"
 
         kg = CodeKnowledgeGraph.from_workspace(self.workspace_dir, persist=False)
-        matched_targets = kg.select_relevant_targets_for_prompt(prompt, max_files=10) if prompt else []
+        vector_store = self._get_vector_store()
+        matched_targets = (
+            kg.select_hybrid_targets_for_prompt(prompt, vector_store=vector_store, max_files=10)
+            if prompt
+            else []
+        )
         targets = matched_targets or (snapshot.source_files[:6] + snapshot.test_files[:4])
         kg_slice = (
             kg.get_subgraph_context(targets, depth=1, max_chars=2400)
@@ -433,9 +442,9 @@ class AgenticSDLC:
             "You are Juno AI running inside an artifact-driven, non-linear AI-Native SDLC harness.\n"
             "Instead of following a rigid 1..6 stage pipeline, inspect the workspace snapshot and move "
             "non-linearly to whatever step is needed next:\n"
-            "- If in `plan` mode: inspect existing code/graph via `grep_search` and `read_file`, update `intent.md`, `spec.md`, or `plan.md` "
+            "- If in `plan` mode: inspect existing code/graph via `grep_search`, `semantic_search`, and `read_file`, update `intent.md`, `spec.md`, or `plan.md` "
             "via `write_artifact`, and call `finish_turn` when `plan.md` is ready.\n"
-            "- If in `execute` mode: locate code with `grep_search` and line-ranged `read_file(path, start_line, end_line)`, "
+            "- If in `execute` mode: locate code with `grep_search`, `semantic_search`, and line-ranged `read_file(path, start_line, end_line)`, "
             "apply targeted updates to existing files with `edit_file`, use `write_code` for new files (never overwrite unread/truncated files), "
             "verify with `run_tests` (targeted `impacted_tests` first, then full suite), optionally write "
             "`REVIEW.md` via `write_artifact`, and call `finish_turn` once tests pass.\n"
@@ -629,6 +638,38 @@ class AgenticSDLC:
             return _invoke_with_hooks(
                 "query_knowledge_graph",
                 {"targets": targets, "depth": depth, "max_chars": max_chars},
+                _run,
+            )
+
+        def semantic_search(query: str, top_k: int = 5) -> str:
+            """Search workspace code and documentation semantically by natural-language intent."""
+            def _run() -> str:
+                try:
+                    vs = self._get_vector_store()
+                    hits = vs.search_semantic(query, top_k=top_k)
+                    if not hits and not vs.last_error and vs.available:
+                        vs.index_workspace()
+                        hits = vs.search_semantic(query, top_k=top_k)
+                    if not hits:
+                        if vs.last_error:
+                            return (
+                                f"Semantic search unavailable ({vs.last_error}); "
+                                "use `grep_search` or `query_knowledge_graph` instead."
+                            )
+                        return f"No semantic matches found for '{query}'."
+                    lines = [f"### Semantic Search Results ({len(hits)} hits)"]
+                    for idx, h in enumerate(hits, 1):
+                        sym = f" `{h['symbol']}`" if h.get("symbol") else ""
+                        lines.append(
+                            f"{idx}. `{h['file_path']}:{h['start_line']}-{h['end_line']}`{sym} (score={h['score']:.4f})"
+                        )
+                    return "\n".join(lines)
+                except Exception as exc:
+                    return f"Semantic search unavailable ({exc}); use `grep_search` instead."
+
+            return _invoke_with_hooks(
+                "semantic_search",
+                {"query": query, "top_k": top_k},
                 _run,
             )
 
@@ -876,6 +917,7 @@ class AgenticSDLC:
             "grep_search": grep_search,
             "list_files": list_files,
             "query_knowledge_graph": query_knowledge_graph,
+            "semantic_search": semantic_search,
             "load_skill": load_skill,
             "delegate_subagent": delegate_subagent,
             "write_artifact": write_artifact,
@@ -1425,6 +1467,10 @@ class AgenticSDLC:
             )
         ]
 
+        try:
+            self._get_vector_store().index_workspace()
+        except Exception:
+            pass
         system_prompt = self._build_system_prompt(snapshot, prompt=prompt)
         active_graph: Optional[TaskGraph] = None
         if not self.plan_only:

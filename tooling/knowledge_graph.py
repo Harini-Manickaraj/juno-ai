@@ -1175,22 +1175,15 @@ class CodeKnowledgeGraph:
                 matches.append(nid)
         return sorted(matches)
 
-    def select_relevant_targets_for_prompt(
-        self,
-        prompt: str,
-        *,
-        max_files: int = 10,
-    ) -> List[str]:
-        """Rank relevant workspace files for `prompt` by symbol/file match + 1-hop KG edge expansion."""
-        if not self.nodes or not (prompt or "").strip():
-            return []
-        exact_terms, sub_terms = _extract_prompt_terms(prompt)
-        if not exact_terms and not sub_terms:
-            return []
-
+    def _score_prompt_nodes(self, prompt: str) -> Tuple[Dict[str, int], Dict[str, int]]:
+        """Score KG nodes and direct file hits against prompt terms."""
         node_scores: Dict[str, int] = {}
         file_direct_scores: Dict[str, int] = {}
-        file_hop_scores: Dict[str, int] = {}
+        if not self.nodes or not (prompt or "").strip():
+            return node_scores, file_direct_scores
+        exact_terms, sub_terms = _extract_prompt_terms(prompt)
+        if not exact_terms and not sub_terms:
+            return node_scores, file_direct_scores
 
         for nid, attrs in self.nodes.items():
             kind = attrs.get("kind", "")
@@ -1223,11 +1216,22 @@ class CodeKnowledgeGraph:
                 node_scores[nid] = score
                 if path:
                     file_direct_scores[path] = max(file_direct_scores.get(path, 0), score)
+        return node_scores, file_direct_scores
 
-        if not node_scores:
+    def _expand_and_rank_targets(
+        self,
+        node_scores: Dict[str, int],
+        file_direct_scores: Dict[str, int],
+        *,
+        max_files: int = 10,
+        seed_limit: int = 8,
+    ) -> List[str]:
+        """Expand top seed nodes 1-hop across KG edges and rank file targets."""
+        if not node_scores and not file_direct_scores:
             return []
 
-        ranked_seeds = sorted(node_scores.keys(), key=lambda n: (-node_scores[n], n))[:8]
+        file_hop_scores: Dict[str, int] = {}
+        ranked_seeds = sorted(node_scores.keys(), key=lambda n: (-node_scores[n], n))[: max(1, int(seed_limit))]
         expansion_roots: Set[str] = set(ranked_seeds)
         for seed in list(ranked_seeds):
             if self.nodes.get(seed, {}).get("kind") == "file":
@@ -1263,6 +1267,66 @@ class CodeKnowledgeGraph:
             ),
         )
         return ranked_paths[: max(1, int(max_files))]
+
+    def select_relevant_targets_for_prompt(
+        self,
+        prompt: str,
+        *,
+        max_files: int = 10,
+    ) -> List[str]:
+        """Rank relevant workspace files for `prompt` by symbol/file match + 1-hop KG edge expansion."""
+        node_scores, file_direct_scores = self._score_prompt_nodes(prompt)
+        return self._expand_and_rank_targets(node_scores, file_direct_scores, max_files=max_files)
+
+    def select_hybrid_targets_for_prompt(
+        self,
+        prompt: str,
+        vector_store: Optional[Any] = None,
+        *,
+        max_files: int = 10,
+        top_k: int = 5,
+    ) -> List[str]:
+        """Merge semantic vector hits with KG symbol/file matches and expand 1-hop for linked tests/imports."""
+        if not (prompt or "").strip():
+            return []
+
+        node_scores, file_direct_scores = self._score_prompt_nodes(prompt)
+        semantic_hits: List[Dict[str, Any]] = []
+        if vector_store is not None:
+            try:
+                semantic_hits = list(vector_store.search_semantic(prompt, top_k=top_k) or [])
+            except Exception:
+                semantic_hits = []
+
+        for hit in semantic_hits:
+            if not isinstance(hit, dict):
+                continue
+            rel_path = _normalize_rel_path(str(hit.get("file_path") or ""))
+            if not rel_path:
+                continue
+            raw_score = float(hit.get("score") or 0.0)
+            sem_bonus = max(1, round(max(0.0, min(1.0, raw_score)) * 10))
+            file_direct_scores[rel_path] = file_direct_scores.get(rel_path, 0) + sem_bonus
+
+            file_nid = f"file:{rel_path}"
+            if file_nid in self.nodes:
+                node_scores[file_nid] = node_scores.get(file_nid, 0) + sem_bonus
+
+            symbol = str(hit.get("symbol") or "").strip()
+            if symbol and symbol != "<module>":
+                for nid, attrs in self.nodes.items():
+                    if attrs.get("path") == rel_path and (
+                        attrs.get("qualname") == symbol or attrs.get("name") == symbol
+                    ):
+                        node_scores[nid] = node_scores.get(nid, 0) + sem_bonus + 2
+
+        seed_limit = max(8, len(semantic_hits) + 4)
+        return self._expand_and_rank_targets(
+            node_scores,
+            file_direct_scores,
+            max_files=max_files,
+            seed_limit=seed_limit,
+        )
 
     def get_subgraph_context(
         self,

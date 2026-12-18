@@ -15,6 +15,7 @@ from tooling.knowledge_graph import (
     _normalize_rel_path,
 )
 from tooling.sandbox import _is_env_name
+from tooling.vector_store import CodeVectorStore, _is_indexable_rel_path
 
 PLAN_MODE_MUTATING_ARTIFACTS = frozenset({
     "plan.md",
@@ -223,7 +224,7 @@ class TestIntegrityLockHook:
 
 
 class PostEditKnowledgeGraphHook:
-    """Refreshes .factory/knowledge_graph.json and computes impacted_tests() after edits."""
+    """Refreshes .factory/knowledge_graph.json, vector store, and impacted_tests() after edits."""
 
     name = "post_edit_knowledge_graph"
 
@@ -237,9 +238,25 @@ class PostEditKnowledgeGraphHook:
         if target and target not in ctx.changed_files:
             ctx.changed_files.append(target)
 
-        should_refresh = _is_supported_code_file(target) or target.casefold() in PLAN_MODE_MUTATING_ARTIFACTS
-        if not should_refresh:
+        should_refresh_kg = _is_supported_code_file(target) or target.casefold() in PLAN_MODE_MUTATING_ARTIFACTS
+        should_refresh_vs = bool(target and _is_indexable_rel_path(target))
+        if not should_refresh_kg and not should_refresh_vs:
             return HookDecision(allowed=True)
+
+        vector_updated = False
+        if should_refresh_vs:
+            try:
+                vs = CodeVectorStore.for_workspace(ctx.workspace_dir)
+                vs_res = vs.update_file(target)
+                vector_updated = bool(vs_res.get("available"))
+            except Exception:
+                vector_updated = False
+
+        if not should_refresh_kg:
+            return HookDecision(
+                allowed=True,
+                metadata={"vector_store_updated": vector_updated},
+            )
 
         kg = CodeKnowledgeGraph.from_workspace(ctx.workspace_dir, changed_files=[target], persist=True)
         code_changed = [p for p in ctx.changed_files if _is_supported_code_file(p)]
@@ -249,6 +266,7 @@ class PostEditKnowledgeGraphHook:
             allowed=True,
             metadata={
                 "knowledge_graph_refreshed": True,
+                "vector_store_updated": vector_updated,
                 "impacted_tests": impacted,
                 "node_count": len(kg.nodes),
                 "edge_count": len(kg.edges),
