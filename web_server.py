@@ -209,14 +209,30 @@ def _notify_expired_sessions(
             push_fn({"type": "stream_close"})
 
 
-def _is_factory_busy() -> bool:
-    """Return True if any non-stale factory pipeline session, agentic run, or quick-fix is active."""
+def _active_busy_reason() -> Optional[str]:
+    """Return a specific conflict reason if a session, quick-fix, or agentic run is active."""
+    active_session: Optional[tuple[str, str]] = None
     with _SESSIONS_LOCK:
         expired = _expire_stale_sessions_locked()
-        busy = any(not s.get("done", False) for s in SESSIONS.values())
+        for sid, s in SESSIONS.items():
+            if not s.get("done", False):
+                active_session = (sid, str(s.get("execution_mode") or "pipeline"))
+                break
     if expired:
         _notify_expired_sessions(expired)
-    return busy or _FIX_LOCK.locked() or _AGENTIC_LOCK.locked()
+    if active_session is not None:
+        sid, mode = active_session
+        return f"A factory {mode} session ({sid[:8]}) is currently active."
+    if _FIX_LOCK.locked():
+        return "A workspace quick-fix session is currently active."
+    if _AGENTIC_LOCK.locked():
+        return "An agentic SDLC run is currently active."
+    return None
+
+
+def _is_factory_busy() -> bool:
+    """Return True if any non-stale factory pipeline session, agentic run, or quick-fix is active."""
+    return _active_busy_reason() is not None
 
 
 def _require_writable_mode() -> None:
@@ -226,12 +242,10 @@ def _require_writable_mode() -> None:
 
 
 def _require_factory_idle() -> None:
-    """Raise HTTP 409 Conflict if a factory pipeline or quick-fix run is currently active."""
-    if _is_factory_busy():
-        raise HTTPException(
-            status_code=409,
-            detail="A factory pipeline or quick-fix session is currently active.",
-        )
+    """Raise HTTP 409 Conflict if a factory pipeline, quick-fix, or agentic run is active."""
+    reason = _active_busy_reason()
+    if reason is not None:
+        raise HTTPException(status_code=409, detail=reason)
 
 
 def _prune_completed_sessions(max_completed: int = MAX_COMPLETED_SESSIONS) -> None:
@@ -705,7 +719,7 @@ async def approve_agentic_plan(req: Optional[AgenticApprovePlanRequest] = None) 
     ws = tools.get_workspace_dir().resolve()
     resume = True if req is None else bool(req.resume)
     prompt_override = req.prompt.strip() if (req is not None and req.prompt) else ""
-    max_steps = 24 if req is None else max(1, min(100, int(req.max_steps)))
+    max_steps = 50 if req is None else max(1, min(100, int(req.max_steps)))
 
     try:
         harness = AgenticSDLC(workspace_dir=ws, mode="execute", max_steps=max_steps)
@@ -1193,21 +1207,27 @@ async def start_factory(req: FactoryRunRequest) -> Dict[str, Any]:
 
     session_state["push_event"] = push_event
 
+    busy_reason: Optional[str] = None
     with _SESSIONS_LOCK:
         expired = _expire_stale_sessions_locked()
-        busy = (
-            any(not s.get("done", False) for s in SESSIONS.values())
-            or _FIX_LOCK.locked()
-            or _AGENTIC_LOCK.locked()
-        )
-        if not busy:
+        for sid, s in SESSIONS.items():
+            if not s.get("done", False):
+                mode = str(s.get("execution_mode") or "pipeline")
+                busy_reason = f"A factory {mode} session ({sid[:8]}) is currently active."
+                break
+        if busy_reason is None:
+            if _FIX_LOCK.locked():
+                busy_reason = "A workspace quick-fix session is currently active."
+            elif _AGENTIC_LOCK.locked():
+                busy_reason = "An agentic SDLC run is currently active."
+        if busy_reason is None:
             SESSIONS[session_id] = session_state
     if expired:
         _notify_expired_sessions(expired)
-    if busy:
+    if busy_reason is not None:
         raise HTTPException(
             status_code=409,
-            detail="A factory pipeline or quick-fix session is currently active.",
+            detail=busy_reason,
         )
 
     if not req.iterate:
@@ -1370,7 +1390,12 @@ def get_active_factory() -> Dict[str, Any]:
                 break
     if expired:
         _notify_expired_sessions(expired)
-    return active_payload or {"active": False, "session_id": None}
+    return active_payload or {
+        "active": False,
+        "session_id": None,
+        "agentic_locked": _AGENTIC_LOCK.locked(),
+        "fix_locked": _FIX_LOCK.locked(),
+    }
 
 
 @app.get("/api/factory/trace/{session_id}")

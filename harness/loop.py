@@ -305,7 +305,7 @@ class AgenticSDLC:
         *,
         mode: str = "auto",
         plan_only: bool = False,
-        max_steps: int = 24,
+        max_steps: int = 50,
         hook_registry: Optional[HookRegistry] = None,
         use_planner: Optional[bool] = None,
         task_graph: Optional[TaskGraph] = None,

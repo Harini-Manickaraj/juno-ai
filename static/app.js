@@ -1061,13 +1061,14 @@ async function startAgenticRun(mode = 'auto') {
 
   isAgenticRunning = true;
   updateAgenticControls();
+  updatePromptControls();
   ensureAgentDrawerVisible();
   setSessionHeader(rawPrompt);
   renderUserPromptCard(rawPrompt);
   setUiStatus(mode === 'plan_only' ? 'Agentic Plan Mode\u2026' : 'Agentic Loop\u2026', 'running');
 
   try {
-    const res = await runAgenticLoop({ prompt: rawPrompt, mode, max_steps: 24 });
+    const res = await runAgenticLoop({ prompt: rawPrompt, mode, max_steps: 50 });
     if (res && res.trace) {
       renderAgentTrace(res.trace);
     }
@@ -1105,6 +1106,7 @@ async function handleApproveAgenticPlan() {
   if (isDemoMode || isPipelineRunning || isAgenticRunning) return;
   isAgenticRunning = true;
   updateAgenticControls();
+  updatePromptControls();
   ensureAgentDrawerVisible();
   setUiStatus('Executing approved plan\u2026', 'running');
   try {
@@ -1130,6 +1132,7 @@ async function handleApproveAgenticPlan() {
   } finally {
     isAgenticRunning = false;
     updateAgenticControls();
+    updatePromptControls();
   }
 }
 
@@ -1379,15 +1382,16 @@ function updatePromptControls() {
   const modeEl = $('buildModeSelect');
   const engineEl = $('executionEngineSelect');
   const hasPrompt = Boolean(promptEl && promptEl.value.trim());
+  const busy = isPipelineRunning || isAgenticRunning;
   if (runBtn) {
     runBtn.hidden = isPipelineRunning;
-    runBtn.disabled = isDemoMode || isPipelineRunning || !hasPrompt;
+    runBtn.disabled = isDemoMode || busy || !hasPrompt;
   }
   if (modeEl) {
-    modeEl.disabled = isDemoMode || isPipelineRunning;
+    modeEl.disabled = isDemoMode || busy;
   }
   if (engineEl) {
-    engineEl.disabled = isDemoMode || isPipelineRunning;
+    engineEl.disabled = isDemoMode || busy;
   }
   if (stopBtn) {
     stopBtn.hidden = !isPipelineRunning;
@@ -1400,7 +1404,7 @@ function updatePromptControls() {
   }
   const openFolderBtn = $('openFolderBtn');
   if (openFolderBtn) {
-    openFolderBtn.disabled = isDemoMode || isPipelineRunning;
+    openFolderBtn.disabled = isDemoMode || busy;
   }
   autoResizePrompt();
 }
@@ -2027,6 +2031,7 @@ function clearStaleSessionState(statusText = 'Ready') {
   resolvePendingApprovalBox('Session expired');
   setUiStatus(statusText, '');
   updatePromptControls();
+  updateAgenticControls();
   updateEditorChrome();
   document.title = BASE_TITLE;
 }
@@ -2302,6 +2307,7 @@ async function connectFactoryStream(sessionId, fromIndex = -1, retryAttempted = 
       isPipelineRunning = false;
       currentSessionId = null;
       updatePromptControls();
+      updateAgenticControls();
       updateEditorChrome();
       document.title = BASE_TITLE;
       return;
@@ -2410,6 +2416,7 @@ async function reconnectActiveSession() {
     resetStagePills(stageState);
     setUiStatus('Reconnecting\u2026', 'running');
     updatePromptControls();
+    updateAgenticControls();
     updateEditorChrome();
     ensureAgentDrawerVisible();
     await connectFactoryStream(data.session_id, -1);
@@ -2427,7 +2434,7 @@ async function startFactory(iterateOverride = null) {
   if (!promptEl) return;
   const rawPrompt = promptEl.value;
   const prompt = rawPrompt.trim();
-  if (!prompt || isPipelineRunning) return;
+  if (!prompt || isPipelineRunning || isAgenticRunning) return;
   if (prompt.startsWith('/')) {
     await handleSlashCommand(prompt);
     return;
@@ -2459,6 +2466,7 @@ async function startFactory(iterateOverride = null) {
   );
   setProgressBar(5, 'running');
   updatePromptControls();
+  updateAgenticControls();
   updateEditorChrome();
   ensureAgentDrawerVisible();
 
@@ -2488,6 +2496,7 @@ async function startFactory(iterateOverride = null) {
       isPipelineRunning = false;
       setUiStatus('Error', 'error');
       updatePromptControls();
+      updateAgenticControls();
       updateEditorChrome();
       return;
     }
@@ -2500,6 +2509,7 @@ async function startFactory(iterateOverride = null) {
       isPipelineRunning = false;
       setUiStatus('Error', 'error');
       updatePromptControls();
+      updateAgenticControls();
       updateEditorChrome();
       return;
     }
@@ -2514,6 +2524,7 @@ async function startFactory(iterateOverride = null) {
     isPipelineRunning = false;
     setUiStatus('Error', 'error');
     updatePromptControls();
+    updateAgenticControls();
     updateEditorChrome();
   }
 }
@@ -2685,7 +2696,7 @@ function applyStarterPrompt(idx, autoStart = false) {
   ensureAgentDrawerVisible();
   updatePromptControls();
   promptInput.focus();
-  if (autoStart && promptInput.value.trim() && !isPipelineRunning) {
+  if (autoStart && promptInput.value.trim() && !isPipelineRunning && !isAgenticRunning) {
     startFactory(false);
   } else {
     highlightRunButton();
@@ -2920,7 +2931,7 @@ function wireEventListeners() {
       }
       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
         e.preventDefault();
-        if (val && !isPipelineRunning) {
+        if (val && !isPipelineRunning && !isAgenticRunning) {
           if (val.startsWith('/')) {
             handleSlashCommand(val);
             return;
@@ -2935,7 +2946,7 @@ function wireEventListeners() {
         }
       } else if (e.key === 'Enter' && !e.shiftKey && val.startsWith('/')) {
         e.preventDefault();
-        if (!isPipelineRunning) {
+        if (!isPipelineRunning && !isAgenticRunning) {
           handleSlashCommand(val);
         }
       }
@@ -3021,7 +3032,7 @@ async function initApp() {
   if (!isDemoMode) {
     refreshWorkspace(true);
     refreshDiff();
-    reconnectActiveSession();
+    await reconnectActiveSession();
   }
 }
 
