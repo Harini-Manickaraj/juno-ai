@@ -21,6 +21,19 @@ _FILE_REF_RE = re.compile(r"\b([a-zA-Z0-9_./-]+\.(?:py|md|html|css|js|json|txt|y
 _NUMBERED_OR_BULLET_LINE_RE = re.compile(r"^([ \t]*)(?:\d+[.)]|[-*+]\s*(?:\[[ xX]\])?)\s+(.+)$")
 _MARKDOWN_HR_RE = re.compile(r"^(?:[-*_]\s*){3,}$")
 _CODE_FENCE_RE = re.compile(r"^\s*(?:```|~~~)")
+MAX_PLAN_TASK_NODES = 6
+_PHASE_PREFIX_RE = re.compile(
+    r"^(?:(?:phase|step|stage)\s+\d+\s*[:.\-–—]\s*|\d+[.)]\s*)",
+    re.IGNORECASE,
+)
+_BOILERPLATE_HEADLINE_RE = re.compile(
+    r"^(?:"
+    r"(?:inspect|explore|analyze|analyse|investigate|audit|understand|locate|read|review|verify|validate|confirm|check|run|execute)\b"
+    r"(?:\s+(?:the|all|existing|code|codebase|repo|repository|source|files?|modules?|implementation|changes?|diff|fix(?:es)?|patch|tests?|unit\s+tests?|test\s+suite|suite|pytest|unittest|verification|regressions?|results?|output|everything|bug|issue|error|failure|root\s+cause|behavior|behaviour|logic|flow|structure|and|with|for|&|in|of|to|no))*"
+    r"|(?:final|code|peer|self)?\s*(?:review|verification|testing|check|summary|wrap[- ]?up)"
+    r")\s*[.:!?]*$",
+    re.IGNORECASE,
+)
 
 
 @dataclass
@@ -746,6 +759,60 @@ def is_complex_request(prompt: str, plan_text: str = "") -> bool:
     return False
 
 
+def _is_boilerplate_step(step_text: str) -> bool:
+    """Return True for pure inspection/review/verify headers with no source or headline file targets."""
+    headline = (step_text or "").splitlines()[0].strip()
+    cleaned = re.sub(r"[*_`]+", "", headline).strip()
+    cleaned = _PHASE_PREFIX_RE.sub("", cleaned).strip()
+    if not cleaned or not _BOILERPLATE_HEADLINE_RE.match(cleaned):
+        return False
+    # Preserve tasks that name any file directly in the headline (e.g. "Verify test_calc.py").
+    if _extract_file_targets(headline):
+        return False
+    # Preserve tasks referencing any non-test source file anywhere in their body.
+    all_targets = _extract_file_targets(step_text)
+    if any(not _is_test_filename(t) for t in all_targets):
+        return False
+    return True
+
+
+def _fold_boilerplate_and_cap_steps(
+    steps: List[str],
+    *,
+    max_nodes: int = MAX_PLAN_TASK_NODES,
+) -> List[str]:
+    """Fold boilerplate phase items into adjacent concrete tasks and cap total node count."""
+    if not steps:
+        return []
+
+    is_meta = [_is_boilerplate_step(s) for s in steps]
+    concrete_indices = [idx for idx, meta in enumerate(is_meta) if not meta]
+    if concrete_indices:
+        kept = [steps[idx] for idx in concrete_indices]
+        concrete_pos_by_orig = {orig_idx: pos for pos, orig_idx in enumerate(concrete_indices)}
+        for orig_idx, meta in enumerate(is_meta):
+            if not meta:
+                continue
+            # Fold inspections/reviews forward into the next concrete task when one exists;
+            # otherwise fold trailing review/verify phases backward into the previous task.
+            target_pos = None
+            for next_orig in concrete_indices:
+                if next_orig > orig_idx:
+                    target_pos = concrete_pos_by_orig[next_orig]
+                    break
+            if target_pos is None:
+                target_pos = concrete_pos_by_orig[concrete_indices[-1]]
+            kept[target_pos] = f"{kept[target_pos]}\n{steps[orig_idx]}"
+    else:
+        kept = list(steps)
+
+    if len(kept) > max_nodes:
+        overflow = kept[max_nodes:]
+        kept = kept[:max_nodes]
+        kept[-1] = "\n".join([kept[-1], *overflow])
+    return kept
+
+
 def build_task_graph_for_prompt(
     prompt: str,
     workspace_dir: Path | str,
@@ -765,6 +832,7 @@ def build_task_graph_for_prompt(
         if key and key not in seen_steps:
             seen_steps.add(key)
             deduped_steps.append(step)
+    deduped_steps = _fold_boilerplate_and_cap_steps(deduped_steps)
     raw_steps = deduped_steps or [prompt.strip() or "Complete workspace task"]
 
     nodes: List[TaskNode] = []
@@ -793,16 +861,20 @@ def build_task_graph_for_prompt(
         prev_id = node_id
 
     if len(nodes) >= 2 and not any(n.verification_cmd for n in nodes):
-        all_targets = list(dict.fromkeys(f for n in nodes for f in n.target_files))
-        nodes.append(
-            TaskNode(
-                id=f"task_{len(nodes) + 1}",
-                title="Run final verification suite",
-                description="Verify all implemented modules and unit tests pass together.",
-                target_files=all_targets,
-                depends_on=[nodes[-1].id],
-                verification_cmd=_format_verification_cmd(runner, []),
+        verify_all_cmd = _format_verification_cmd(runner, [])
+        if len(nodes) < MAX_PLAN_TASK_NODES:
+            all_targets = list(dict.fromkeys(f for n in nodes for f in n.target_files))
+            nodes.append(
+                TaskNode(
+                    id=f"task_{len(nodes) + 1}",
+                    title="Run final verification suite",
+                    description="Verify all implemented modules and unit tests pass together.",
+                    target_files=all_targets,
+                    depends_on=[nodes[-1].id],
+                    verification_cmd=verify_all_cmd,
+                )
             )
-        )
+        else:
+            nodes[-1].verification_cmd = verify_all_cmd
 
     return TaskGraph(workspace_dir=ws, nodes=nodes, goal=prompt.strip())

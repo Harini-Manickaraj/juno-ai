@@ -346,6 +346,12 @@ class AgenticSDLC:
         self.mode_history: List[str] = []
         self._fully_read_files: Set[str] = set()
         self._consecutive_test_failures: int = 0
+        self._mutation_seq: int = 0
+        self._last_read_sig: Optional[Tuple[str, Optional[int], Optional[int]]] = None
+        self._last_read_mutation_seq: int = -1
+        self._last_run_tests_sig: Optional[Tuple[Tuple[str, ...], bool]] = None
+        self._last_run_tests_mutation_seq: int = -1
+        self._last_run_tests_passed: Optional[bool] = None
         self._finished: bool = False
         self._finish_summary: str = ""
         self._finish_status: str = "completed"
@@ -513,8 +519,25 @@ class AgenticSDLC:
         ) -> str:
             """Read a UTF-8 file (or 1-based inclusive line range) inside the workspace."""
             norm_rel = _normalize_rel_path(path)
+            s_norm = int(start_line) if start_line is not None else None
+            e_norm = int(end_line) if end_line is not None else None
+            read_sig = (norm_rel, s_norm, e_norm)
 
             def _run() -> str:
+                if (
+                    read_sig == self._last_read_sig
+                    and self._last_read_mutation_seq == self._mutation_seq
+                ):
+                    range_label = (
+                        f" (lines {s_norm if s_norm is not None else 1}-{e_norm if e_norm is not None else 'end'})"
+                        if (s_norm is not None or e_norm is not None)
+                        else ""
+                    )
+                    return (
+                        f"Already read '{norm_rel}'{range_label} with no edits since. "
+                        "Use the content already in context, read a different line range, "
+                        "make a targeted edit, or call finish_turn."
+                    )
                 try:
                     target = _safe_ws_path(ws_root, norm_rel)
                     if not target.is_file():
@@ -532,6 +555,8 @@ class AgenticSDLC:
                         if total_lines == 0 or s > e:
                             if total_lines == 0 and s == 1:
                                 self._fully_read_files.add(norm_rel)
+                            self._last_read_sig = read_sig
+                            self._last_read_mutation_seq = self._mutation_seq
                             return f"# {norm_rel} (0 lines in range {s}-{e} of {total_lines})"
                         numbered = "\n".join(f"{idx}: {lines[idx - 1]}" for idx in range(s, e + 1))
                         payload = f"# {norm_rel} (lines {s}-{e} of {total_lines})\n{numbered}"
@@ -540,12 +565,16 @@ class AgenticSDLC:
                             self._fully_read_files.add(norm_rel)
                         else:
                             self._fully_read_files.discard(norm_rel)
+                        self._last_read_sig = read_sig
+                        self._last_read_mutation_seq = self._mutation_seq
                         return truncated_out
 
                     if len(text) <= max_chars:
                         self._fully_read_files.add(norm_rel)
                     else:
                         self._fully_read_files.discard(norm_rel)
+                    self._last_read_sig = read_sig
+                    self._last_read_mutation_seq = self._mutation_seq
                     return _truncate_output(text, max_chars=max_chars)
                 except Exception as exc:
                     return f"Error reading '{path}': {exc}"
@@ -770,6 +799,7 @@ class AgenticSDLC:
                         self._fully_read_files.add(norm_rel)
                     elif len(updated) > 6000:
                         self._fully_read_files.discard(norm_rel)
+                    self._mutation_seq += 1
                     self._awaiting_auto_execution = False
                     return f"Successfully edited code file '{norm_rel}' ({len(old_str)} -> {len(new_str)} chars)."
                 except Exception as exc:
@@ -802,6 +832,7 @@ class AgenticSDLC:
                         self._fully_read_files.add(norm_rel)
                     else:
                         self._fully_read_files.discard(norm_rel)
+                    self._mutation_seq += 1
                     self._awaiting_auto_execution = False
                     return f"Successfully wrote code file '{norm_rel}' ({len(content)} chars)."
                 except Exception as exc:
@@ -813,14 +844,36 @@ class AgenticSDLC:
             """Run impacted tests or the full test suite (`pytest` or `unittest`) inside the workspace."""
             def _run() -> str:
                 candidates = targets if (targets and not full) else (None if full else self.last_impacted_tests)
+                norm_candidates = tuple(
+                    sorted(_normalize_rel_path(t) for t in (candidates or []) if str(t).strip())
+                )
+                test_sig = (norm_candidates, bool(full))
+                if (
+                    test_sig == self._last_run_tests_sig
+                    and self._last_run_tests_mutation_seq == self._mutation_seq
+                ):
+                    if self._last_run_tests_passed is False:
+                        self._consecutive_test_failures += 1
+                        if self._consecutive_test_failures >= 2 and self.active_mode == "execute":
+                            self._transition_mode(
+                                "plan",
+                                reason="repeated_test_failure",
+                                on_event=on_event,
+                            )
+                    return (
+                        "Tests already ran with no code changes since; "
+                        "make a targeted edit or call finish_turn."
+                    )
                 result = run_workspace_tests(
                     ws_root,
                     targets=candidates,
                     full=full,
                     timeout_sec=get_command_timeout(60),
                 )
-                self._awaiting_auto_execution = False
                 passed = bool(result["ok"])
+                self._last_run_tests_sig = test_sig
+                self._last_run_tests_mutation_seq = self._mutation_seq
+                self._last_run_tests_passed = passed
                 output = str(result["output"])
                 AgenticStateStore(ws_root).update(
                     last_test_status={
@@ -879,6 +932,8 @@ class AgenticSDLC:
                     on_event=on_event,
                 )
                 self._subagent_traces.append(sub_res.to_trace_dict())
+                if sub_res.files_written:
+                    self._mutation_seq += 1
                 self._awaiting_auto_execution = False
                 for fpath in sub_res.files_written:
                     if fpath not in self.changed_files:
@@ -1037,6 +1092,12 @@ class AgenticSDLC:
         self._finish_status = "completed"
         self._awaiting_auto_execution = False
         self._auto_exec_finish_deferrals = 0
+        self._last_read_sig = None
+        self._last_read_mutation_seq = -1
+        self._last_run_tests_sig = None
+        self._last_run_tests_mutation_seq = -1
+        self._last_run_tests_passed = None
+        wrap_up_nudged = False
         steps_used = 0
         total_tokens = 0
         final_summary = ""
@@ -1056,6 +1117,8 @@ class AgenticSDLC:
             )
             if did_compact:
                 contents[:] = compacted
+                self._last_read_sig = None
+                self._last_read_mutation_seq = -1
                 self._emit(
                     on_event,
                     {
@@ -1065,6 +1128,21 @@ class AgenticSDLC:
                         "before_messages": before_msgs,
                         "after_messages": len(contents),
                     },
+                )
+            if not wrap_up_nudged and max_steps_budget >= 2 and step == max_steps_budget - 1:
+                wrap_up_nudged = True
+                contents.append(
+                    types.Content(
+                        role="user",
+                        parts=[
+                            types.Part.from_text(
+                                text=(
+                                    f"[STEP BUDGET] Only 2 steps remain in this turn (step {step}/{max_steps_budget}). "
+                                    "Stop exploring and call `finish_turn` now with your current verified work."
+                                )
+                            )
+                        ],
+                    )
                 )
             response = self._call_gemini(client, system_prompt, contents, tool_decls)
             in_tok, out_tok, tot_tok = extract_usage_tokens(getattr(response, "usage_metadata", None))
@@ -1368,6 +1446,18 @@ class AgenticSDLC:
                 )
             ]
             remaining_budget = max(1, self.max_steps - steps_used)
+            remaining_nodes = max(
+                1,
+                sum(1 for n in graph.nodes if n.status not in {"completed", "skipped"}),
+            )
+            if remaining_nodes <= 1:
+                per_node_cap = remaining_budget
+            else:
+                per_node_cap = min(
+                    remaining_budget,
+                    16,
+                    max(6, remaining_budget // remaining_nodes + 4),
+                )
             try:
                 delta_steps, delta_tokens, node_summary, cancelled = self._run_react_turns(
                     client,
@@ -1375,7 +1465,7 @@ class AgenticSDLC:
                     node_contents,
                     tool_map,
                     tool_decls,
-                    max_steps_budget=remaining_budget,
+                    max_steps_budget=per_node_cap,
                     on_event=on_event,
                     cancel_event=cancel_event,
                 )
@@ -1463,6 +1553,12 @@ class AgenticSDLC:
         self._awaiting_auto_execution = False
         self._auto_exec_finish_deferrals = 0
         self._consecutive_test_failures = 0
+        self._mutation_seq = 0
+        self._last_read_sig = None
+        self._last_read_mutation_seq = -1
+        self._last_run_tests_sig = None
+        self._last_run_tests_mutation_seq = -1
+        self._last_run_tests_passed = None
         self.changed_files = []
         self.last_impacted_tests = []
         self._fully_read_files = set()

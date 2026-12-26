@@ -791,6 +791,305 @@ class TestTaskPlannerAndBackoff(IsolatedWorkspaceTestCase):
         self.assertTrue((ws2 / "mod.py").is_file())
         self.assertEqual(res2.summary, "Done mod.py.")
 
+    def test_per_node_step_budget_and_wrap_up_nudge(self):
+        """TaskGraph nodes receive bounded per-node step budgets and a wrap-up nudge at 2 steps left."""
+        ws = self._temp_dir
+
+        def _make_graph(count: int) -> TaskGraph:
+            nodes = []
+            prev = None
+            for i in range(1, count + 1):
+                nid = f"task_{i}"
+                nodes.append(
+                    TaskNode(
+                        id=nid,
+                        title=f"Implement mod_{i}.py",
+                        target_files=[f"mod_{i}.py"],
+                        depends_on=[prev] if prev else [],
+                    )
+                )
+                prev = nid
+            return TaskGraph(workspace_dir=ws, nodes=nodes, goal="Budget test")
+
+        # 3-node graph with max_steps=50 -> capped at 16 for nodes 1 and 2, remaining 46 for last node
+        seen_budgets_3 = []
+        harness_3 = AgenticSDLC(ws, mode="execute", max_steps=50)
+
+        def fake_react_3(*args, max_steps_budget, **kwargs):
+            seen_budgets_3.append(max_steps_budget)
+            return 2, 10, "ok", False
+
+        with patch.object(harness_3, "_run_react_turns", side_effect=fake_react_3), patch.object(
+            harness_3, "_checkpoint_task", return_value="abc123"
+        ):
+            steps_used, _tok, _sum, status, _err = harness_3._execute_task_graph(
+                _make_graph(3), None, "sys", {}, []
+            )
+        self.assertEqual(status, "completed")
+        self.assertEqual(steps_used, 6)
+        self.assertEqual(seen_budgets_3, [16, 16, 46])
+
+        # 10-node graph with max_steps=50 -> node 1 gets min(50, 16, max(6, 50 // 10 + 4)) = 9
+        seen_budgets_10 = []
+        harness_10 = AgenticSDLC(ws, mode="execute", max_steps=50)
+
+        def fake_react_10(*args, max_steps_budget, **kwargs):
+            seen_budgets_10.append(max_steps_budget)
+            return 1, 5, "ok", False
+
+        with patch.object(harness_10, "_run_react_turns", side_effect=fake_react_10), patch.object(
+            harness_10, "_checkpoint_task", return_value="def456"
+        ):
+            harness_10._execute_task_graph(_make_graph(10), None, "sys", {}, [])
+        self.assertEqual(seen_budgets_10[0], 9)
+        self.assertEqual(len(seen_budgets_10), 10)
+        self.assertEqual(seen_budgets_10[-1], 41)
+
+        # Wrap-up nudge injected exactly once when step == max_steps_budget - 1
+        (ws / "item.py").write_text("X = 1\n", encoding="utf-8")
+        harness_nudge = AgenticSDLC(ws, mode="execute", max_steps=10)
+        tool_map = harness_nudge._make_tools()
+        nudge_counts = []
+        turns = [
+            _mock_fn_response("read_file", {"path": "item.py"}),
+            _mock_fn_response("list_files", {}),
+            _mock_fn_response("grep_search", {"pattern": "X"}),
+            _mock_fn_response("finish_turn", {"summary": "Wrapped up."}),
+        ]
+
+        def fake_call_gemini(client, system_prompt, contents, tool_decls):
+            count = sum(
+                1
+                for msg in contents
+                for part in (getattr(msg, "parts", None) or [])
+                if "[STEP BUDGET]" in str(getattr(part, "text", "") or "")
+            )
+            nudge_counts.append(count)
+            return turns.pop(0)
+
+        from google.genai import types as genai_types
+
+        with patch.object(harness_nudge, "_call_gemini", side_effect=fake_call_gemini):
+            steps, _tok, summary, cancelled = harness_nudge._run_react_turns(
+                None,
+                "sys",
+                [genai_types.Content(role="user", parts=[genai_types.Part.from_text(text="Work")])],
+                tool_map,
+                [],
+                max_steps_budget=4,
+            )
+        self.assertFalse(cancelled)
+        self.assertEqual(steps, 4)
+        self.assertEqual(summary, "Wrapped up.")
+        self.assertEqual(nudge_counts, [0, 0, 1, 1])
+
+    def test_redundant_run_tests_and_read_file_guards(self):
+        """Identical run_tests and read_file calls without edits are short-circuited; edits re-enable them."""
+        ws = self._temp_dir
+        (ws / "app.py").write_text("VALUE = 1\nLINE2 = 2\n", encoding="utf-8")
+        (ws / "test_app.py").write_text("import unittest\n", encoding="utf-8")
+
+        runner_calls = []
+
+        def fake_run_tests(ws_root, targets=None, full=False, timeout_sec=60):
+            runner_calls.append((list(targets or []), bool(full)))
+            return {
+                "ok": True,
+                "runner": "unittest",
+                "passed": 1,
+                "failed": 0,
+                "errors": 0,
+                "skipped": 0,
+                "exit_code": 0,
+                "targets": list(targets or []),
+                "summary": "OK",
+                "failure_output": "",
+                "output": "Ran 1 test in 0.001s\n\nOK",
+            }
+
+        tool_outputs = []
+        turns = [
+            _mock_fn_response("read_file", {"path": "app.py"}),
+            _mock_fn_response("read_file", {"path": "app.py"}),
+            _mock_fn_response("read_file", {"path": "app.py", "start_line": 1, "end_line": 1}),
+            _mock_fn_response("run_tests", {"targets": ["test_app.py"], "full": False}),
+            _mock_fn_response("run_tests", {"targets": ["test_app.py"], "full": False}),
+            _mock_fn_response("edit_file", {"path": "app.py", "old_str": "VALUE = 1", "new_str": "VALUE = 2"}),
+            _mock_fn_response("read_file", {"path": "app.py"}),
+            _mock_fn_response("run_tests", {"targets": ["test_app.py"], "full": False}),
+            _mock_fn_response("finish_turn", {"summary": "Verified edits."}),
+        ]
+
+        def capture(ev):
+            if ev.get("type") == "tool_result":
+                tool_outputs.append((ev.get("tool"), ev.get("output", "")))
+
+        with patch.dict("os.environ", {"GEMINI_API_KEY": "dummy-key"}), patch(
+            "harness.loop.run_workspace_tests", side_effect=fake_run_tests
+        ), patch("harness.loop.AgenticSDLC._call_gemini", new=lambda *a, **k: turns.pop(0)):
+            res = AgenticSDLC(ws, mode="execute", max_steps=15, use_planner=False).run(
+                "Update VALUE", on_event=capture
+            )
+
+        self.assertTrue(res.success)
+        self.assertEqual(len(runner_calls), 2)
+        read_outs = [out for tool, out in tool_outputs if tool == "read_file"]
+        self.assertIn("VALUE = 1", read_outs[0])
+        self.assertIn("Already read 'app.py'", read_outs[1])
+        self.assertIn("1: VALUE = 1", read_outs[2])
+        self.assertIn("VALUE = 2", read_outs[3])
+        test_outs = [out for tool, out in tool_outputs if tool == "run_tests"]
+        self.assertIn("OK", test_outs[0])
+        self.assertIn("no code changes since", test_outs[1])
+        self.assertIn("OK", test_outs[2])
+
+        # Repeated identical failing run_tests skips subprocess on 2nd call yet still transitions execute -> plan
+        fail_calls = []
+
+        def fake_fail_tests(ws_root, targets=None, full=False, timeout_sec=60):
+            fail_calls.append((list(targets or []), bool(full)))
+            return {
+                "ok": False,
+                "runner": "unittest",
+                "passed": 0,
+                "failed": 1,
+                "errors": 0,
+                "skipped": 0,
+                "exit_code": 1,
+                "targets": list(targets or []),
+                "summary": "FAILED (failures=1)",
+                "failure_output": "FAIL: test_app",
+                "output": "FAILED (failures=1)",
+            }
+
+        fail_outputs = []
+        fail_turns = [
+            _mock_fn_response("run_tests", {"targets": ["test_app.py"], "full": False}),
+            _mock_fn_response("run_tests", {"targets": ["test_app.py"], "full": False}),
+            _mock_fn_response("finish_turn", {"summary": "Escalated."}),
+        ]
+
+        def capture_fail(ev):
+            if ev.get("type") == "tool_result":
+                fail_outputs.append((ev.get("tool"), ev.get("output", "")))
+
+        with patch.dict("os.environ", {"GEMINI_API_KEY": "dummy-key"}), patch(
+            "harness.loop.run_workspace_tests", side_effect=fake_fail_tests
+        ), patch("harness.loop.AgenticSDLC._call_gemini", new=lambda *a, **k: fail_turns.pop(0)):
+            fail_res = AgenticSDLC(ws, mode="execute", max_steps=10, use_planner=False).run(
+                "Check failures", on_event=capture_fail
+            )
+
+        self.assertEqual(len(fail_calls), 1)
+        self.assertEqual(fail_res.mode_history, ["execute", "plan"])
+        self.assertIn("no code changes since", fail_outputs[1][1])
+
+    def test_auto_loop_awaiting_auto_execution_persists_across_run_tests(self):
+        """run_tests must not clear _awaiting_auto_execution after plan -> execute (auto_no_approval)."""
+        ws = self._temp_dir
+        (ws / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+        (ws / "test_app.py").write_text("import unittest\n", encoding="utf-8")
+
+        def fake_run_tests(ws_root, targets=None, full=False, timeout_sec=60):
+            return {
+                "ok": True,
+                "runner": "unittest",
+                "passed": 1,
+                "failed": 0,
+                "errors": 0,
+                "skipped": 0,
+                "exit_code": 0,
+                "targets": list(targets or []),
+                "summary": "OK",
+                "failure_output": "",
+                "output": "OK",
+            }
+
+        tool_outputs = []
+        turns = [
+            _mock_fn_response("write_artifact", {"name": "plan.md", "content": "# Plan\n1. Update app.py.\n"}),
+            _mock_fn_response("run_tests", {"targets": ["test_app.py"], "full": False}),
+            _mock_fn_response("finish_turn", {"summary": "Stopping after tests only."}),
+            _mock_fn_response("edit_file", {"path": "app.py", "old_str": "VALUE = 1", "new_str": "VALUE = 2"}),
+            _mock_fn_response("finish_turn", {"summary": "Edited app.py and finished."}),
+        ]
+
+        def capture(ev):
+            if ev.get("type") == "tool_result":
+                tool_outputs.append((ev.get("tool"), ev.get("output", "")))
+
+        with patch.dict("os.environ", {"GEMINI_API_KEY": "dummy-key"}), patch(
+            "harness.loop.run_workspace_tests", side_effect=fake_run_tests
+        ), patch("harness.loop.AgenticSDLC._call_gemini", new=lambda *a, **k: turns.pop(0)):
+            res = AgenticSDLC(ws, mode="auto", max_steps=10, use_planner=False).run(
+                "Update app.py", on_event=capture
+            )
+
+        self.assertTrue(res.success)
+        self.assertEqual(res.mode_history, ["plan", "execute"])
+        self.assertIn("VALUE = 2", (ws / "app.py").read_text(encoding="utf-8"))
+        self.assertEqual(res.summary, "Edited app.py and finished.")
+        finish_outs = [out for tool, out in tool_outputs if tool == "finish_turn"]
+        self.assertIn("auto_no_approval", finish_outs[0])
+        self.assertIn("Turn finished", finish_outs[1])
+
+    def test_plan_md_folds_boilerplate_phases_and_caps_graph_size(self):
+        """Boilerplate inspect/review/verify phases fold into concrete tasks; explicit test creation and cap apply."""
+        ws = self._temp_dir
+        (ws / "pyproject.toml").write_text("[tool.pytest.ini_options]\n", encoding="utf-8")
+
+        plan_with_test_creation = (
+            "# Plan\n"
+            "1. **Phase 1: Inspect Code & Tests**\n"
+            "2. Fix `src/app.py`\n"
+            "   - Handle bracketed IPv6 host\n"
+            "3. Write unit tests in `tests/test_app.py`\n"
+            "4. Verify with Tests\n"
+            "   - Run `tests/test_app.py`\n"
+            "5. Final Review\n"
+        )
+        g1 = build_task_graph_for_prompt("Fix IPv6 parsing", ws, plan_text=plan_with_test_creation)
+        self.assertEqual(len(g1.nodes), 2)
+        self.assertEqual(g1.get_node("task_1").title, "Fix `src/app.py`")
+        self.assertIn("Inspect Code & Tests", g1.get_node("task_1").description)
+        self.assertEqual(g1.get_node("task_2").title, "Write unit tests in `tests/test_app.py`")
+        self.assertIn("Verify with Tests", g1.get_node("task_2").description)
+        self.assertIn("Final Review", g1.get_node("task_2").description)
+        self.assertEqual(g1.get_node("task_2").verification_cmd, "pytest -q tests/test_app.py")
+
+        single_concrete = (
+            "1. Inspect Code & Tests\n"
+            "2. Fix `app.py`\n"
+            "3. Verify with Tests\n"
+            "   - Run `tests/test_app.py`\n"
+            "4. Final Review\n"
+        )
+        g2 = build_task_graph_for_prompt("Fix app", ws, plan_text=single_concrete)
+        self.assertEqual(len(g2.nodes), 1)
+        self.assertEqual(g2.get_node("task_1").title, "Fix `app.py`")
+        self.assertEqual(g2.get_node("task_1").verification_cmd, "pytest -q tests/test_app.py")
+        self.assertIn("Inspect Code & Tests", g2.get_node("task_1").description)
+        self.assertIn("Verify with Tests", g2.get_node("task_1").description)
+        self.assertIn("Final Review", g2.get_node("task_1").description)
+
+        # Oversized plan with 9 concrete items is capped at MAX_PLAN_TASK_NODES (6)
+        from harness.planner import MAX_PLAN_TASK_NODES
+
+        huge_plan = "\n".join(f"{i}. Implement `mod_{i}.py`" for i in range(1, 10))
+        g3 = build_task_graph_for_prompt("Build 9 modules", ws, plan_text=huge_plan)
+        self.assertEqual(len(g3.nodes), MAX_PLAN_TASK_NODES)
+        self.assertIn("mod_9.py", g3.get_node(f"task_{MAX_PLAN_TASK_NODES}").target_files)
+        self.assertEqual(g3.get_node(f"task_{MAX_PLAN_TASK_NODES}").verification_cmd, "pytest -q")
+
+        # All-boilerplate plan stays intact rather than dropping every node (auto-adds final verification node)
+        meta_only = "1. Inspect Code & Tests\n2. Final Review\n"
+        g4 = build_task_graph_for_prompt("Review repo", ws, plan_text=meta_only)
+        self.assertEqual(
+            [n.title for n in g4.nodes[:2]],
+            ["Inspect Code & Tests", "Final Review"],
+        )
+        self.assertEqual(len(g4.nodes), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

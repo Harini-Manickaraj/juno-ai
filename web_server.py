@@ -920,9 +920,36 @@ def get_diff() -> Dict[str, Any]:
         return {"diff": f"Diff unavailable: {exc}"}
 
 
+def _is_external_git_workspace(ws: Path) -> bool:
+    """Return True when `ws` is outside `DEFAULT_WORKSPACE_DIR` and contains a `.git` repository."""
+    resolved_ws = ws.resolve()
+    default_ws = tools.DEFAULT_WORKSPACE_DIR.resolve()
+    if os.path.normcase(str(resolved_ws)) == os.path.normcase(str(default_ws)):
+        return False
+    return (resolved_ws / ".git").exists()
+
+
+def _require_non_external_git_workspace(action: str = "Workspace clearing") -> None:
+    """Block destructive workspace clearing when the active workspace is an external `.git` repo."""
+    ws = tools.get_workspace_dir()
+    if _is_external_git_workspace(ws):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"{action} is blocked because the active workspace '{ws.resolve()}' is an external "
+                "Git repository (.git found). Use Iterate mode instead of Reset or New Build "
+                "to avoid deleting your repository."
+            ),
+        )
+
+
 def _clear_workspace_sync() -> None:
     """Synchronously remove all contents inside WORKSPACE_DIR and recreate it."""
     ws = tools.get_workspace_dir()
+    if _is_external_git_workspace(ws):
+        raise RuntimeError(
+            f"Refusing to clear external Git repository workspace '{ws.resolve()}'."
+        )
     if ws.exists():
         for item in ws.iterdir():
             if item.is_dir():
@@ -1019,6 +1046,7 @@ def rewind_workspace(req: WorkspaceRewindRequest) -> Dict[str, Any]:
 async def reset_workspace() -> Dict[str, Any]:
     _require_writable_mode()
     _require_factory_idle()
+    _require_non_external_git_workspace("Reset")
     await asyncio.to_thread(_clear_workspace_sync)
     return {"message": "Workspace reset cleanly.", "files": []}
 
@@ -1251,6 +1279,7 @@ async def start_factory(req: FactoryRunRequest) -> Dict[str, Any]:
 
     if not req.iterate:
         try:
+            _require_non_external_git_workspace("New Build")
             await asyncio.to_thread(_clear_workspace_sync)
         except Exception:
             with _SESSIONS_LOCK:

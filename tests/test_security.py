@@ -1332,6 +1332,74 @@ class TestAppWidePasswordAuth(unittest.TestCase):
             self.assertEqual(health_res.status_code, 200)
             self.assertTrue(health_res.json()["api_key_configured"])
 
+    def test_external_git_workspace_blocks_destructive_reset_and_new_build(self):
+        """Reset and non-iterate New Build return 400 and keep files intact for external .git repos."""
+        from harness.loop import AgenticRunResult
+
+        client = TestClient(web_server.app)
+        headers = {"X-Juno-Token": web_server.SESSION_TOKEN}
+
+        keep_file = self._temp_dir / "keep.py"
+        keep_file.write_text("KEEP = True\n", encoding="utf-8")
+        git_dir = self._temp_dir / ".git"
+        git_dir.mkdir(exist_ok=True)
+
+        # 1) Reset is blocked with 400
+        reset_res = client.post("/api/reset", json={}, headers=headers)
+        self.assertEqual(reset_res.status_code, 400)
+        self.assertIn(".git", reset_res.json()["detail"])
+        self.assertTrue(keep_file.is_file())
+
+        # 2) New Build (iterate=False) is blocked with 400 and leaves no active session
+        with patch.dict("os.environ", {"GEMINI_API_KEY": "test-dummy-key"}):
+            start_res = client.post(
+                "/api/factory/start",
+                json={"prompt": "Start fresh", "iterate": False},
+                headers=headers,
+            )
+        self.assertEqual(start_res.status_code, 400)
+        self.assertIn("Iterate", start_res.json()["detail"])
+        self.assertTrue(keep_file.is_file())
+        self.assertFalse(web_server._is_factory_busy())
+
+        # 3) Iterate mode (iterate=True) is still allowed on an external .git repo
+        fake_result = AgenticRunResult(
+            success=True,
+            status="completed",
+            mode="execute",
+            plan_approved=False,
+            summary="Done.",
+        )
+        with patch.dict("os.environ", {"GEMINI_API_KEY": "test-dummy-key"}), patch(
+            "harness.loop.AgenticSDLC.run", return_value=fake_result
+        ):
+            iter_res = client.post(
+                "/api/factory/start",
+                json={"prompt": "Fix bug", "iterate": True},
+                headers=headers,
+            )
+            self.assertEqual(iter_res.status_code, 200)
+            iter_sid = iter_res.json()["session_id"]
+            with client.stream(
+                "GET",
+                f"/api/factory/stream/{iter_sid}?token={web_server.SESSION_TOKEN}",
+            ) as stream_resp:
+                for _line in stream_resp.iter_lines():
+                    pass
+        self.assertTrue(keep_file.is_file())
+
+        # 4) Defense-in-depth: direct _clear_workspace_sync refuses external .git workspaces
+        with self.assertRaises(RuntimeError):
+            web_server._clear_workspace_sync()
+        self.assertTrue(keep_file.is_file())
+
+        # 5) Non-.git workspace still resets cleanly with 200
+        import shutil
+        shutil.rmtree(git_dir)
+        ok_reset = client.post("/api/reset", json={}, headers=headers)
+        self.assertEqual(ok_reset.status_code, 200)
+        self.assertFalse(keep_file.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
