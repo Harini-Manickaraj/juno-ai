@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import hashlib
+import os
 from pathlib import Path
 from typing import Any, Dict, List, Protocol, Set, runtime_checkable
 
@@ -14,7 +15,7 @@ from tooling.knowledge_graph import (
     _is_test_filename,
     _normalize_rel_path,
 )
-from tooling.sandbox import _is_env_name
+from tooling.sandbox import _is_env_name, is_pytest_control_file
 from tooling.vector_store import CodeVectorStore, _auto_embed_enabled, _is_indexable_rel_path
 
 PLAN_MODE_MUTATING_ARTIFACTS = frozenset({
@@ -40,14 +41,29 @@ def _extract_target_path(args: Dict[str, Any]) -> str:
     return ""
 
 
+_SNAPSHOT_IGNORED_DIRS = frozenset({
+    ".git",
+    ".venv",
+    "venv",
+    "env",
+    "__pycache__",
+    ".factory",
+    "node_modules",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".mypy_cache",
+})
+
+
 def _is_test_target(rel_posix: str) -> bool:
-    """Return True for test files (`test_*.py`, `*_test.py`) and helper modules under `tests/`/`test/`."""
-    if not rel_posix:
+    """Return True for test files, `tests/`/`test/` Python helpers, `conftest.py`, and pytest config files."""
+    norm = _normalize_rel_path(rel_posix)
+    if not norm:
         return False
-    if _is_test_filename(rel_posix):
+    if is_pytest_control_file(norm) or _is_test_filename(norm):
         return True
-    parts = Path(_normalize_rel_path(rel_posix)).parts
-    return any(part.lower() in {"test", "tests"} for part in parts[:-1]) and rel_posix.endswith(".py")
+    parts = Path(norm).parts
+    return any(part.lower() in {"test", "tests"} for part in parts[:-1]) and norm.casefold().endswith(".py")
 
 
 def _snapshotted_test_files(pre_test_hashes: Dict[str, str]) -> Set[str]:
@@ -61,27 +77,30 @@ def _snapshotted_test_files(pre_test_hashes: Dict[str, str]) -> Set[str]:
 
 
 def snapshot_workspace_test_hashes(workspace_dir: Path) -> Dict[str, str]:
-    """Collect SHA-256 content hashes and AST hashes for all tests and `tests/` helpers in `workspace_dir`."""
+    """Collect SHA-256 content hashes (and AST hashes for `.py` files) for tests, helpers, and pytest configs."""
     ws_root = workspace_dir.resolve()
     hashes: Dict[str, str] = {}
     if not ws_root.is_dir():
         return hashes
-    for fpath in sorted(ws_root.rglob("*.py")):
-        if not fpath.is_file():
-            continue
-        if any(part in {".git", ".venv", "venv", "__pycache__", ".factory", "node_modules"} for part in fpath.parts):
-            continue
-        rel = fpath.relative_to(ws_root).as_posix()
-        if not _is_test_target(rel):
-            continue
-        try:
-            hashes[f"sha256::{rel}"] = hashlib.sha256(fpath.read_bytes()).hexdigest()
-        except OSError:
-            continue
-        try:
-            hashes.update(_compute_test_ast_hashes(fpath, ws_root))
-        except SyntaxError:
-            continue
+    for root, dirs, files in os.walk(ws_root):
+        dirs[:] = sorted(d for d in dirs if d.casefold() not in _SNAPSHOT_IGNORED_DIRS)
+        root_path = Path(root)
+        for fname in sorted(files):
+            fpath = root_path / fname
+            if not fpath.is_file():
+                continue
+            rel = fpath.relative_to(ws_root).as_posix()
+            if not _is_test_target(rel):
+                continue
+            try:
+                hashes[f"sha256::{rel}"] = hashlib.sha256(fpath.read_bytes()).hexdigest()
+            except OSError:
+                continue
+            if fpath.suffix.lower() == ".py":
+                try:
+                    hashes.update(_compute_test_ast_hashes(fpath, ws_root))
+                except SyntaxError:
+                    continue
     return hashes
 
 
@@ -182,13 +201,21 @@ class TestIntegrityLockHook:
             )
 
         if _is_test_target(target):
-            locked_files = _snapshotted_test_files(ctx.pre_test_hashes)
-            if target in locked_files:
+            locked_files_cf = {f.casefold() for f in _snapshotted_test_files(ctx.pre_test_hashes)}
+            if target.casefold() in locked_files_cf:
                 return HookDecision(
                     allowed=False,
                     reason=(
-                        f"[HARNESS BLOCKED: TEST-INTEGRITY LOCK] Cannot modify pre-existing test/helper file "
+                        f"[HARNESS BLOCKED: TEST-INTEGRITY LOCK] Cannot modify pre-existing test/helper/config file "
                         f"'{target}'. Fix the implementation source code instead."
+                    ),
+                )
+            if is_pytest_control_file(target):
+                return HookDecision(
+                    allowed=False,
+                    reason=(
+                        f"[HARNESS BLOCKED: TEST-INTEGRITY LOCK] Cannot create or modify protected pytest "
+                        f"configuration/conftest file '{target}'. Fix the implementation source code instead."
                     ),
                 )
             if ctx.repair_mode:
@@ -204,7 +231,7 @@ class TestIntegrityLockHook:
         return HookDecision(allowed=True)
 
     def after_tool(self, ctx: HookContext, output: str) -> HookDecision:
-        if not ctx.pre_test_hashes:
+        if not ctx.pre_test_hashes and not ctx.repair_mode:
             return HookDecision(allowed=True)
         if ctx.tool_name not in MUTATING_TOOLS:
             return HookDecision(allowed=True)
@@ -216,10 +243,22 @@ class TestIntegrityLockHook:
                 return HookDecision(
                     allowed=False,
                     reason=(
-                        f"[HARNESS VIOLATION: TEST-INTEGRITY LOCK] Pre-existing test or helper '{key}' "
+                        f"[HARNESS VIOLATION: TEST-INTEGRITY LOCK] Pre-existing test, helper, or config '{key}' "
                         "was altered or removed."
                     ),
                 )
+        pre_files_cf = {f.casefold() for f in _snapshotted_test_files(ctx.pre_test_hashes)}
+        for key in post_hashes:
+            if key.startswith("sha256::"):
+                rel = key.split("::", 1)[1]
+                if is_pytest_control_file(rel) and rel.casefold() not in pre_files_cf:
+                    return HookDecision(
+                        allowed=False,
+                        reason=(
+                            f"[HARNESS VIOLATION: TEST-INTEGRITY LOCK] New protected pytest "
+                            f"configuration/conftest file '{rel}' was created."
+                        ),
+                    )
         return HookDecision(allowed=True)
 
 

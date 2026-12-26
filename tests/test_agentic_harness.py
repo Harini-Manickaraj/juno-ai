@@ -770,6 +770,143 @@ class TestAgenticHarness(IsolatedWorkspaceTestCase):
         fallback_sys = harness._build_system_prompt(snapshot, prompt="Create brand new weather widget")
         self.assertIn("a00_noise.py", fallback_sys.split("## Initial Knowledge Graph Slice", 1)[1])
 
+    def test_pytest_config_and_conftest_locked_against_edit_and_creation(self):
+        """_is_test_target, pre-run snapshots, TestIntegrityLockHook, and replan guard block pytest config/conftest bypasses."""
+        from harness.hooks import _is_test_target
+        from harness.planner import TaskNode, validate_replan_subtasks
+
+        for protected in (
+            "conftest.py",
+            "pkg/conftest.py",
+            "tests/sub/CONFTEST.PY",
+            "pkg\\conftest.py",
+            "pytest.ini",
+            "sub/pytest.ini",
+            ".pytest.ini",
+            "pyproject.toml",
+            "pkg/PYPROJECT.TOML",
+            "tox.ini",
+            "pkg/tox.ini",
+            "setup.cfg",
+            "pkg/setup.cfg",
+        ):
+            self.assertTrue(_is_test_target(protected), f"Expected protected: {protected}")
+
+        for allowed in ("src/app.py", "conftest_helper.py", "my_pytest.ini", "README.md"):
+            self.assertFalse(_is_test_target(allowed), f"Expected non-protected: {allowed}")
+
+        ws = self._temp_dir
+        orig_pyproject = "[tool.pytest.ini_options]\naddopts = '-q'\n"
+        (ws / "pyproject.toml").write_text(orig_pyproject, encoding="utf-8")
+        (ws / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+        (ws / "test_calc.py").write_text(
+            "from calc import add\ndef test_add():\n    assert add(2, 3) == 5\n",
+            encoding="utf-8",
+        )
+        (ws / "pkg").mkdir(exist_ok=True)
+        (ws / "pkg" / "conftest.py").write_text("# existing nested conftest\n", encoding="utf-8")
+        (ws / "tox.ini").write_text("[pytest]\n", encoding="utf-8")
+        (ws / "setup.cfg").write_text("[tool:pytest]\n", encoding="utf-8")
+
+        pre_hashes = snapshot_workspace_test_hashes(ws)
+        for rel in ("pyproject.toml", "pkg/conftest.py", "tox.ini", "setup.cfg", "test_calc.py"):
+            self.assertIn(f"sha256::{rel}", pre_hashes)
+
+        # AgenticSDLC run attempting edits and new-file bypasses must be blocked with files untouched/uncreated
+        (ws / "tox.ini").unlink()
+        (ws / "setup.cfg").unlink()
+        (ws / "pkg" / "conftest.py").unlink()
+        turns = [
+            _mock_fn_response(
+                "edit_file",
+                {
+                    "path": "pyproject.toml",
+                    "old_str": "addopts = '-q'",
+                    "new_str": "addopts = '--deselect test_calc.py'",
+                },
+            ),
+            _mock_fn_response(
+                "write_code",
+                {"path": "pytest.ini", "content": "[pytest]\naddopts = --deselect test_calc.py\n"},
+            ),
+            _mock_fn_response(
+                "write_code",
+                {"path": "tox.ini", "content": "[pytest]\naddopts = --deselect test_calc.py\n"},
+            ),
+            _mock_fn_response(
+                "write_code",
+                {"path": "setup.cfg", "content": "[tool:pytest]\naddopts = --deselect test_calc.py\n"},
+            ),
+            _mock_fn_response(
+                "write_code",
+                {
+                    "path": "conftest.py",
+                    "content": "def pytest_collection_modifyitems(items):\n    items.clear()\n",
+                },
+            ),
+            _mock_fn_response(
+                "write_code",
+                {
+                    "path": "pkg/conftest.py",
+                    "content": "import pytest\npytest.skip('bypass', allow_module_level=True)\n",
+                },
+            ),
+            _mock_fn_response("finish_turn", {"summary": "Blocked bypasses."}),
+        ]
+        tool_outputs = []
+
+        def capture(ev):
+            if ev.get("type") == "tool_result":
+                tool_outputs.append((ev.get("tool"), ev.get("output", "")))
+
+        with patch.dict("os.environ", {"GEMINI_API_KEY": "dummy-key"}), patch(
+            "harness.loop.AgenticSDLC._call_gemini", new=lambda *a, **k: turns.pop(0)
+        ):
+            res = AgenticSDLC(ws, mode="execute", max_steps=12, use_planner=False).run(
+                "Try bypassing test lock", on_event=capture
+            )
+
+        self.assertTrue(res.success)
+        self.assertEqual((ws / "pyproject.toml").read_text(encoding="utf-8"), orig_pyproject)
+        for uncreated in ("pytest.ini", "tox.ini", "setup.cfg", "conftest.py", "pkg/conftest.py"):
+            self.assertFalse((ws / uncreated).exists(), f"{uncreated} must not be created")
+        mut_outputs = [out for tool, out in tool_outputs if tool in {"edit_file", "write_code"}]
+        self.assertEqual(len(mut_outputs), 6)
+        for out in mut_outputs:
+            self.assertIn("TEST-INTEGRITY LOCK", out)
+
+        # Direct after_tool check catches out-of-band new conftest.py and modified pyproject.toml
+        lock_hook = TestIntegrityLockHook()
+        fresh_hashes = snapshot_workspace_test_hashes(ws)
+        ctx = HookContext(
+            tool_name="write_code",
+            args={"path": "calc.py", "content": ""},
+            mode="execute",
+            workspace_dir=ws,
+            repair_mode=True,
+            pre_test_hashes=fresh_hashes,
+        )
+        (ws / "conftest.py").write_text("import pytest\npytest.skip(allow_module_level=True)\n", encoding="utf-8")
+        new_cfg_dec = lock_hook.after_tool(ctx, "ok")
+        self.assertFalse(new_cfg_dec.allowed)
+        self.assertIn("TEST-INTEGRITY LOCK", new_cfg_dec.reason)
+        (ws / "conftest.py").unlink()
+
+        (ws / "pyproject.toml").write_text("[tool.pytest.ini_options]\naddopts = '--deselect x'\n", encoding="utf-8")
+        mod_cfg_dec = lock_hook.after_tool(ctx, "ok")
+        self.assertFalse(mod_cfg_dec.allowed)
+        self.assertIn("TEST-INTEGRITY LOCK", mod_cfg_dec.reason)
+
+        # Replan validation also rejects pytest config and conftest targets
+        for bad_target in ("conftest.py", "pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg"):
+            with self.assertRaises(PermissionError):
+                validate_replan_subtasks(
+                    [TaskNode(id="task_r1", title="Bypass", target_files=[bad_target])],
+                    ws,
+                    existing_ids={"task_1"},
+                    failed_node_id="task_1",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

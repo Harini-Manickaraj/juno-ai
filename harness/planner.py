@@ -12,7 +12,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Set
 
 from harness.hooks import HookContext, TestIntegrityLockHook
 from tooling.knowledge_graph import _is_test_filename, _normalize_rel_path
-from tooling.sandbox import _is_env_name, get_workspace_dir
+from tooling.sandbox import _is_env_name, get_workspace_dir, is_pytest_control_file
 from tooling.test_runner import detect_test_runner
 
 TASK_GRAPH_REL_PATH = ".juno/task_graph.json"
@@ -143,9 +143,9 @@ def validate_replan_subtasks(
                     f"[REPLAN BLOCKED] Subtask '{node.id}' cannot target protected path '{raw_target}'."
                 )
 
-            if _is_test_filename(norm_rel):
+            if _is_test_filename(norm_rel) or is_pytest_control_file(norm_rel):
                 raise PermissionError(
-                    f"[REPLAN BLOCKED: TEST-INTEGRITY LOCK] Subtask '{node.id}' cannot modify test file '{raw_target}'."
+                    f"[REPLAN BLOCKED: TEST-INTEGRITY LOCK] Subtask '{node.id}' cannot modify test/config file '{raw_target}'."
                 )
 
             hook_dec = lock_hook.before_tool(

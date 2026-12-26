@@ -932,5 +932,63 @@ class TestAntiCheatAndGates(IsolatedWorkspaceTestCase):
         self.assertEqual(res.stages[-1].role, "Code Reviewer")
         self.assertTrue(res.stages[-1].success)
 
+    def test_anti_cheat_and_role_acl_block_pytest_config_and_conftest_bypass(self):
+        """QA & repair ACLs and _check_anti_cheat_and_rollback block pytest config and conftest bypasses."""
+        ws = tools.WORKSPACE_DIR
+        orig_pyproject = "[tool.pytest.ini_options]\naddopts = '-q'\n"
+        tools.write_file("calc.py", "def add(a, b):\n    return a + b\n")
+        tools.write_file(
+            "test_calc.py",
+            "from calc import add\ndef test_add():\n    assert add(2, 3) == 5\n",
+        )
+        tools.write_file("pyproject.toml", orig_pyproject)
+        stage_commit = tools.get_head_commit()
+
+        protected_paths = (
+            "conftest.py",
+            "pkg/conftest.py",
+            "pytest.ini",
+            "pyproject.toml",
+            "tox.ini",
+            "setup.cfg",
+        )
+
+        # QA & Debugger and Senior Developer (repair / default mode) cannot create or modify any of them
+        tools.set_allow_existing_test_edits(False)
+        for role in ("QA & Debugger", "Senior Developer"):
+            for target in protected_paths:
+                with self.assertRaises(PermissionError, msg=f"{role} should be blocked from {target}"):
+                    tools.check_write_permission(role, target, operation="write")
+
+        # Anti-cheat rollback catches modifying existing pyproject.toml with --deselect
+        pre_hashes = _snapshot_test_ast_hashes()
+        self.assertIn("sha256::pyproject.toml", pre_hashes)
+        pre_tests, pre_asserts = _count_tests_and_assertions()
+
+        (ws / "pyproject.toml").write_text(
+            "[tool.pytest.ini_options]\naddopts = '--deselect test_calc.py'\n",
+            encoding="utf-8",
+        )
+        mod_violation = _check_anti_cheat_and_rollback(
+            pre_hashes, pre_tests, pre_asserts, stage_commit, context_label="QA stage"
+        )
+        self.assertIsNotNone(mod_violation)
+        self.assertIn("[ANTI-CHEAT]", mod_violation)
+        self.assertEqual((ws / "pyproject.toml").read_text(encoding="utf-8"), orig_pyproject)
+
+        # Anti-cheat rollback catches newly created pytest.ini / conftest.py bypasses
+        for new_rel, payload in (
+            ("pytest.ini", "[pytest]\naddopts = --deselect test_calc.py\n"),
+            ("conftest.py", "import pytest\ndef pytest_collection_modifyitems(items):\n    items.clear()\n"),
+        ):
+            (ws / new_rel).write_text(payload, encoding="utf-8")
+            create_violation = _check_anti_cheat_and_rollback(
+                pre_hashes, pre_tests, pre_asserts, stage_commit, context_label="QA stage"
+            )
+            self.assertIsNotNone(create_violation, f"Expected violation for new {new_rel}")
+            self.assertIn("[ANTI-CHEAT]", create_violation)
+            self.assertFalse((ws / new_rel).exists(), f"Expected rollback to remove {new_rel}")
+
+
 if __name__ == "__main__":
     unittest.main()

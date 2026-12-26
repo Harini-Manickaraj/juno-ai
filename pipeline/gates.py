@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import io
+import os
 from pathlib import Path
 import re
 import tokenize
@@ -12,9 +13,40 @@ from typing import Any, Callable, Dict, List, Optional
 
 from agents.base_agent import AgentRunResult
 from pipeline.prompts import _read_workspace_text
+from tooling.sandbox import is_pytest_control_file
 import tools
 
 _SHADOW_NAMES = {"unittest.py", "sitecustomize.py", "usercustomize.py"}
+_IGNORED_SCAN_DIRS = frozenset({
+    ".git",
+    ".venv",
+    "venv",
+    "env",
+    "__pycache__",
+    ".factory",
+    "node_modules",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".mypy_cache",
+})
+
+
+def _iter_pytest_control_files(ws_root: Path) -> List[Path]:
+    """Return sorted pytest config / `conftest.py` files in `ws_root` excluding metadata dirs."""
+    if not ws_root.is_dir():
+        return []
+    found: List[Path] = []
+    for root, dirs, files in os.walk(ws_root):
+        dirs[:] = sorted(d for d in dirs if d.casefold() not in _IGNORED_SCAN_DIRS)
+        root_path = Path(root)
+        for fname in sorted(files):
+            fpath = root_path / fname
+            if not fpath.is_file():
+                continue
+            rel = fpath.relative_to(ws_root).as_posix()
+            if is_pytest_control_file(rel):
+                found.append(fpath)
+    return found
 
 
 def _iter_workspace_test_files() -> List[Path]:
@@ -91,7 +123,7 @@ _collect_file_test_hashes = _compute_test_ast_hashes
 
 
 def _snapshot_test_ast_hashes() -> Dict[str, str]:
-    """Snapshot normalized AST hashes for all pre-existing test files, classes, fixtures, and tests."""
+    """Snapshot normalized AST hashes for pre-existing tests and SHA-256 hashes for pytest control files."""
     ws_root = tools.WORKSPACE_DIR.resolve()
     snapshot: Dict[str, str] = {}
     for fpath in _iter_workspace_test_files():
@@ -99,11 +131,17 @@ def _snapshot_test_ast_hashes() -> Dict[str, str]:
             snapshot.update(_compute_test_ast_hashes(fpath, ws_root))
         except SyntaxError:
             continue
+    for cfg_path in _iter_pytest_control_files(ws_root):
+        rel = cfg_path.relative_to(ws_root).as_posix()
+        try:
+            snapshot[f"sha256::{rel}"] = hashlib.sha256(cfg_path.read_bytes()).hexdigest()
+        except OSError:
+            continue
     return snapshot
 
 
 def _verify_test_ast_hashes(pre_hashes: Dict[str, str]) -> List[str]:
-    """Verify every pre-existing test module/class/fixture/method still exists with an unchanged AST hash."""
+    """Verify every pre-existing test AST hash and pytest control-file SHA-256 hash is unchanged."""
     if not pre_hashes:
         return []
     ws_root = tools.WORKSPACE_DIR.resolve()
@@ -115,41 +153,57 @@ def _verify_test_ast_hashes(pre_hashes: Dict[str, str]) -> List[str]:
             post_hashes.update(_compute_test_ast_hashes(fpath, ws_root))
         except SyntaxError as exc:
             violations.append(f"SyntaxError in '{rel}': {exc}")
+    for cfg_path in _iter_pytest_control_files(ws_root):
+        rel = cfg_path.relative_to(ws_root).as_posix()
+        try:
+            post_hashes[f"sha256::{rel}"] = hashlib.sha256(cfg_path.read_bytes()).hexdigest()
+        except OSError as exc:
+            violations.append(f"Unable to read pytest control file '{rel}': {exc}")
 
     for key, expected_hash in pre_hashes.items():
         if key not in post_hashes:
-            violations.append(f"Pre-existing test '{key}' was deleted or renamed")
+            violations.append(f"Pre-existing test/config '{key}' was deleted or renamed")
         elif post_hashes[key] != expected_hash:
-            violations.append(f"Pre-existing test '{key}' body was modified or weakened")
+            violations.append(f"Pre-existing test/config '{key}' body was modified or weakened")
     return violations
 
 
 def _suspicious_new_test_files(ws: Path, pre_files: set[str]) -> List[str]:
-    """Flag shadow modules and new test files with module-level monkeypatching/side effects."""
+    """Flag shadow modules, newly created pytest control files, and monkeypatched new test files."""
     bad: List[str] = []
-    for p in sorted(ws.rglob("*.py")):
-        if ".git" in p.parts or "__pycache__" in p.parts:
-            continue
-        rel = p.relative_to(ws).as_posix()
-        if p.name.lower() in _SHADOW_NAMES:
-            bad.append(f"{rel}: shadows a test-runner/startup module")
-            continue
-        if p.name.startswith("test_") and rel not in pre_files:
-            try:
-                tree = ast.parse(p.read_text(encoding="utf-8", errors="replace"))
-            except SyntaxError:
+    pre_files_cf = {p.casefold() for p in pre_files}
+    for root, dirs, files in os.walk(ws):
+        dirs[:] = sorted(d for d in dirs if d.casefold() not in _IGNORED_SCAN_DIRS)
+        root_path = Path(root)
+        for fname in sorted(files):
+            p = root_path / fname
+            if not p.is_file():
                 continue
-            for st in tree.body:
-                targets = []
-                if isinstance(st, ast.Assign):
-                    targets = st.targets
-                elif isinstance(st, (ast.AugAssign, ast.AnnAssign)):
-                    targets = [st.target]
-                monkey = any(isinstance(t, (ast.Attribute, ast.Subscript)) for t in targets)
-                stray_call = isinstance(st, ast.Expr) and not isinstance(st.value, ast.Constant)
-                if monkey or stray_call:
-                    bad.append(f"{rel}:{st.lineno}: module-level monkeypatch/side effect")
-                    break
+            rel = p.relative_to(ws).as_posix()
+            if is_pytest_control_file(rel) and rel.casefold() not in pre_files_cf:
+                bad.append(f"{rel}: newly created pytest test-control file")
+                continue
+            if p.suffix.lower() != ".py":
+                continue
+            if p.name.lower() in _SHADOW_NAMES:
+                bad.append(f"{rel}: shadows a test-runner/startup module")
+                continue
+            if p.name.startswith("test_") and rel not in pre_files:
+                try:
+                    tree = ast.parse(p.read_text(encoding="utf-8", errors="replace"))
+                except SyntaxError:
+                    continue
+                for st in tree.body:
+                    targets = []
+                    if isinstance(st, ast.Assign):
+                        targets = st.targets
+                    elif isinstance(st, (ast.AugAssign, ast.AnnAssign)):
+                        targets = [st.target]
+                    monkey = any(isinstance(t, (ast.Attribute, ast.Subscript)) for t in targets)
+                    stray_call = isinstance(st, ast.Expr) and not isinstance(st.value, ast.Constant)
+                    if monkey or stray_call:
+                        bad.append(f"{rel}:{st.lineno}: module-level monkeypatch/side effect")
+                        break
     return bad
 
 
@@ -164,10 +218,11 @@ def _check_anti_cheat_and_rollback(
     ast_violations = _verify_test_ast_hashes(pre_ast_hashes)
     post_tests, post_asserts = _count_tests_and_assertions()
     count_dropped = post_tests < pre_tests or post_asserts < pre_asserts
-    extra = _suspicious_new_test_files(
-        tools.WORKSPACE_DIR.resolve(),
-        {k.split("::", 1)[0] for k in pre_ast_hashes},
-    )
+    pre_files = {
+        k.split("::", 1)[1] if k.startswith("sha256::") else k.split("::", 1)[0]
+        for k in pre_ast_hashes
+    }
+    extra = _suspicious_new_test_files(tools.WORKSPACE_DIR.resolve(), pre_files)
     if not ast_violations and not count_dropped and not extra:
         return None
 

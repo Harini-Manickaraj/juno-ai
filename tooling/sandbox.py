@@ -321,6 +321,27 @@ def _normalize_workspace_rel_path(file_path: str) -> str:
     return Path(*norm_parts).as_posix()
 
 
+PYTEST_CONTROL_FILENAMES = frozenset({
+    "conftest.py",
+    "pytest.ini",
+    ".pytest.ini",
+    "pyproject.toml",
+    "tox.ini",
+    "setup.cfg",
+})
+
+
+def is_pytest_control_file(rel_posix: str) -> bool:
+    """Return True for `conftest.py` or pytest config files at any directory depth."""
+    if not rel_posix:
+        return False
+    cleaned = str(rel_posix).strip().replace("\\", "/").rstrip("/")
+    if not cleaned:
+        return False
+    basename = cleaned.rsplit("/", 1)[-1].rstrip(". ").casefold()
+    return basename in PYTEST_CONTROL_FILENAMES
+
+
 def check_write_permission(role: str, file_path: str, operation: str = "write") -> None:
     """Raise PermissionError with a [PERMISSION DENIED] message if `role` cannot
     write/edit/delete `file_path`.
@@ -342,6 +363,11 @@ def check_write_permission(role: str, file_path: str, operation: str = "write") 
             raise PermissionError(
                 f"[PERMISSION DENIED] Role '{role}' cannot write to '.factory/' paths."
             )
+        if is_pytest_control_file(norm_rel) and not _get_allow_existing_test_edits():
+            raise PermissionError(
+                f"[PERMISSION DENIED] Role '{role}' cannot create or modify protected test-control file "
+                f"'{file_path}'."
+            )
         if cf_name.startswith("test_") and not _get_allow_existing_test_edits():
             norm_target = get_workspace_dir().resolve() / norm_rel
             if resolved.exists() or norm_target.exists():
@@ -353,10 +379,10 @@ def check_write_permission(role: str, file_path: str, operation: str = "write") 
 
     # --- QA & Debugger: special logic ---
     if role == "QA & Debugger":
-        # Never allow creating, modifying, overwriting, or deleting test_* files
-        if cf_name.startswith("test_"):
+        # Never allow creating, modifying, overwriting, or deleting test_* or pytest control files
+        if cf_name.startswith("test_") or is_pytest_control_file(norm_rel):
             raise PermissionError(
-                f"[PERMISSION DENIED] Role '{role}' cannot modify, create, or delete test file "
+                f"[PERMISSION DENIED] Role '{role}' cannot modify, create, or delete test/config file "
                 f"'{file_path}'. Fix the bug in the implementation source file or write "
                 "'.factory/04_qa_report.md' so the Stage 4 Developer repair pass can resolve it."
             )
