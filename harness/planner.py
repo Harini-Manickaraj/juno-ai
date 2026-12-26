@@ -13,11 +13,14 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Set
 from harness.hooks import HookContext, TestIntegrityLockHook
 from tooling.knowledge_graph import _is_test_filename, _normalize_rel_path
 from tooling.sandbox import _is_env_name, get_workspace_dir
+from tooling.test_runner import detect_test_runner
 
 TASK_GRAPH_REL_PATH = ".juno/task_graph.json"
 VALID_TASK_STATUSES = frozenset({"pending", "in_progress", "completed", "failed", "skipped"})
 _FILE_REF_RE = re.compile(r"\b([a-zA-Z0-9_./-]+\.(?:py|md|html|css|js|json|txt|yml|yaml))\b")
-_NUMBERED_OR_BULLET_LINE_RE = re.compile(r"^\s*(?:\d+[.)]|[-*+]\s*(?:\[[ xX]\])?)\s+(.+)$")
+_NUMBERED_OR_BULLET_LINE_RE = re.compile(r"^([ \t]*)(?:\d+[.)]|[-*+]\s*(?:\[[ xX]\])?)\s+(.+)$")
+_MARKDOWN_HR_RE = re.compile(r"^(?:[-*_]\s*){3,}$")
+_CODE_FENCE_RE = re.compile(r"^\s*(?:```|~~~)")
 
 
 @dataclass
@@ -642,14 +645,52 @@ def _extract_file_targets(text: str) -> List[str]:
 
 
 def _extract_list_items(text: str) -> List[str]:
-    items: List[str] = []
+    """Extract only top-level bullet/numbered items, folding indented sub-bullets into parent text."""
+    lines: List[tuple[int, str, Optional[str]]] = []
+    in_fence = False
+    list_indents: List[int] = []
+
     for raw_line in (text or "").splitlines():
-        line = raw_line.strip()
-        if not line:
+        if _CODE_FENCE_RE.match(raw_line):
+            in_fence = not in_fence
             continue
-        match = _NUMBERED_OR_BULLET_LINE_RE.match(line)
+        if in_fence:
+            continue
+        expanded = raw_line.expandtabs(4).rstrip()
+        stripped = expanded.strip()
+        if not stripped or _MARKDOWN_HR_RE.match(stripped):
+            lines.append((-1, "", None))
+            continue
+        indent = len(expanded) - len(expanded.lstrip(" "))
+        match = _NUMBERED_OR_BULLET_LINE_RE.match(expanded)
         if match:
-            items.append(match.group(1).strip())
+            body = match.group(2).strip()
+            if body:
+                list_indents.append(indent)
+                lines.append((indent, expanded, body))
+                continue
+        lines.append((indent, expanded, None))
+
+    if not list_indents:
+        return []
+
+    base_indent = min(list_indents)
+    items: List[str] = []
+    active = False
+    for indent, expanded, body in lines:
+        if indent < 0:
+            continue
+        if body is not None:
+            if indent <= base_indent:
+                items.append(body)
+                active = True
+            elif active:
+                sub_line = expanded[base_indent:].rstrip()
+                items[-1] = f"{items[-1]}\n{sub_line}"
+        elif active and indent > base_indent and not expanded.lstrip().startswith("#"):
+            items[-1] = f"{items[-1]}\n{expanded[base_indent:].rstrip()}"
+        else:
+            active = False
     return items
 
 
@@ -658,7 +699,7 @@ def _split_prompt_steps(prompt: str) -> List[str]:
     if list_items:
         return list_items
 
-    # Split multi-clause semicolons or "then" chains.
+    # Split multi-clause semicolons or explicit "then" chains.
     clauses = [
         part.strip(" .")
         for part in re.split(r";|\band then\b|\bthen\b", (prompt or "").strip(), flags=re.IGNORECASE)
@@ -667,16 +708,19 @@ def _split_prompt_steps(prompt: str) -> List[str]:
     if len(clauses) >= 2:
         return clauses
 
-    sentences = [
-        s.strip()
-        for s in re.split(r"(?:(?<!\d)\.(?!\w)|[!?])\s+", (prompt or "").strip())
-        if s.strip()
-    ]
-    if len(sentences) >= 2:
-        return sentences
-
+    # Keep single-goal prose prompts intact rather than splitting on plain periods.
     cleaned = (prompt or "").strip()
     return [cleaned] if cleaned else []
+
+
+def _format_verification_cmd(runner: str, test_targets: List[str]) -> str:
+    if runner == "pytest":
+        return f"pytest -q {' '.join(test_targets)}" if test_targets else "pytest -q"
+    return (
+        f"python -m unittest -v {' '.join(test_targets)}"
+        if test_targets
+        else "python -m unittest discover -v"
+    )
 
 
 def is_complex_request(prompt: str, plan_text: str = "") -> bool:
@@ -710,22 +754,32 @@ def build_task_graph_for_prompt(
 ) -> TaskGraph:
     """Decompose a prompt (or `plan.md`) into a validated dependency DAG `TaskGraph`."""
     ws = Path(workspace_dir).expanduser().resolve()
-    raw_steps = _split_prompt_steps(plan_text) if len(_split_prompt_steps(plan_text)) >= 2 else _split_prompt_steps(prompt)
-    if not raw_steps:
-        raw_steps = [prompt.strip() or "Complete workspace task"]
+    runner = detect_test_runner(ws)
+    plan_steps = _split_prompt_steps(plan_text)
+    raw_steps = plan_steps if len(plan_steps) >= 2 else _split_prompt_steps(prompt)
+
+    deduped_steps: List[str] = []
+    seen_steps: Set[str] = set()
+    for step in raw_steps:
+        key = " ".join(step.lower().split())
+        if key and key not in seen_steps:
+            seen_steps.add(key)
+            deduped_steps.append(step)
+    raw_steps = deduped_steps or [prompt.strip() or "Complete workspace task"]
 
     nodes: List[TaskNode] = []
     prev_id: Optional[str] = None
     for idx, step_text in enumerate(raw_steps, start=1):
         node_id = f"task_{idx}"
-        title = step_text if len(step_text) <= 72 else step_text[:69].rstrip() + "..."
+        headline = step_text.splitlines()[0].strip() or step_text.strip()
+        title = headline if len(headline) <= 72 else headline[:69].rstrip() + "..."
         targets = _extract_file_targets(step_text)
-        has_test_target = any(Path(t).name.startswith("test_") for t in targets)
-        verify_cmd = (
-            f"python -m unittest -v {' '.join(t for t in targets if Path(t).name.startswith('test_'))}"
-            if has_test_target
-            else ""
-        )
+        test_targets = [
+            t
+            for t in targets
+            if t.endswith(".py") and _is_test_filename(t)
+        ]
+        verify_cmd = _format_verification_cmd(runner, test_targets) if test_targets else ""
         nodes.append(
             TaskNode(
                 id=node_id,
@@ -747,7 +801,7 @@ def build_task_graph_for_prompt(
                 description="Verify all implemented modules and unit tests pass together.",
                 target_files=all_targets,
                 depends_on=[nodes[-1].id],
-                verification_cmd="python -m unittest discover -v",
+                verification_cmd=_format_verification_cmd(runner, []),
             )
         )
 

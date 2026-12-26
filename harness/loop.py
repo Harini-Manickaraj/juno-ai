@@ -9,7 +9,6 @@ from pathlib import Path
 import re
 import shlex
 import subprocess
-import sys
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
@@ -49,12 +48,17 @@ from tooling.git_export import checkpoint_workspace, get_head_commit
 from tooling.knowledge_graph import CodeKnowledgeGraph, _normalize_rel_path
 from tooling.sandbox import (
     _is_env_name,
-    _make_safe_env,
     get_command_timeout,
     get_gemini_api_key,
     get_workspace_dir,
 )
-from tooling.test_runner import parse_pytest_output, run_workspace_tests
+from tooling.test_runner import (
+    _make_runner_env,
+    _resolve_pytest_python_and_env,
+    parse_pytest_output,
+    resolve_workspace_python,
+    run_workspace_tests,
+)
 from tooling.vector_store import CodeVectorStore
 
 ALLOWED_ARTIFACT_NAMES = {
@@ -345,6 +349,8 @@ class AgenticSDLC:
         self._finished: bool = False
         self._finish_summary: str = ""
         self._finish_status: str = "completed"
+        self._awaiting_auto_execution: bool = False
+        self._auto_exec_finish_deferrals: int = 0
         self._last_model_used: Optional[str] = None
         self._events: List[Dict[str, Any]] = []
         self._input_tokens: int = 0
@@ -706,7 +712,15 @@ class AgenticSDLC:
                             else:
                                 reason = "auto_no_approval"
                                 self.execution_authorization = "no_approval"
+                                self._awaiting_auto_execution = True
+                                self._auto_exec_finish_deferrals = 0
                             self._transition_mode("execute", reason=reason, on_event=on_event)
+                            if reason == "auto_no_approval":
+                                return (
+                                    f"Successfully wrote artifact '{canonical_rel}' ({len(content)} chars). "
+                                    "Mode transitioned to execute (auto_no_approval); continue immediately "
+                                    "with code edits and tests before calling finish_turn."
+                                )
                     return f"Successfully wrote artifact '{canonical_rel}' ({len(content)} chars)."
                 except Exception as exc:
                     return f"Error writing artifact '{canonical_rel}': {exc}"
@@ -756,6 +770,7 @@ class AgenticSDLC:
                         self._fully_read_files.add(norm_rel)
                     elif len(updated) > 6000:
                         self._fully_read_files.discard(norm_rel)
+                    self._awaiting_auto_execution = False
                     return f"Successfully edited code file '{norm_rel}' ({len(old_str)} -> {len(new_str)} chars)."
                 except Exception as exc:
                     return f"Error editing code file '{norm_rel}': {exc}"
@@ -787,6 +802,7 @@ class AgenticSDLC:
                         self._fully_read_files.add(norm_rel)
                     else:
                         self._fully_read_files.discard(norm_rel)
+                    self._awaiting_auto_execution = False
                     return f"Successfully wrote code file '{norm_rel}' ({len(content)} chars)."
                 except Exception as exc:
                     return f"Error writing code file '{norm_rel}': {exc}"
@@ -803,6 +819,7 @@ class AgenticSDLC:
                     full=full,
                     timeout_sec=get_command_timeout(60),
                 )
+                self._awaiting_auto_execution = False
                 passed = bool(result["ok"])
                 output = str(result["output"])
                 AgenticStateStore(ws_root).update(
@@ -862,6 +879,7 @@ class AgenticSDLC:
                     on_event=on_event,
                 )
                 self._subagent_traces.append(sub_res.to_trace_dict())
+                self._awaiting_auto_execution = False
                 for fpath in sub_res.files_written:
                     if fpath not in self.changed_files:
                         self.changed_files.append(fpath)
@@ -884,6 +902,19 @@ class AgenticSDLC:
         def finish_turn(summary: str, status: str = "completed") -> str:
             """Finish the current agentic turn with a concise summary."""
             def _run() -> str:
+                if (
+                    not self.plan_only
+                    and self._awaiting_auto_execution
+                    and self._auto_exec_finish_deferrals < 1
+                    and status != "failed"
+                ):
+                    self._auto_exec_finish_deferrals += 1
+                    return (
+                        "[AUTO LOOP] Mode transitioned from plan to execute (auto_no_approval). "
+                        "Do not finish right after writing plan.md; proceed to implement the fix "
+                        "and run verification tests before calling finish_turn."
+                    )
+                self._awaiting_auto_execution = False
                 self._finished = True
                 self._finish_summary = summary.strip() or "Turn completed."
                 if self.plan_only:
@@ -936,8 +967,25 @@ class AgenticSDLC:
         parts = shlex.split(cleaned, posix=True)
         if not parts:
             return True, ""
-        if parts[0].lower() in {"python", "python3"}:
-            parts[0] = sys.executable
+
+        py_exe, venv_dir = resolve_workspace_python(self.workspace_dir)
+        run_env = _make_runner_env(venv_dir)
+        is_pytest_cmd = (
+            parts[0].lower() in {"pytest", "pytest.exe"}
+            or (len(parts) >= 3 and parts[1] == "-m" and parts[2] == "pytest")
+            or "pytest" in parts
+        )
+        if is_pytest_cmd:
+            resolved_py, resolved_env = _resolve_pytest_python_and_env(py_exe, run_env)
+            if resolved_py is None:
+                return False, "Verification error: pytest is not installed in the active Python environment."
+            run_env = resolved_env
+            if parts[0].lower() in {"pytest", "pytest.exe"}:
+                parts = [resolved_py, "-m", "pytest", *parts[1:]]
+            elif parts[0].lower() in {"python", "python3"}:
+                parts[0] = resolved_py
+        elif parts[0].lower() in {"python", "python3"}:
+            parts[0] = py_exe
 
         timeout_sec = get_command_timeout(60)
         try:
@@ -948,7 +996,7 @@ class AgenticSDLC:
                 capture_output=True,
                 text=True,
                 timeout=timeout_sec,
-                env=_make_safe_env(),
+                env=run_env,
             )
             output = f"Exit Code: {res.returncode}\n"
             if res.stdout:
@@ -960,10 +1008,10 @@ class AgenticSDLC:
         except Exception as exc:
             return False, f"Verification error: {exc}"
 
+        if is_pytest_cmd:
+            return bool(parse_pytest_output(output, exit_code=res.returncode)["ok"]), output.strip()
         if "unittest" in parts:
             return _unittest_passed(output), output.strip()
-        if "pytest" in parts:
-            return bool(parse_pytest_output(output, exit_code=res.returncode)["ok"]), output.strip()
         return res.returncode == 0, output.strip()
 
     def _checkpoint_task(self, node: TaskNode) -> Optional[str]:
@@ -987,6 +1035,8 @@ class AgenticSDLC:
         self._finished = False
         self._finish_summary = ""
         self._finish_status = "completed"
+        self._awaiting_auto_execution = False
+        self._auto_exec_finish_deferrals = 0
         steps_used = 0
         total_tokens = 0
         final_summary = ""
@@ -1036,6 +1086,27 @@ class AgenticSDLC:
             ]
 
             if not fn_calls:
+                if (
+                    not self.plan_only
+                    and self._awaiting_auto_execution
+                    and self._auto_exec_finish_deferrals < 1
+                ):
+                    self._auto_exec_finish_deferrals += 1
+                    contents.append(
+                        types.Content(
+                            role="user",
+                            parts=[
+                                types.Part.from_text(
+                                    text=(
+                                        "[AUTO LOOP] Mode transitioned from plan to execute (auto_no_approval). "
+                                        "Continue straight into execution: edit the relevant files and run tests "
+                                        "before finishing."
+                                    )
+                                )
+                            ],
+                        )
+                    )
+                    continue
                 text_parts = [
                     p.text for p in (candidate.content.parts or []) if getattr(p, "text", None)
                 ]
@@ -1389,6 +1460,8 @@ class AgenticSDLC:
         self._finished = False
         self._finish_summary = ""
         self._finish_status = "completed"
+        self._awaiting_auto_execution = False
+        self._auto_exec_finish_deferrals = 0
         self._consecutive_test_failures = 0
         self.changed_files = []
         self.last_impacted_tests = []

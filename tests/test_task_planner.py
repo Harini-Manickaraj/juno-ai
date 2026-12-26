@@ -12,7 +12,14 @@ from fastapi.testclient import TestClient
 
 from agents.base_agent import MODEL_CHAIN, SpecializedAgent
 from harness.loop import AgenticSDLC
-from harness.planner import TASK_GRAPH_REL_PATH, TaskGraph, TaskNode
+from harness.planner import (
+    TASK_GRAPH_REL_PATH,
+    TaskGraph,
+    TaskNode,
+    _extract_list_items,
+    build_task_graph_for_prompt,
+    is_complex_request,
+)
 from tests._helpers import IsolatedWorkspaceTestCase, _mock_fn_response, _mock_text_response
 from tooling.git_export import get_head_commit
 import web_server
@@ -585,6 +592,204 @@ class TestTaskPlannerAndBackoff(IsolatedWorkspaceTestCase):
         loaded = TaskGraph.load(self._temp_dir)
         self.assertEqual(loaded.get_node("task_2").depends_on, ["task_1"])
         self.assertTrue(loaded.is_complete())
+
+    def test_build_task_graph_uses_pytest_or_unittest_verification_cmd(self):
+        """build_task_graph_for_prompt emits pytest -q commands for pytest repos and unittest for unittest repos."""
+        ws = self._temp_dir
+
+        # Unittest repo (no pytest config): preserve exact legacy verification_cmd strings
+        ut_with_test = build_task_graph_for_prompt(
+            "1. Implement calc.py\n2. Verify test_calc.py\n",
+            ws,
+        )
+        self.assertEqual(ut_with_test.get_node("task_2").verification_cmd, "python -m unittest -v test_calc.py")
+
+        ut_no_test = build_task_graph_for_prompt(
+            "1. Update module_a.py\n2. Update module_b.py\n",
+            ws,
+        )
+        self.assertEqual(ut_no_test.get_node("task_3").verification_cmd, "python -m unittest discover -v")
+
+        # Pytest repo (Flask-style pyproject.toml)
+        (ws / "pyproject.toml").write_text("[tool.pytest.ini_options]\ntestpaths = ['tests']\n", encoding="utf-8")
+        pt_with_test = build_task_graph_for_prompt(
+            "1. Fix src/flask/sessions.py\n2. Verify tests/test_session_interface.py and auth_test.py\n",
+            ws,
+        )
+        self.assertEqual(
+            pt_with_test.get_node("task_2").verification_cmd,
+            "pytest -q tests/test_session_interface.py auth_test.py",
+        )
+
+        pt_no_test = build_task_graph_for_prompt(
+            "1. Update src/flask/app.py\n2. Update src/flask/cli.py\n",
+            ws,
+        )
+        self.assertEqual(pt_no_test.get_node("task_3").verification_cmd, "pytest -q")
+
+    def test_plan_md_folds_indented_sub_bullets_and_no_period_splitting(self):
+        """Only top-level plan items spawn TaskNodes; indented sub-bullets fold and plain periods do not split."""
+        ws = self._temp_dir
+        (ws / "pyproject.toml").write_text("[tool.pytest.ini_options]\n", encoding="utf-8")
+
+        plan_md = (
+            "# Implementation Plan\n\n"
+            "## Steps\n"
+            "1. Fix `src/flask/sessions.py`\n"
+            "   - Reverse `SECRET_KEY_FALLBACKS` before passing to serializer\n"
+            "     - Keep active `app.secret_key` at the end\n"
+            "   - [ ] Check `tests/test_session_interface.py`\n"
+            "```markdown\n"
+            "- Not a task inside code fence\n"
+            "```\n"
+            "2. Confirm `src/flask/app.py` stays intact\n"
+            "   - Preserve existing config defaults\n"
+            "2. Confirm `src/flask/app.py` stays intact\n"
+            "   - Preserve existing config defaults\n"
+        )
+        graph = build_task_graph_for_prompt("Fix secret key rotation", ws, plan_text=plan_md)
+        self.assertEqual(len(graph.nodes), 2)
+        t1 = graph.get_node("task_1")
+        self.assertEqual(t1.title, "Fix `src/flask/sessions.py`")
+        self.assertIn("Reverse `SECRET_KEY_FALLBACKS`", t1.description)
+        self.assertIn("Keep active `app.secret_key` at the end", t1.description)
+        self.assertNotIn("Not a task inside code fence", t1.description)
+        self.assertIn("src/flask/sessions.py", t1.target_files)
+        self.assertIn("tests/test_session_interface.py", t1.target_files)
+        self.assertEqual(t1.verification_cmd, "pytest -q tests/test_session_interface.py")
+
+        t2 = graph.get_node("task_2")
+        self.assertIn("Preserve existing config defaults", t2.description)
+        self.assertEqual(t2.depends_on, ["task_1"])
+
+        # Single top-level item with sub-bullets must NOT look complex
+        single_item_plan = "1. Fix sessions.py\n   - Sub-step A\n   - Sub-step B\n"
+        self.assertEqual(len(_extract_list_items(single_item_plan)), 1)
+        self.assertFalse(is_complex_request("Fix sessions.py", single_item_plan))
+
+        # Single-goal prompt with plain periods must stay 1 TaskNode (no duplicate nodes)
+        prose_prompt = (
+            "Fix a bug in Flask's SERVER_NAME parsing. "
+            "Inspect src/flask/app.py and run pytest to verify no regressions."
+        )
+        prose_graph = build_task_graph_for_prompt(prose_prompt, ws)
+        self.assertEqual(len(prose_graph.nodes), 1)
+        self.assertEqual(prose_graph.get_node("task_1").description, prose_prompt)
+
+    def test_pytest_task_verification_cmd_uses_workspace_venv_and_parser(self):
+        """AgenticSDLC._run_verification_cmd supports pytest commands, workspace venvs, and pytest verdict parsing."""
+        ws = self._temp_dir
+        (ws / "pyproject.toml").write_text("[tool.pytest.ini_options]\n", encoding="utf-8")
+        tests_dir = ws / "tests"
+        tests_dir.mkdir()
+        (ws / "math_mod.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+        (tests_dir / "test_math.py").write_text(
+            "from math_mod import add\n\n"
+            "def test_add():\n"
+            "    assert add(2, 3) == 5\n",
+            encoding="utf-8",
+        )
+        (tests_dir / "test_empty.py").write_text("X = 1\n", encoding="utf-8")
+
+        harness = AgenticSDLC(ws, mode="execute")
+
+        ok_pass, out_pass = harness._run_verification_cmd("pytest -q tests/test_math.py")
+        self.assertTrue(ok_pass, out_pass)
+        self.assertIn("1 passed", out_pass)
+
+        ok_mod, out_mod = harness._run_verification_cmd("python -m pytest -q tests/test_math.py")
+        self.assertTrue(ok_mod, out_mod)
+
+        # Zero tests collected must fail verification
+        ok_zero, _out_zero = harness._run_verification_cmd("pytest -q tests/test_empty.py")
+        self.assertFalse(ok_zero)
+
+        # Failing test must fail verification
+        (ws / "math_mod.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+        ok_fail, out_fail = harness._run_verification_cmd("pytest -q tests/test_math.py")
+        self.assertFalse(ok_fail)
+        self.assertIn("FAILED", out_fail)
+
+        # Verify workspace .venv interpreter + VIRTUAL_ENV are preferred when pytest is available there
+        venv_dir = ws / ".venv"
+        venv_py = str(venv_dir / ("Scripts" if os.name == "nt" else "bin") / ("python.exe" if os.name == "nt" else "python"))
+        captured = {}
+
+        class FakeProc:
+            returncode = 0
+            stdout = "1 passed in 0.01s\n"
+            stderr = ""
+
+        def fake_subproc_run(cmd, **kwargs):
+            captured["cmd"] = cmd
+            captured["env"] = kwargs.get("env", {})
+            return FakeProc()
+
+        with patch("harness.loop.resolve_workspace_python", return_value=(venv_py, venv_dir)), patch(
+            "harness.loop._resolve_pytest_python_and_env",
+            side_effect=lambda py, env: (py, env),
+        ), patch("harness.loop.subprocess.run", side_effect=fake_subproc_run):
+            ok_venv, _ = harness._run_verification_cmd("pytest -q tests/test_math.py")
+
+        self.assertTrue(ok_venv)
+        self.assertEqual(captured["cmd"], [venv_py, "-m", "pytest", "-q", "tests/test_math.py"])
+        self.assertEqual(captured["env"].get("VIRTUAL_ENV"), str(venv_dir))
+
+    def test_auto_loop_plan_to_execute_blocks_premature_finish_turn(self):
+        """In Auto Loop, plan -> execute (auto_no_approval) ignores premature finish_turn right after plan.md."""
+        ws = self._temp_dir
+        turns = [
+            _mock_fn_response("write_artifact", {"name": "plan.md", "content": "# Plan\n1. Create calc.py.\n"}),
+            # Premature finish right after plan.md must NOT end the run!
+            _mock_fn_response("finish_turn", {"summary": "Plan drafted."}),
+            # Harness nudges model into execution -> model creates calc.py then finishes cleanly
+            _mock_fn_response("write_code", {"path": "calc.py", "content": "def inc(x):\n    return x + 1\n"}),
+            _mock_fn_response("finish_turn", {"summary": "Implemented calc.py."}),
+        ]
+        tool_outputs = []
+        events = []
+
+        def capture(ev):
+            events.append(ev)
+            if ev.get("type") == "tool_result":
+                tool_outputs.append((ev.get("tool"), ev.get("output", "")))
+
+        with patch.dict("os.environ", {"GEMINI_API_KEY": "dummy-key"}), patch(
+            "harness.loop.AgenticSDLC._call_gemini", new=lambda *a, **k: turns.pop(0)
+        ):
+            res = AgenticSDLC(ws, mode="auto", max_steps=10, use_planner=False).run(
+                "Create calc.py", on_event=capture
+            )
+
+        self.assertTrue(res.success)
+        self.assertEqual(res.status, "completed")
+        self.assertEqual(res.mode_history, ["plan", "execute"])
+        self.assertFalse(res.plan_approved)
+        self.assertEqual(res.execution_authorization, "no_approval")
+        self.assertTrue((ws / "calc.py").is_file())
+        self.assertEqual(res.summary, "Implemented calc.py.")
+        self.assertTrue(
+            any("auto_no_approval" in out for tool, out in tool_outputs if tool == "finish_turn"),
+            f"Expected deferred finish_turn message in {tool_outputs}",
+        )
+
+        # Plain-text pause right after write_artifact('plan.md') also continues into execution
+        ws2 = ws / "text_pause_case"
+        ws2.mkdir()
+        turns2 = [
+            _mock_fn_response("write_artifact", {"name": "plan.md", "content": "# Plan\n1. Create mod.py.\n"}),
+            _mock_text_response("I wrote the plan."),
+            _mock_fn_response("write_code", {"path": "mod.py", "content": "VAL = 1\n"}),
+            _mock_fn_response("finish_turn", {"summary": "Done mod.py."}),
+        ]
+        with patch.dict("os.environ", {"GEMINI_API_KEY": "dummy-key"}), patch(
+            "harness.loop.AgenticSDLC._call_gemini", new=lambda *a, **k: turns2.pop(0)
+        ):
+            res2 = AgenticSDLC(ws2, mode="auto", max_steps=10, use_planner=False).run("Create mod.py")
+
+        self.assertTrue(res2.success)
+        self.assertTrue((ws2 / "mod.py").is_file())
+        self.assertEqual(res2.summary, "Done mod.py.")
 
 
 if __name__ == "__main__":
