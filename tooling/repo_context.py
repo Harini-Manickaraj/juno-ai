@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional
 
 from tooling.knowledge_graph import IGNORED_DIRS, CodeKnowledgeGraph
 from tooling.sandbox import _is_env_name, get_workspace_dir
+from tooling.test_runner import detect_test_runner
 
 JUNO_MD_FILENAME = "JUNO.md"
 
@@ -81,16 +82,10 @@ def _scan_workspace_summary(ws: Path) -> Dict[str, Any]:
 
 def _detect_commands(ws: Path, scan: Dict[str, Any]) -> Dict[str, str]:
     """Infer build, test, and lint commands from workspace files."""
-    test_cmd = "python -m unittest discover -v"
-    if scan["has_pytest_ini"]:
+    if detect_test_runner(ws) == "pytest" or scan["has_pytest_ini"]:
         test_cmd = "pytest -q"
-    elif scan["has_pyproject"]:
-        try:
-            pyproject_text = (ws / "pyproject.toml").read_text(encoding="utf-8", errors="replace")
-            if "[tool.pytest" in pyproject_text:
-                test_cmd = "pytest -q"
-        except OSError:
-            pass
+    else:
+        test_cmd = "python -m unittest discover -v"
 
     lint_cmd = "python -m py_compile"
     if scan["has_pyproject"]:

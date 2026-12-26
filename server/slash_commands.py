@@ -4,18 +4,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-import subprocess
-import sys
 from typing import Any, Dict, List, Optional
 
-from agents.base_agent import _unittest_passed
 from harness.loop import AgenticSDLC
 from harness.planner import TaskGraph
 from server.demo_replay import DEMO_FILES
 from server.security import DEMO_READONLY_MSG, _is_demo_mode
 from tooling.git_export import rollback_to_commit
 from tooling.knowledge_graph import CodeKnowledgeGraph
-from tooling.sandbox import _make_safe_env, get_command_timeout, get_workspace_dir
+from tooling.sandbox import get_command_timeout, get_workspace_dir
+from tooling.test_runner import run_workspace_tests
 import tools
 
 SLASH_COMMAND_SPECS: List[Dict[str, Any]] = [
@@ -155,48 +153,48 @@ def execute_slash_command(
     if parsed.name == "test":
         targets: List[str] = []
         if parsed.arg:
+            raw_arg = parsed.arg
+            file_arg, sep, node_suffix = raw_arg.partition("::")
             try:
-                safe = tools._safe_path(parsed.arg)
+                safe = tools._safe_path(file_arg)
             except ValueError as exc:
                 raise PermissionError(str(exc)) from exc
             rel_path = safe.relative_to(ws).as_posix()
-            kg = CodeKnowledgeGraph.from_workspace(ws, persist=False)
-            impacted = kg.impacted_tests([rel_path])
-            if impacted:
-                targets = impacted
-            elif Path(rel_path).name.startswith("test_") and safe.is_file():
-                targets = [rel_path]
-        cmd = (
-            [sys.executable, "-m", "unittest", "-v", *targets]
-            if targets
-            else [sys.executable, "-m", "unittest", "discover", "-v"]
+            if sep and safe.is_file():
+                targets = [f"{rel_path}::{node_suffix}"]
+            else:
+                kg = CodeKnowledgeGraph.from_workspace(ws, persist=False)
+                impacted = kg.impacted_tests([rel_path])
+                if impacted:
+                    targets = impacted
+                elif (
+                    safe.is_file()
+                    and (Path(rel_path).name.startswith("test_") or Path(rel_path).name.endswith("_test.py"))
+                ):
+                    targets = [rel_path]
+        result = run_workspace_tests(
+            ws,
+            targets=targets or None,
+            full=not bool(targets),
+            timeout_sec=get_command_timeout(60),
         )
-        timeout_sec = get_command_timeout(60)
-        try:
-            proc = subprocess.run(
-                cmd,
-                cwd=str(ws),
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=timeout_sec,
-                env=_make_safe_env(),
-            )
-            output = f"Exit Code: {proc.returncode}\n"
-            if proc.stdout:
-                output += f"STDOUT:\n{proc.stdout}\n"
-            if proc.stderr:
-                output += f"STDERR:\n{proc.stderr}\n"
-        except subprocess.TimeoutExpired:
-            output = f"Exit Code: -1\nError: Test command timed out after {timeout_sec}s."
-        passed = _unittest_passed(output)
         return {
             "ok": True,
             "command": "test",
             "mutating": True,
-            "passed": passed,
-            "targets": targets or ["discover"],
-            "output": output,
+            "passed": bool(result["ok"]),
+            "runner": result["runner"],
+            "counts": {
+                "passed": result["passed"],
+                "failed": result["failed"],
+                "errors": result["errors"],
+                "skipped": result["skipped"],
+            },
+            "exit_code": result["exit_code"],
+            "summary": result["summary"],
+            "failure_output": result["failure_output"],
+            "targets": result["targets"],
+            "output": result["output"],
         }
 
     if parsed.name == "rewind":

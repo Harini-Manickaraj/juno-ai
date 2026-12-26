@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import ast
 import hashlib
+from html.parser import HTMLParser
 import json
 import os
 from pathlib import Path
+import posixpath
 import re
 import threading
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
@@ -17,12 +19,27 @@ IGNORED_DIRS = frozenset({
     ".git",
     ".venv",
     "venv",
+    "env",
     "__pycache__",
     "node_modules",
     ".pytest_cache",
     ".ruff_cache",
     ".mypy_cache",
 })
+
+
+def _is_ignored_dir(name: str) -> bool:
+    """Return True if a directory segment should be excluded from indexing."""
+    cleaned = str(name or "").rstrip(". ").lower()
+    return cleaned in IGNORED_DIRS or _is_env_name(name)
+
+
+def _has_ignored_part(rel_posix: str) -> bool:
+    """Return True if any path segment in `rel_posix` matches an ignored dir or `.env*`."""
+    norm = _normalize_rel_path(rel_posix)
+    if not norm:
+        return False
+    return any(_is_ignored_dir(part) for part in norm.split("/"))
 
 REQ_MARKER_RE = re.compile(r"\bREQ-\d+[A-Za-z0-9_-]*\b")
 REQUIREMENT_DOC_PATHS = (
@@ -36,7 +53,9 @@ KNOWLEDGE_GRAPH_REL_PATH = ".factory/knowledge_graph.json"
 JUNO_KNOWLEDGE_GRAPH_REL_PATH = ".juno/knowledge_graph.json"
 
 JS_TS_EXTENSIONS = frozenset({".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts"})
-SUPPORTED_CODE_EXTENSIONS = frozenset({".py", *JS_TS_EXTENSIONS})
+HTML_EXTENSIONS = frozenset({".html", ".htm"})
+CSS_EXTENSIONS = frozenset({".css"})
+SUPPORTED_CODE_EXTENSIONS = frozenset({".py", *JS_TS_EXTENSIONS, *HTML_EXTENSIONS, *CSS_EXTENSIONS})
 
 NODE_KINDS = ("file", "class", "function", "test_case", "requirement")
 EDGE_TYPES = ("DEFINES", "IMPORTS", "CALLS", "TESTS", "TRACES_TO")
@@ -51,6 +70,14 @@ def _sha256_text(text: str) -> str:
 
 def _is_js_ts_filename(rel_posix: str) -> bool:
     return Path(rel_posix).suffix.lower() in JS_TS_EXTENSIONS
+
+
+def _is_html_filename(rel_posix: str) -> bool:
+    return Path(rel_posix).suffix.lower() in HTML_EXTENSIONS
+
+
+def _is_css_filename(rel_posix: str) -> bool:
+    return Path(rel_posix).suffix.lower() in CSS_EXTENSIONS
 
 
 def _is_supported_code_file(rel_posix: str) -> bool:
@@ -73,11 +100,19 @@ def _is_test_filename(rel_posix: str) -> bool:
 
 
 def _normalize_rel_path(raw: str) -> str:
-    """Normalize a workspace-relative path string to POSIX form without leading `./`."""
+    """Normalize a workspace-relative path string to canonical POSIX form without leading `./`."""
     cleaned = str(raw or "").strip().replace("\\", "/")
     while cleaned.startswith("./"):
         cleaned = cleaned[2:]
-    return cleaned.strip("/")
+    cleaned = cleaned.strip("/")
+    if not cleaned:
+        return ""
+    normalized = posixpath.normpath(cleaned)
+    if normalized == ".":
+        return ""
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    return normalized.strip("/")
 
 
 def _format_signature(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
@@ -166,10 +201,12 @@ _JS_TEST_CASE_RE = re.compile(
     r"""^\s*(?:it|test|describe)\s*(?:\.\s*(?:only|skip|todo))?\s*\(\s*(['"`])(.+?)\1"""
 )
 _JS_IMPORT_FROM_RE = re.compile(
-    r"""import\s+(?:type\s+)?([\s\S]*?)\s+from\s+['"]([^'"]+)['"]"""
+    r"""import\s+(?:type\s+)?([^;]*?)\s+from\s+['"]([^'"]+)['"]"""
 )
 _JS_IMPORT_SIDE_RE = re.compile(r"""^\s*import\s+['"]([^'"]+)['"]""", re.MULTILINE)
-_JS_EXPORT_FROM_RE = re.compile(r"""export\s+(?:\*|\{[^}]*\})\s+from\s+['"]([^'"]+)['"]""")
+_JS_EXPORT_FROM_RE = re.compile(
+    r"""export\s+(?:type\s+)?(\*(?:\s+as\s+[A-Za-z_$][A-Za-z0-9_$]*)?|\{[^}]*\})\s+from\s+['"]([^'"]+)['"]"""
+)
 _JS_REQUIRE_RE = re.compile(
     r"""(?:(?:const|let|var)\s+(\{[^}]+\}|[A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*)?require\(\s*['"]([^'"]+)['"]\s*\)"""
 )
@@ -178,6 +215,41 @@ _JS_MEMBER_CALL_RE = re.compile(r"\b([A-Za-z_$][A-Za-z0-9_$]*)\.([A-Za-z_$][A-Za
 _JS_KEYWORDS = frozenset({
     "if", "else", "for", "while", "switch", "catch", "return", "throw", "typeof", "await", "new",
 })
+_CSS_IMPORT_RE = re.compile(
+    r"""@import\s+(?:url\(\s*(?:(['"])([^'"]+)\1|([^)\s'"]+))\s*\)|(['"])([^'"]+)\4)""",
+    re.IGNORECASE,
+)
+_EXTERNAL_URL_RE = re.compile(r"^(?:[a-zA-Z][a-zA-Z0-9+.-]*:|//)")
+
+
+class _HTMLAssetParser(HTMLParser):
+    """Extract local `<script src=...>` and `<link href=...>` references from HTML."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.refs: List[Tuple[str, str]] = []
+
+    def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+        self._handle_tag(tag, attrs)
+
+    def handle_startendtag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+        self._handle_tag(tag, attrs)
+
+    def _handle_tag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+        tag_low = tag.lower()
+        attr_map = {k.lower(): (v or "").strip() for k, v in attrs if k}
+        if tag_low == "script":
+            src = attr_map.get("src", "")
+            if src:
+                self.refs.append(("script", src))
+        elif tag_low == "link":
+            href = attr_map.get("href", "")
+            if href:
+                rel_tokens = attr_map.get("rel", "").lower().split()
+                if not rel_tokens or any(
+                    tok in rel_tokens for tok in ("stylesheet", "modulepreload", "preload", "icon")
+                ):
+                    self.refs.append(("link", href))
 
 
 class CodeKnowledgeGraph:
@@ -265,15 +337,16 @@ class CodeKnowledgeGraph:
                 dirs[:] = sorted(
                     d
                     for d in dirs
-                    if d not in IGNORED_DIRS
+                    if not _is_ignored_dir(d)
                     and not (root_path / d).is_symlink()
-                    and not _is_env_name(d)
                 )
                 for fname in sorted(filenames):
                     fpath = root_path / fname
                     if fpath.is_symlink() or _is_env_name(fname):
                         continue
-                    rel = fpath.relative_to(self.workspace_dir).as_posix()
+                    rel = _normalize_rel_path(fpath.relative_to(self.workspace_dir).as_posix())
+                    if not rel or _has_ignored_part(rel):
+                        continue
                     if _is_supported_code_file(fname) or rel in REQUIREMENT_DOC_PATHS or rel.startswith(".factory/"):
                         try:
                             stat = fpath.stat()
@@ -340,14 +413,28 @@ class CodeKnowledgeGraph:
             for rel, text in norm_files.items()
             if rel.endswith(".py")
             and not rel.startswith(".factory/")
-            and not any(part in IGNORED_DIRS for part in Path(rel).parts)
+            and not _has_ignored_part(rel)
         }
         js_files: Dict[str, str] = {
             rel: text
             for rel, text in norm_files.items()
             if _is_js_ts_filename(rel)
             and not rel.startswith(".factory/")
-            and not any(part in IGNORED_DIRS for part in Path(rel).parts)
+            and not _has_ignored_part(rel)
+        }
+        html_files: Dict[str, str] = {
+            rel: text
+            for rel, text in norm_files.items()
+            if _is_html_filename(rel)
+            and not rel.startswith(".factory/")
+            and not _has_ignored_part(rel)
+        }
+        css_files: Dict[str, str] = {
+            rel: text
+            for rel, text in norm_files.items()
+            if _is_css_filename(rel)
+            and not rel.startswith(".factory/")
+            and not _has_ignored_part(rel)
         }
         module_map = self._build_module_index(py_files.keys())
 
@@ -388,6 +475,30 @@ class CodeKnowledgeGraph:
             file_req_mentions[rel] = set(REQ_MARKER_RE.findall(source))
             symbol_index[rel] = self._extract_js_ts_symbols(rel, source, is_test=is_test)
 
+        for rel, source in html_files.items():
+            self.file_hashes[rel] = _sha256_text(source)
+            self.add_node(
+                f"file:{rel}",
+                kind="file",
+                name=Path(rel).name,
+                path=rel,
+                is_test=False,
+                lines=len(source.splitlines()),
+            )
+            file_req_mentions[rel] = set(REQ_MARKER_RE.findall(source))
+
+        for rel, source in css_files.items():
+            self.file_hashes[rel] = _sha256_text(source)
+            self.add_node(
+                f"file:{rel}",
+                kind="file",
+                name=Path(rel).name,
+                path=rel,
+                is_test=False,
+                lines=len(source.splitlines()),
+            )
+            file_req_mentions[rel] = set(REQ_MARKER_RE.findall(source))
+
         for req_rel in REQUIREMENT_DOC_PATHS:
             if req_rel in norm_files:
                 self.file_hashes[req_rel] = _sha256_text(norm_files[req_rel])
@@ -407,15 +518,35 @@ class CodeKnowledgeGraph:
                 symbol_index=symbol_index,
             )
 
+        all_css_paths = set(css_files.keys())
+        all_web_asset_paths = set(js_files.keys()) | all_css_paths
+
         if js_files:
-            all_js_paths = set(js_files.keys())
             for rel, source in js_files.items():
                 self._extract_js_ts_edges(
                     rel=rel,
                     source=source,
                     is_test=_is_test_filename(rel),
-                    known_js_paths=all_js_paths,
+                    known_js_paths=all_web_asset_paths,
                     symbol_index=symbol_index,
+                    req_mentions=file_req_mentions.get(rel, set()),
+                )
+
+        if html_files:
+            for rel, source in html_files.items():
+                self._extract_html_edges(
+                    rel=rel,
+                    source=source,
+                    known_asset_paths=all_web_asset_paths,
+                    req_mentions=file_req_mentions.get(rel, set()),
+                )
+
+        if css_files:
+            for rel, source in css_files.items():
+                self._extract_css_edges(
+                    rel=rel,
+                    source=source,
+                    known_css_paths=all_css_paths,
                     req_mentions=file_req_mentions.get(rel, set()),
                 )
 
@@ -707,12 +838,19 @@ class CodeKnowledgeGraph:
                 elif clause:
                     imported_symbols[clause] = (target_rel, None)
 
-        for pat in (_JS_IMPORT_SIDE_RE, _JS_EXPORT_FROM_RE):
-            for m in pat.finditer(cleaned):
-                target_rel = self._resolve_js_ts_import(rel, m.group(1), known_js_paths)
-                if target_rel and target_rel != rel:
-                    imported_files.add(target_rel)
-                    self.add_edge(file_node, f"file:{target_rel}", "IMPORTS")
+        for m in _JS_IMPORT_SIDE_RE.finditer(cleaned):
+            target_rel = self._resolve_js_ts_import(rel, m.group(1), known_js_paths)
+            if target_rel and target_rel != rel:
+                imported_files.add(target_rel)
+                self.add_edge(file_node, f"file:{target_rel}", "IMPORTS")
+
+        for m in _JS_EXPORT_FROM_RE.finditer(cleaned):
+            clause, mod_spec = m.group(1), m.group(2)
+            target_rel = self._resolve_js_ts_import(rel, mod_spec, known_js_paths)
+            if target_rel and target_rel != rel:
+                imported_files.add(target_rel)
+                self.add_edge(file_node, f"file:{target_rel}", "IMPORTS")
+                _bind_named_bindings(clause, target_rel)
 
         local_syms = symbol_index.get(rel, {})
         for target_rel, orig in imported_symbols.values():
@@ -755,6 +893,76 @@ class CodeKnowledgeGraph:
                 if is_test and target_nid.split(":", 2)[0] != "test_case":
                     self.add_edge(file_node, target_nid, "TESTS")
 
+        for req_id in req_mentions:
+            req_nid = f"requirement:{req_id}"
+            if req_nid in self.nodes:
+                self.add_edge(file_node, req_nid, "TRACES_TO")
+
+    @staticmethod
+    def _resolve_local_asset_ref(current_rel: str, raw_ref: str, known_paths: Set[str]) -> Optional[str]:
+        """Resolve a local HTML/CSS asset URL (relative or root-relative) against `known_paths`."""
+        cleaned = (raw_ref or "").strip().strip("'\"")
+        if not cleaned or _EXTERNAL_URL_RE.match(cleaned):
+            return None
+        if any(marker in cleaned for marker in ("{{", "{%", "<%", "${")):
+            return None
+        no_query = cleaned.split("#", 1)[0].split("?", 1)[0].strip()
+        if not no_query:
+            return None
+        if no_query.startswith("/"):
+            candidate = _normalize_rel_path(no_query.lstrip("/"))
+        else:
+            base_dir = Path(current_rel).parent
+            candidate = _normalize_rel_path((base_dir / no_query).as_posix())
+        if candidate and candidate in known_paths:
+            return candidate
+        return None
+
+    def _extract_html_edges(
+        self,
+        *,
+        rel: str,
+        source: str,
+        known_asset_paths: Set[str],
+        req_mentions: Set[str],
+    ) -> None:
+        """Populate IMPORTS edges from `<script src>` / `<link href>` and TRACES_TO edges for HTML files."""
+        file_node = f"file:{rel}"
+        parser = _HTMLAssetParser()
+        try:
+            parser.feed(source)
+            parser.close()
+        except Exception:
+            pass
+        for _tag, ref in parser.refs:
+            target_rel = self._resolve_local_asset_ref(rel, ref, known_asset_paths)
+            if target_rel and target_rel != rel:
+                self.add_edge(file_node, f"file:{target_rel}", "IMPORTS")
+        for req_id in req_mentions:
+            req_nid = f"requirement:{req_id}"
+            if req_nid in self.nodes:
+                self.add_edge(file_node, req_nid, "TRACES_TO")
+
+    def _extract_css_edges(
+        self,
+        *,
+        rel: str,
+        source: str,
+        known_css_paths: Set[str],
+        req_mentions: Set[str],
+    ) -> None:
+        """Populate IMPORTS edges from `@import` rules and TRACES_TO edges for CSS files."""
+        file_node = f"file:{rel}"
+        cleaned = re.sub(
+            r"/\*[\s\S]*?\*/",
+            lambda m: "\n" * m.group(0).count("\n"),
+            source,
+        )
+        for m in _CSS_IMPORT_RE.finditer(cleaned):
+            ref = m.group(2) or m.group(3) or m.group(5) or ""
+            target_rel = self._resolve_local_asset_ref(rel, ref, known_css_paths)
+            if target_rel and target_rel != rel:
+                self.add_edge(file_node, f"file:{target_rel}", "IMPORTS")
         for req_id in req_mentions:
             req_nid = f"requirement:{req_id}"
             if req_nid in self.nodes:
@@ -1092,22 +1300,53 @@ class CodeKnowledgeGraph:
                 return nid
         return None
 
+    def _normalize_target_rel(self, raw: str) -> str:
+        """Normalize a relative or workspace-contained absolute path to canonical POSIX relative form."""
+        text = str(raw or "").strip()
+        if not text:
+            return ""
+        candidate = Path(text)
+        if candidate.is_absolute():
+            try:
+                resolved = candidate.resolve()
+                ws_root = self.workspace_dir.resolve()
+                if resolved.is_relative_to(ws_root):
+                    return _normalize_rel_path(resolved.relative_to(ws_root).as_posix())
+            except (OSError, ValueError):
+                pass
+        return _normalize_rel_path(text)
+
+    def _find_file_node(self, raw_path: str) -> Tuple[str, Optional[str]]:
+        """Return `(normalized_rel, file_node_id_or_None)` matching exact or Windows case-folded path."""
+        norm_rel = self._normalize_target_rel(raw_path)
+        if not norm_rel:
+            return "", None
+        file_node_id = f"file:{norm_rel}"
+        if file_node_id in self.nodes:
+            return norm_rel, file_node_id
+        norm_cf = norm_rel.casefold()
+        for nid, attrs in self.nodes.items():
+            if attrs.get("kind") == "file":
+                node_path = _normalize_rel_path(attrs.get("path", ""))
+                if node_path and node_path.casefold() == norm_cf:
+                    return node_path, nid
+        return norm_rel, None
+
     def impacted_tests(self, changed_files: List[str], *, include_cases: bool = False) -> List[str]:
         """Return sorted direct and transitive test files (or cases) affected by `changed_files`."""
         seed_nodes: Set[str] = set()
         for raw_path in changed_files:
-            rel = _normalize_rel_path(raw_path)
+            rel, file_id = self._find_file_node(raw_path)
             if not rel:
                 continue
-            file_id = f"file:{rel}"
-            if file_id in self.nodes:
+            if file_id is not None:
                 seed_nodes.add(file_id)
                 for edge in self._outgoing.get(file_id, []):
                     if edge["type"] == "DEFINES":
                         seed_nodes.add(edge["target"])
             # Also match requirement nodes if a requirement doc was edited
             for nid, attrs in self.nodes.items():
-                if attrs.get("kind") == "requirement" and attrs.get("path") == rel:
+                if attrs.get("kind") == "requirement" and _normalize_rel_path(attrs.get("path", "")) == rel:
                     seed_nodes.add(nid)
 
         if not seed_nodes:
@@ -1164,11 +1403,11 @@ class CodeKnowledgeGraph:
         if cleaned in self.nodes:
             return [cleaned]
 
-        norm_path = _normalize_rel_path(cleaned)
+        norm_path = self._normalize_target_rel(cleaned)
         matches: List[str] = []
         for nid, attrs in self.nodes.items():
             if (
-                attrs.get("path") == norm_path
+                _normalize_rel_path(attrs.get("path", "")) == norm_path
                 or attrs.get("name") == cleaned
                 or attrs.get("qualname") == cleaned
             ):
@@ -1530,15 +1769,16 @@ class CodeKnowledgeGraph:
             dirs[:] = sorted(
                 d
                 for d in dirs
-                if d not in IGNORED_DIRS
+                if not _is_ignored_dir(d)
                 and not (root_path / d).is_symlink()
-                and not _is_env_name(d)
             )
             for fname in sorted(filenames):
                 fpath = root_path / fname
                 if fpath.is_symlink() or _is_env_name(fname):
                     continue
-                rel = fpath.relative_to(self.workspace_dir).as_posix()
+                rel = _normalize_rel_path(fpath.relative_to(self.workspace_dir).as_posix())
+                if not rel or _has_ignored_part(rel):
+                    continue
                 if _is_supported_code_file(fname) and not rel.startswith(".factory/"):
                     code_map[rel] = fpath
                 elif rel in REQUIREMENT_DOC_PATHS:
@@ -1566,6 +1806,21 @@ class CodeKnowledgeGraph:
                     symbol_index.setdefault(path, {})[qual] = nid
         return symbol_index
 
+    @staticmethod
+    def _normalize_node_id(raw_id: str) -> str:
+        """Normalize path segments inside `<kind>:<path>` or `<kind>:<path>::<qual>` node IDs."""
+        if not raw_id or ":" not in raw_id:
+            return raw_id
+        kind, rest = raw_id.split(":", 1)
+        if kind == "requirement":
+            return raw_id
+        if "::" in rest:
+            raw_path, qual = rest.split("::", 1)
+            norm_path = _normalize_rel_path(raw_path)
+            return f"{kind}:{norm_path}::{qual}" if norm_path else raw_id
+        norm_path = _normalize_rel_path(rest)
+        return f"{kind}:{norm_path}" if norm_path else raw_id
+
     def _load_persisted_into_self(self) -> bool:
         for candidate in (self.storage_path, self.juno_storage_path):
             if not candidate.is_file():
@@ -1580,16 +1835,36 @@ class CodeKnowledgeGraph:
                 self.file_hashes = {
                     _normalize_rel_path(k): str(v)
                     for k, v in raw_hashes.items()
-                    if isinstance(k, str) and isinstance(v, str) and _normalize_rel_path(k)
+                    if isinstance(k, str)
+                    and isinstance(v, str)
+                    and _normalize_rel_path(k)
+                    and not _has_ignored_part(k)
                 }
+            id_remap: Dict[str, str] = {}
+            dropped_any = False
             for node in data.get("nodes", []):
-                nid = node.get("id")
-                if nid:
-                    self.add_node(nid, **{k: v for k, v in node.items() if k != "id"})
+                raw_nid = node.get("id")
+                if not raw_nid:
+                    continue
+                attrs = {k: v for k, v in node.items() if k != "id"}
+                raw_path = attrs.get("path")
+                if isinstance(raw_path, str):
+                    norm_path = _normalize_rel_path(raw_path)
+                    if attrs.get("kind") != "requirement" and _has_ignored_part(norm_path):
+                        dropped_any = True
+                        continue
+                    attrs["path"] = norm_path
+                norm_nid = self._normalize_node_id(str(raw_nid))
+                id_remap[str(raw_nid)] = norm_nid
+                self.add_node(norm_nid, **attrs)
             for edge in data.get("edges", []):
-                src, dst, etype = edge.get("source"), edge.get("target"), edge.get("type")
-                if src and dst and etype:
+                raw_src, raw_dst, etype = edge.get("source"), edge.get("target"), edge.get("type")
+                if raw_src and raw_dst and etype:
+                    src = id_remap.get(str(raw_src), self._normalize_node_id(str(raw_src)))
+                    dst = id_remap.get(str(raw_dst), self._normalize_node_id(str(raw_dst)))
                     self.add_edge(src, dst, etype)
+            if dropped_any:
+                self._rebuild_edge_indices()
             return True
         return False
 
@@ -1667,7 +1942,7 @@ class CodeKnowledgeGraph:
                     continue
                 if not _is_supported_code_file(rel) or rel.startswith(".factory/"):
                     continue
-                if any(part in IGNORED_DIRS or _is_env_name(part) for part in Path(rel).parts):
+                if _has_ignored_part(rel):
                     continue
                 fpath = self.workspace_dir / rel
                 if not fpath.is_file() or fpath.is_symlink():
@@ -1743,6 +2018,8 @@ class CodeKnowledgeGraph:
         file_req_mentions: Dict[str, Set[str]] = {}
         py_sources: Dict[str, str] = {}
         dirty_js: Dict[str, str] = {}
+        dirty_html: Dict[str, str] = {}
+        dirty_css: Dict[str, str] = {}
         for rel, (source, sha) in dirty_code.items():
             self.file_hashes[rel] = sha
             is_test = _is_test_filename(rel)
@@ -1766,8 +2043,12 @@ class CodeKnowledgeGraph:
             elif _is_js_ts_filename(rel):
                 dirty_js[rel] = source
                 self._extract_js_ts_symbols(rel, source, is_test=is_test)
+            elif _is_html_filename(rel):
+                dirty_html[rel] = source
+            elif _is_css_filename(rel):
+                dirty_css[rel] = source
 
-        if parsed_trees or dirty_js:
+        if parsed_trees or dirty_js or dirty_html or dirty_css:
             symbol_index = self._build_symbol_index_from_nodes()
             if parsed_trees:
                 all_py_paths = [
@@ -1789,19 +2070,39 @@ class CodeKnowledgeGraph:
                     )
                 self._extract_requirement_traces({}, py_sources, parsed_trees, file_req_mentions)
 
-            if dirty_js:
+            if dirty_js or dirty_html or dirty_css:
+                all_css_paths = {
+                    attrs["path"]
+                    for attrs in self.nodes.values()
+                    if attrs.get("kind") == "file" and _is_css_filename(attrs.get("path", ""))
+                }
                 all_js_paths = {
                     attrs["path"]
                     for attrs in self.nodes.values()
                     if attrs.get("kind") == "file" and _is_js_ts_filename(attrs.get("path", ""))
                 }
+                all_web_asset_paths = all_js_paths | all_css_paths
                 for rel, source in dirty_js.items():
                     self._extract_js_ts_edges(
                         rel=rel,
                         source=source,
                         is_test=_is_test_filename(rel),
-                        known_js_paths=all_js_paths,
+                        known_js_paths=all_web_asset_paths,
                         symbol_index=symbol_index,
+                        req_mentions=file_req_mentions.get(rel, set()),
+                    )
+                for rel, source in dirty_html.items():
+                    self._extract_html_edges(
+                        rel=rel,
+                        source=source,
+                        known_asset_paths=all_web_asset_paths,
+                        req_mentions=file_req_mentions.get(rel, set()),
+                    )
+                for rel, source in dirty_css.items():
+                    self._extract_css_edges(
+                        rel=rel,
+                        source=source,
+                        known_css_paths=all_css_paths,
                         req_mentions=file_req_mentions.get(rel, set()),
                     )
 
@@ -1902,19 +2203,21 @@ class CodeKnowledgeGraph:
 
     def get_blast_radius(self, target_file: str) -> Dict[str, Any]:
         """Compute defined symbols, direct/transitive dependents, impacted tests, and REQ-* links for `target_file`."""
-        norm_rel = _normalize_rel_path(target_file)
-        file_node_id = f"file:{norm_rel}"
-        file_exists = file_node_id in self.nodes
+        norm_rel, matched_file_node_id = self._find_file_node(target_file)
+        file_exists = matched_file_node_id is not None
 
         defined_symbols: List[Dict[str, Any]] = []
         seed_nodes: Set[str] = set()
-        if file_exists:
-            seed_nodes.add(file_node_id)
+        if file_exists and matched_file_node_id is not None:
+            seed_nodes.add(matched_file_node_id)
             for nid, attrs in sorted(
                 self.nodes.items(),
                 key=lambda item: (item[1].get("lineno") or 0, item[0]),
             ):
-                if attrs.get("path") == norm_rel and attrs.get("kind") in {"class", "function", "test_case"}:
+                if (
+                    _normalize_rel_path(attrs.get("path", "")) == norm_rel
+                    and attrs.get("kind") in {"class", "function", "test_case"}
+                ):
                     seed_nodes.add(nid)
                     defined_symbols.append(
                         {

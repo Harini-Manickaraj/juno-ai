@@ -496,6 +496,137 @@ class TestKnowledgeGraphAndRepoContext(IsolatedWorkspaceTestCase):
         kg_updated = CodeKnowledgeGraph.from_workspace(self._temp_dir, persist=False)
         self.assertIn("function:src/app.js::resetCart", kg_updated.nodes)
 
+    def test_html_js_css_web_graph_and_blast_radius(self):
+        """HTML (<script>/<link>), JS/TS (import/export/defs/calls), and CSS (@import) build edges and blast radius."""
+        static_dir = self._temp_dir / "static"
+        js_dir = static_dir / "js"
+        js_dir.mkdir(parents=True, exist_ok=True)
+
+        (static_dir / "tokens.css").write_text(":root { --fg: #111; }\n", encoding="utf-8")
+        (static_dir / "base.css").write_text("body { color: var(--fg); }\n", encoding="utf-8")
+        (static_dir / "unused.css").write_text("/* never imported */\n", encoding="utf-8")
+        (static_dir / "app.css").write_text(
+            "/* @import 'unused.css'; */\n"
+            "@import url('https://fonts.googleapis.com/css2?family=Inter');\n"
+            "@import url('tokens.css?v=1');\n"
+            "@import \"/static/base.css\";\n"
+            ".card { color: var(--fg); }\n",
+            encoding="utf-8",
+        )
+        (js_dir / "api.js").write_text(
+            "export function fetchData(url) {\n"
+            "  return url;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (js_dir / "highlight.js").write_text(
+            "export function highlightCode(src) {\n"
+            "  return src;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (static_dir / "app.js").write_text(
+            "import { fetchData } from './js/api.js';\n"
+            "import './tokens.css';\n"
+            "export { highlightCode } from './js/highlight.js';\n\n"
+            "export class AppController {\n"
+            "  constructor() {}\n"
+            "}\n\n"
+            "export function bootApp() {\n"
+            "  return fetchData('/api/health');\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (static_dir / "index.html").write_text(
+            "<!DOCTYPE html>\n"
+            "<html>\n<head>\n"
+            "  <link rel=\"canonical\" href=\"/static/unused.css\" />\n"
+            "  <link rel=\"stylesheet\" href=\"https://cdn.example.com/reset.css\" />\n"
+            "  <link rel=\"stylesheet\" href=\"/static/app.css?v=2\" />\n"
+            "  <script type=\"module\" src=\"/static/app.js?v=2\"></script>\n"
+            "  <script src=\"https://cdn.example.com/vendor.js\"></script>\n"
+            "</head>\n<body></body>\n</html>\n",
+            encoding="utf-8",
+        )
+
+        # Ignored venv/node_modules web assets must never be indexed
+        for ignored in ("venv", "node_modules"):
+            d = self._temp_dir / ignored
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "noise.html").write_text("<script src='x.js'></script>", encoding="utf-8")
+            (d / "noise.css").write_text("body {}", encoding="utf-8")
+
+        CodeKnowledgeGraph.invalidate_cache(self._temp_dir)
+        kg = CodeKnowledgeGraph.from_workspace(self._temp_dir, persist=False)
+
+        # File nodes exist and ignored dirs are excluded
+        for rel in (
+            "static/index.html",
+            "static/app.js",
+            "static/app.css",
+            "static/tokens.css",
+            "static/base.css",
+            "static/js/api.js",
+            "static/js/highlight.js",
+        ):
+            self.assertIn(f"file:{rel}", kg.nodes)
+        self.assertNotIn("file:venv/noise.html", kg.nodes)
+        self.assertNotIn("file:node_modules/noise.css", kg.nodes)
+
+        edge_set = {(e["source"], e["target"], e["type"]) for e in kg.edges}
+        # HTML -> JS/CSS edges (query strings stripped, root-relative resolved)
+        self.assertIn(("file:static/index.html", "file:static/app.js", "IMPORTS"), edge_set)
+        self.assertIn(("file:static/index.html", "file:static/app.css", "IMPORTS"), edge_set)
+        self.assertNotIn(("file:static/index.html", "file:static/unused.css", "IMPORTS"), edge_set)
+        # CSS @import edges (commented-out & external ignored)
+        self.assertIn(("file:static/app.css", "file:static/tokens.css", "IMPORTS"), edge_set)
+        self.assertIn(("file:static/app.css", "file:static/base.css", "IMPORTS"), edge_set)
+        self.assertNotIn(("file:static/app.css", "file:static/unused.css", "IMPORTS"), edge_set)
+        # JS import / re-export / CSS import / defs / calls
+        self.assertIn(("file:static/app.js", "file:static/js/api.js", "IMPORTS"), edge_set)
+        self.assertIn(("file:static/app.js", "file:static/js/highlight.js", "IMPORTS"), edge_set)
+        self.assertIn(("file:static/app.js", "function:static/js/highlight.js::highlightCode", "IMPORTS"), edge_set)
+        self.assertIn(("file:static/app.js", "file:static/tokens.css", "IMPORTS"), edge_set)
+        self.assertIn(("file:static/app.js", "function:static/js/api.js::fetchData", "CALLS"), edge_set)
+        self.assertIn("class:static/app.js::AppController", kg.nodes)
+        self.assertIn("function:static/app.js::bootApp", kg.nodes)
+
+        # Blast radius for HTML, JS, and CSS
+        br_app_js = kg.get_blast_radius("static/app.js")
+        self.assertTrue(br_app_js["exists"])
+        self.assertIn("bootApp", [s["name"] for s in br_app_js["defined_symbols"]])
+        self.assertEqual(br_app_js["direct_dependents"], ["static/index.html"])
+        self.assertEqual(br_app_js["transitive_dependents"], ["static/index.html"])
+
+        br_api_js = kg.get_blast_radius("static/js/api.js")
+        self.assertEqual(br_api_js["direct_dependents"], ["static/app.js"])
+        self.assertEqual(br_api_js["transitive_dependents"], ["static/app.js", "static/index.html"])
+
+        br_app_css = kg.get_blast_radius("static/app.css")
+        self.assertTrue(br_app_css["exists"])
+        self.assertEqual(br_app_css["direct_dependents"], ["static/index.html"])
+
+        br_tokens_css = kg.get_blast_radius("static/tokens.css")
+        self.assertEqual(br_tokens_css["direct_dependents"], ["static/app.css", "static/app.js"])
+        self.assertEqual(
+            br_tokens_css["transitive_dependents"],
+            ["static/app.css", "static/app.js", "static/index.html"],
+        )
+
+        br_html = kg.get_blast_radius("static/index.html")
+        self.assertTrue(br_html["exists"])
+        self.assertEqual(br_html["direct_dependents"], [])
+
+        # Incremental update picks up newly added CSS @import and HTML <link>
+        (static_dir / "base.css").write_text("@import 'unused.css';\nbody {}\n", encoding="utf-8")
+        kg_inc = CodeKnowledgeGraph.from_workspace(self._temp_dir, persist=False)
+        br_unused = kg_inc.get_blast_radius("static/unused.css")
+        self.assertEqual(br_unused["direct_dependents"], ["static/base.css"])
+        self.assertEqual(
+            br_unused["transitive_dependents"],
+            ["static/app.css", "static/base.css", "static/index.html"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

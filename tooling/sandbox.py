@@ -582,6 +582,19 @@ def _checkpoint(label: str) -> None:
     _tools_attr("checkpoint_workspace", checkpoint_workspace)(label)
 
 
+_SANDBOX_IGNORED_DIRS = frozenset({
+    "__pycache__",
+    ".git",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".mypy_cache",
+    "venv",
+    ".venv",
+    "env",
+    "node_modules",
+})
+
+
 def list_files(directory: str = ".") -> str:
     """Recursively lists files and folders (marked with '/') inside the workspace."""
     try:
@@ -594,7 +607,9 @@ def list_files(directory: str = ".") -> str:
         ws_dir = get_workspace_dir()
         entries = []
         for root, dirs, files in os.walk(target):
-            dirs[:] = sorted(d for d in dirs if d not in {"__pycache__", ".git", ".pytest_cache"})
+            dirs[:] = sorted(
+                d for d in dirs if d.rstrip(". ").lower() not in _SANDBOX_IGNORED_DIRS
+            )
             rel_root = Path(root).relative_to(ws_dir)
             for d in dirs:
                 rel_d = (rel_root / d).as_posix()
@@ -696,7 +711,9 @@ def grep_search(pattern: str, directory: str = ".") -> str:
         ws_dir = get_workspace_dir()
 
         for root, dirs, files in os.walk(target):
-            dirs[:] = [d for d in dirs if d not in {"__pycache__", ".git", ".pytest_cache"}]
+            dirs[:] = sorted(
+                d for d in dirs if d.rstrip(". ").lower() not in _SANDBOX_IGNORED_DIRS
+            )
             for fname in sorted(files):
                 if _is_env_name(fname):
                     continue

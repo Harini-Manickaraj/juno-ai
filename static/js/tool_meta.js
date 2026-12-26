@@ -40,6 +40,9 @@ export function getToolDisplayMeta(toolName, args) {
     if (cmd.includes('unittest')) {
       return { action: 'Run Tests', target: 'unittest', icon: 'test' };
     }
+    if (cmd.includes('pytest')) {
+      return { action: 'Run Tests', target: 'pytest', icon: 'test' };
+    }
     return { action: 'Run Command', target: cmd, icon: 'cmd' };
   }
   return { action: toolName || 'Tool', target: '', icon: 'tool' };

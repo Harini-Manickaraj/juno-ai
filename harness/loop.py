@@ -54,6 +54,7 @@ from tooling.sandbox import (
     get_gemini_api_key,
     get_workspace_dir,
 )
+from tooling.test_runner import parse_pytest_output, run_workspace_tests
 from tooling.vector_store import CodeVectorStore
 
 ALLOWED_ARTIFACT_NAMES = {
@@ -146,7 +147,10 @@ def _safe_ws_path(ws_root: Path, rel_path: str) -> Path:
 
 _COMPACT_HEADER_PREFIX = "[Compacted History Summary"
 _FILE_REF_RE = re.compile(r"[A-Za-z0-9_./\\-]+\.(?:py|md|json|txt|html|js|css|toml|yml|yaml)")
-_TEST_LINE_RE = re.compile(r"(?:Ran \d+ tests?.*|Exit Code:\s*-?\d+|FAILED \(.*\)|\bOK\b(?:\s*\(.*\))?)")
+_TEST_LINE_RE = re.compile(
+    r"(?:Ran \d+ tests?.*|Exit Code:\s*-?\d+|FAILED \(.*\)|\bOK\b(?:\s*\(.*\))?|\bno tests ran\b.*|\d+\s+(?:passed|failed|errors?|skipped)(?:,\s*\d+\s+[A-Za-z_ ]+)*\s+in\s+[\d.]+s?)",
+    re.IGNORECASE,
+)
 _ERR_HINT_RE = re.compile(
     r"(?:^Error:|\[HARNESS (?:BLOCKED|VIOLATION)[^\]]*\]|\[PERMISSION DENIED\]|AssertionError|Traceback|FAILED)",
     re.IGNORECASE,
@@ -345,6 +349,7 @@ class AgenticSDLC:
         self._events: List[Dict[str, Any]] = []
         self._input_tokens: int = 0
         self._output_tokens: int = 0
+        self._total_tokens: int = 0
         self._estimated_cost_usd: float = 0.0
         self._subagent_traces: List[Dict[str, Any]] = []
 
@@ -789,52 +794,31 @@ class AgenticSDLC:
             return _invoke_with_hooks("write_code", {"path": norm_rel, "content": content}, _run)
 
         def run_tests(targets: Optional[List[str]] = None, full: bool = False) -> str:
-            """Run impacted unit tests or full unittest discovery inside the workspace."""
+            """Run impacted tests or the full test suite (`pytest` or `unittest`) inside the workspace."""
             def _run() -> str:
-                selected_targets: List[str] = []
-                if not full:
-                    candidates = targets if targets else self.last_impacted_tests
-                    for t in candidates or []:
-                        norm_t = _normalize_rel_path(t)
-                        try:
-                            resolved_t = _safe_ws_path(ws_root, norm_t)
-                            if resolved_t.is_file():
-                                selected_targets.append(norm_t)
-                        except ValueError:
-                            continue
-
-                if selected_targets and not full:
-                    cmd = [sys.executable, "-m", "unittest", "-v", *selected_targets]
-                else:
-                    cmd = [sys.executable, "-m", "unittest", "discover", "-v"]
-
-                timeout_sec = get_command_timeout(60)
-                try:
-                    res = subprocess.run(
-                        cmd,
-                        cwd=str(ws_root),
-                        stdin=subprocess.DEVNULL,
-                        capture_output=True,
-                        text=True,
-                        timeout=timeout_sec,
-                        env=_make_safe_env(),
-                    )
-                    output = f"Exit Code: {res.returncode}\n"
-                    if res.stdout:
-                        output += f"STDOUT:\n{res.stdout}\n"
-                    if res.stderr:
-                        output += f"STDERR:\n{res.stderr}\n"
-                except subprocess.TimeoutExpired:
-                    output = f"Exit Code: -1\nError: Test run timed out after {timeout_sec} seconds."
-                except Exception as exc:
-                    output = f"Exit Code: -1\nError running tests: {exc}"
-
-                passed = _unittest_passed(output)
+                candidates = targets if (targets and not full) else (None if full else self.last_impacted_tests)
+                result = run_workspace_tests(
+                    ws_root,
+                    targets=candidates,
+                    full=full,
+                    timeout_sec=get_command_timeout(60),
+                )
+                passed = bool(result["ok"])
+                output = str(result["output"])
                 AgenticStateStore(ws_root).update(
                     last_test_status={
                         "passed": passed,
-                        "targets": selected_targets if (selected_targets and not full) else ["discover"],
-                        "summary": output.splitlines()[0] if output else "",
+                        "runner": result["runner"],
+                        "counts": {
+                            "passed": result["passed"],
+                            "failed": result["failed"],
+                            "errors": result["errors"],
+                            "skipped": result["skipped"],
+                        },
+                        "exit_code": result["exit_code"],
+                        "targets": result["targets"],
+                        "summary": result["summary"],
+                        "failure_output": result["failure_output"],
                     }
                 )
                 if passed:
@@ -978,6 +962,8 @@ class AgenticSDLC:
 
         if "unittest" in parts:
             return _unittest_passed(output), output.strip()
+        if "pytest" in parts:
+            return bool(parse_pytest_output(output, exit_code=res.returncode)["ok"]), output.strip()
         return res.returncode == 0, output.strip()
 
     def _checkpoint_task(self, node: TaskNode) -> Optional[str]:
@@ -1034,6 +1020,7 @@ class AgenticSDLC:
             in_tok, out_tok, tot_tok = extract_usage_tokens(getattr(response, "usage_metadata", None))
             self._input_tokens += in_tok
             self._output_tokens += out_tok
+            self._total_tokens += tot_tok
             total_tokens += tot_tok
             self._estimated_cost_usd += estimate_cost_usd(self._last_model_used, in_tok, out_tok)
 
@@ -1208,9 +1195,10 @@ class AgenticSDLC:
         )
         contents = [types.Content(role="user", parts=[types.Part.from_text(text=replan_user)])]
         response = self._call_gemini(client, replan_sys, contents, [])
-        in_tok, out_tok, _tot_tok = extract_usage_tokens(getattr(response, "usage_metadata", None))
+        in_tok, out_tok, tot_tok = extract_usage_tokens(getattr(response, "usage_metadata", None))
         self._input_tokens += in_tok
         self._output_tokens += out_tok
+        self._total_tokens += tot_tok
         self._estimated_cost_usd += estimate_cost_usd(self._last_model_used, in_tok, out_tok)
 
         candidate = response.candidates[0] if response.candidates else None
@@ -1407,8 +1395,10 @@ class AgenticSDLC:
         self._fully_read_files = set()
         self._input_tokens = 0
         self._output_tokens = 0
+        self._total_tokens = 0
         self._estimated_cost_usd = 0.0
         self._subagent_traces = []
+        run_start_time = time.monotonic()
 
         snapshot = inspect_workspace_snapshot(self.workspace_dir)
         self.active_mode = self._determine_initial_mode(snapshot)
@@ -1490,7 +1480,6 @@ class AgenticSDLC:
                     },
                 )
 
-        start_time = time.time()
         total_tokens = 0
         steps_used = 0
         final_summary = ""
@@ -1530,6 +1519,10 @@ class AgenticSDLC:
                 )
                 if cancelled:
                     snap_after = inspect_workspace_snapshot(self.workspace_dir)
+                    cancelled_tokens = (
+                        max(total_tokens, self._total_tokens, self._input_tokens + self._output_tokens)
+                        + sum(int(t.get("total_tokens") or 0) for t in self._subagent_traces)
+                    )
                     return AgenticRunResult(
                         success=False,
                         status="cancelled",
@@ -1538,8 +1531,8 @@ class AgenticSDLC:
                         execution_authorization=self.execution_authorization,
                         summary="Cancelled by user.",
                         steps_used=steps_used,
-                        total_tokens=total_tokens,
-                        elapsed_sec=round(time.time() - start_time, 2),
+                        total_tokens=cancelled_tokens,
+                        elapsed_sec=round(time.monotonic() - run_start_time, 2),
                         artifacts_touched=list(self.changed_files),
                         mode_history=list(self.mode_history),
                         events=list(self._events),
@@ -1548,6 +1541,8 @@ class AgenticSDLC:
         except Exception as exc:
             snap_err = inspect_workspace_snapshot(self.workspace_dir)
             self._emit(on_event, {"type": "agentic_error", "error": str(exc)})
+            err_elapsed = round(time.monotonic() - run_start_time, 2)
+            err_self_tokens = max(total_tokens, self._total_tokens, self._input_tokens + self._output_tokens)
             err_trace = build_session_trace(
                 [
                     {
@@ -1556,13 +1551,14 @@ class AgenticSDLC:
                         "steps": steps_used,
                         "input_tokens": self._input_tokens,
                         "output_tokens": self._output_tokens,
-                        "total_tokens": total_tokens,
+                        "total_tokens": err_self_tokens,
                         "estimated_cost_usd": round(self._estimated_cost_usd, 6),
-                        "duration_s": round(time.time() - start_time, 2),
+                        "duration_s": err_elapsed,
                     },
                     *self._subagent_traces,
                 ]
             )
+            err_total_tokens = int(err_trace.get("totals", {}).get("total_tokens", err_self_tokens))
             return AgenticRunResult(
                 success=False,
                 status="failed",
@@ -1571,8 +1567,8 @@ class AgenticSDLC:
                 execution_authorization=self.execution_authorization,
                 summary=str(exc),
                 steps_used=steps_used,
-                total_tokens=total_tokens,
-                elapsed_sec=round(time.time() - start_time, 2),
+                total_tokens=err_total_tokens,
+                elapsed_sec=err_elapsed,
                 artifacts_touched=list(self.changed_files),
                 mode_history=list(self.mode_history),
                 events=list(self._events),
@@ -1604,7 +1600,8 @@ class AgenticSDLC:
         if final_status == "completed":
             AgenticStateStore(self.workspace_dir).update(pending_prompt="")
 
-        elapsed_sec = round(time.time() - start_time, 2)
+        elapsed_sec = round(time.monotonic() - run_start_time, 2)
+        agentic_self_tokens = max(total_tokens, self._total_tokens, self._input_tokens + self._output_tokens)
         run_trace = build_session_trace(
             [
                 {
@@ -1613,12 +1610,17 @@ class AgenticSDLC:
                     "steps": steps_used,
                     "input_tokens": self._input_tokens,
                     "output_tokens": self._output_tokens,
-                    "total_tokens": total_tokens,
+                    "total_tokens": agentic_self_tokens,
                     "estimated_cost_usd": round(self._estimated_cost_usd, 6),
                     "duration_s": elapsed_sec,
                 },
                 *self._subagent_traces,
             ]
+        )
+        run_total_tokens = int(run_trace.get("totals", {}).get("total_tokens", agentic_self_tokens))
+        resolved_summary = (
+            final_summary
+            or f"Total: {steps_used} steps, {run_total_tokens} tokens in {elapsed_sec}s."
         )
 
         self._emit(
@@ -1626,10 +1628,14 @@ class AgenticSDLC:
             {
                 "type": "agentic_done",
                 "status": final_status,
+                "ok": final_status in {"completed", "awaiting_plan_approval"},
                 "mode": self.active_mode,
                 "plan_approved": self.plan_approved,
                 "execution_authorization": self.execution_authorization,
+                "summary": resolved_summary,
                 "steps_used": steps_used,
+                "total_tokens": run_total_tokens,
+                "elapsed_sec": elapsed_sec,
                 "trace": run_trace,
             },
         )
@@ -1640,9 +1646,9 @@ class AgenticSDLC:
             mode=self.active_mode,
             plan_approved=self.plan_approved,
             execution_authorization=self.execution_authorization,
-            summary=final_summary or "Agentic run completed.",
+            summary=resolved_summary,
             steps_used=steps_used,
-            total_tokens=total_tokens,
+            total_tokens=run_total_tokens,
             elapsed_sec=elapsed_sec,
             artifacts_touched=list(self.changed_files),
             mode_history=list(self.mode_history),

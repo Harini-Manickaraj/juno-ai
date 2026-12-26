@@ -78,7 +78,7 @@ from harness.artifacts import inspect_workspace_snapshot  # noqa: E402
 from harness.loop import AgenticSDLC  # noqa: E402
 from harness.planner import TaskGraph  # noqa: E402
 from tooling.git_export import rollback_to_commit  # noqa: E402
-from tooling.knowledge_graph import CodeKnowledgeGraph  # noqa: E402
+from tooling.knowledge_graph import IGNORED_DIRS, CodeKnowledgeGraph  # noqa: E402
 from tooling.repo_context import load_repo_context  # noqa: E402
 
 ALLOWED_SAVE_EXTENSIONS = {".py", ".html", ".css", ".js", ".md", ".json", ".csv", ".txt"}
@@ -262,14 +262,18 @@ def _list_workspace_files() -> List[str]:
     ws = tools.get_workspace_dir()
     ws.mkdir(parents=True, exist_ok=True)
     files: List[str] = []
-    for p in sorted(ws.rglob("*")):
-        if (
-            p.is_file()
-            and ".git" not in p.parts
-            and "__pycache__" not in p.parts
-            and not any(tools._is_env_name(part) for part in p.relative_to(ws).parts)
-        ):
-            files.append(p.relative_to(ws).as_posix())
+    for root, dirs, filenames in os.walk(ws):
+        dirs[:] = sorted(
+            d
+            for d in dirs
+            if d.rstrip(". ").lower() not in IGNORED_DIRS and not tools._is_env_name(d)
+        )
+        rel_root = Path(root).relative_to(ws)
+        for fname in sorted(filenames):
+            if tools._is_env_name(fname):
+                continue
+            files.append((rel_root / fname).as_posix())
+    files.sort()
     return files
 
 
@@ -889,12 +893,27 @@ def get_file(path: str) -> Dict[str, Any]:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
 
 
+_DIFF_EXCLUDE_PATHSPECS = (
+    ":(exclude).factory",
+    ":(exclude).juno",
+    ":(exclude)venv",
+    ":(exclude).venv",
+    ":(exclude)env",
+    ":(exclude)node_modules",
+    ":(exclude)__pycache__",
+    ":(exclude).pytest_cache",
+    ":(exclude).ruff_cache",
+)
+
+
 @app.get("/api/diff")
 def get_diff() -> Dict[str, Any]:
     if _is_demo_mode():
         return {"diff": DEMO_DIFF}
     try:
-        res = tools._git("diff", "HEAD~1", "HEAD")
+        # Scope checkpoint diff to source changes made in the latest checkpoint,
+        # excluding internal metadata (.factory/.juno) and venv/cache directories.
+        res = tools._git("diff", "HEAD~1", "HEAD", "--", ".", *_DIFF_EXCLUDE_PATHSPECS)
         diff_text = res.stdout.strip() if res.returncode == 0 else ""
         return {"diff": diff_text or "No checkpoint diff available yet."}
     except Exception as exc:
@@ -1314,6 +1333,9 @@ async def start_factory(req: FactoryRunRequest) -> Dict[str, Any]:
                 effective_mode = "plan_only" if (req.pause_after_spec and not req.iterate) else req.mode
 
                 def on_agentic_event(ev: Dict[str, Any]) -> None:
+                    if ev.get("type") == "agentic_done":
+                        # Emitted once below with execution_mode and full result payload.
+                        return
                     if ev.get("type") == "tool_call" and isinstance(ev.get("args"), dict):
                         args = ev["args"]
                         fp = args.get("path") or args.get("file_path") or args.get("name") or ""

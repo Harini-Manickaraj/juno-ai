@@ -910,9 +910,13 @@ async function handleSlashCommand(rawPrompt) {
         const cmdOut = $('cmdOutput');
         if (cmdOut) cmdOut.textContent = res.output || '';
         const targets = Array.isArray(res.targets) ? res.targets.join(', ') : 'discover';
+        const runnerTag = res.runner ? `${res.runner} \u00b7 ` : '';
+        const detail = res.passed
+          ? (res.summary || 'All tests passed.')
+          : (res.failure_output || res.output || 'Tests failed.');
         addFeedText(
-          `Slash /test (${targets}):`,
-          res.passed ? 'All tests passed.' : (res.output || 'Tests failed.'),
+          `Slash /test (${runnerTag}${targets}):`,
+          detail,
           res.passed ? 'pass' : 'err'
         );
       } else {
