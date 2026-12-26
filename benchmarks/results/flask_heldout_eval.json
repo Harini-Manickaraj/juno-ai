@@ -1,0 +1,109 @@
+{
+  "benchmark": "Juno AI Real-World Held-Out Flask Evaluation",
+  "repo": "pallets/flask",
+  "evaluation_protocol": "blind_eval_against_official_commit_pytest_suite",
+  "kg_stats": {
+    "approximate": true,
+    "nodes": 998,
+    "edges": 2250
+  },
+  "runner": "tooling/test_runner.py (auto-detected pytest)",
+  "summary": {
+    "total_tasks": 5,
+    "passed_tasks": 4,
+    "failed_tasks": 1,
+    "pass_rate_pct": 80.0,
+    "pass_rate_label": "4/5 (80.0%)"
+  },
+  "tasks": [
+    {
+      "task_id": 1,
+      "commit": "fb541598",
+      "difficulty": "Easy",
+      "description": "Secret key rotation ordering",
+      "status": "PASS",
+      "pytest_passed": 130,
+      "pytest_total": 130,
+      "files_patched": [
+        "src/flask/sessions.py"
+      ]
+    },
+    {
+      "task_id": 2,
+      "commit": "7203feab",
+      "difficulty": "Easy-Med",
+      "description": "IPv6 SERVER_NAME parsing",
+      "status": "PASS",
+      "pytest_passed": 133,
+      "pytest_total": 133,
+      "files_patched": [
+        "src/flask/app.py"
+      ],
+      "notes": "Pre-Fix 3 max_steps_exceeded."
+    },
+    {
+      "task_id": 3,
+      "commit": "89992954",
+      "difficulty": "Easy-Med (feature)",
+      "description": "app.query / bp.query route decorator",
+      "status": "PASS",
+      "pytest_passed": 134,
+      "pytest_total": 134,
+      "pytest_runtime_sec": 1.2,
+      "files_patched": [
+        "src/flask/sansio/scaffold.py",
+        "src/flask/views.py"
+      ],
+      "runs": {
+        "pre_fix_4": {
+          "steps_used": 50,
+          "max_steps": 50,
+          "terminal_status": "max_steps_exceeded",
+          "files_patched": [
+            "src/flask/sansio/scaffold.py"
+          ]
+        },
+        "post_fix_4": {
+          "juno_commit": "ed4d3bf",
+          "steps_used": 23,
+          "max_steps": 50,
+          "terminal_status": "Agentic SDLC · Done",
+          "files_patched": [
+            "src/flask/sansio/scaffold.py",
+            "src/flask/views.py"
+          ],
+          "step_reduction_pct": 54.0
+        }
+      }
+    },
+    {
+      "task_id": 4,
+      "commit": "e82db2ca",
+      "difficulty": "Medium",
+      "description": "provide_automatic_options override",
+      "status": "PASS",
+      "pytest_passed": 262,
+      "pytest_total": 262,
+      "files_patched": [
+        "src/flask/sansio/app.py"
+      ],
+      "review_artifact": "REVIEW.md",
+      "estimated_cost_usd": 0.0886,
+      "notes": "Clean Fix 3 completion + REVIEW.md (~$0.0886)."
+    },
+    {
+      "task_id": 5,
+      "commit": "4995a775",
+      "difficulty": "Hard",
+      "description": "subdomain_matching=False & host_matching=True with SERVER_NAME",
+      "status": "FAIL",
+      "outcome": "partial_fix",
+      "pytest_passed": 189,
+      "pytest_total": 190,
+      "files_patched": [
+        "src/flask/app.py"
+      ],
+      "notes": "Fixed host_matching=True, missed Werkzeug default_subdomain or \"\" workaround."
+    }
+  ]
+}
