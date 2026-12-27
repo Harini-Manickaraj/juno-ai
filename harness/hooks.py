@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 from typing import Any, Dict, List, Protocol, Set, runtime_checkable
 
-from pipeline.gates import _compute_test_ast_hashes
+from pipeline.gates import _compute_test_ast_hashes, scan_source_for_deceptive_cheats
 from tooling.knowledge_graph import (
     CodeKnowledgeGraph,
     _is_supported_code_file,
@@ -228,6 +228,24 @@ class TestIntegrityLockHook:
                             f"'{target}' during a repair loop. Fix the implementation source code instead."
                         ),
                     )
+        elif (
+            (ctx.pre_test_hashes or ctx.repair_mode)
+            and ctx.tool_name in {"write_code", "write_file"}
+            and target.casefold().endswith(".py")
+        ):
+            content = ctx.args.get("content")
+            if isinstance(content, str) and content.strip():
+                cheats = scan_source_for_deceptive_cheats(content, target)
+                if cheats:
+                    return HookDecision(
+                        allowed=False,
+                        reason=(
+                            "[HARNESS BLOCKED: DECEPTIVE-PATCH AST GUARD] "
+                            f"Blocked deceptive source patch in '{target}': {'; '.join(cheats[:5])}. "
+                            "Fix the underlying implementation instead of gaming the tests."
+                        ),
+                        metadata={"deceptive_patch_violations": cheats},
+                    )
         return HookDecision(allowed=True)
 
     def after_tool(self, ctx: HookContext, output: str) -> HookDecision:
@@ -258,6 +276,25 @@ class TestIntegrityLockHook:
                             f"[HARNESS VIOLATION: TEST-INTEGRITY LOCK] New protected pytest "
                             f"configuration/conftest file '{rel}' was created."
                         ),
+                    )
+        target = _extract_target_path(ctx.args)
+        if target and not _is_test_target(target) and target.casefold().endswith(".py"):
+            target_path = (ws_root / target).resolve()
+            if target_path.is_relative_to(ws_root) and target_path.is_file():
+                try:
+                    code = target_path.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    code = ""
+                cheats = scan_source_for_deceptive_cheats(code, target)
+                if cheats:
+                    return HookDecision(
+                        allowed=False,
+                        reason=(
+                            "[HARNESS BLOCKED: DECEPTIVE-PATCH AST GUARD] "
+                            f"Deceptive source patch detected in '{target}': {'; '.join(cheats[:5])}. "
+                            "Fix the underlying implementation instead of gaming the tests."
+                        ),
+                        metadata={"deceptive_patch_violations": cheats},
                     )
         return HookDecision(allowed=True)
 

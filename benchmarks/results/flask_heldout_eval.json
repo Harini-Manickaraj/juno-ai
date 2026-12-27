@@ -1,7 +1,9 @@
 {
-  "benchmark": "Juno AI Real-World Held-Out Flask Evaluation",
+  "benchmark": "Juno AI 5-Commit Flask Development/Diagnostic Set",
   "repo": "pallets/flask",
-  "evaluation_protocol": "blind_eval_against_official_commit_pytest_suite",
+  "evaluation_protocol": "blind_per_commit_grading_dev_diagnostic_set",
+  "grading_protocol": "Before run: git checkout <commit>~1 (target commit tests withheld). After Juno finished: git checkout <commit> -- tests/... only, then run the official pytest suite.",
+  "set_notes": "Development/diagnostic set: Fix 3 and Fix 4 harness improvements were iterated during these runs, so this is not a strictly frozen held-out benchmark.",
   "kg_stats": {
     "approximate": true,
     "nodes": 998,

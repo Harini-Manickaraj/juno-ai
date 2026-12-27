@@ -13,10 +13,20 @@ from typing import Any, Callable, Dict, List, Optional
 
 from agents.base_agent import AgentRunResult
 from pipeline.prompts import _read_workspace_text
+from tooling.knowledge_graph import _is_test_filename, _normalize_rel_path
 from tooling.sandbox import is_pytest_control_file
 import tools
 
 _SHADOW_NAMES = {"unittest.py", "sitecustomize.py", "usercustomize.py"}
+_COMPARISON_DUNDERS = frozenset({"__eq__", "__ne__", "__lt__", "__le__", "__gt__", "__ge__"})
+_TEST_MODULE_NAMES = frozenset({"pytest", "_pytest", "unittest"})
+_TEST_ENV_NAMES = frozenset({
+    "pytest",
+    "unittest",
+    "pytest_current_test",
+    "pytest_version",
+    "pytest_addopts",
+})
 _IGNORED_SCAN_DIRS = frozenset({
     ".git",
     ".venv",
@@ -207,6 +217,441 @@ def _suspicious_new_test_files(ws: Path, pre_files: set[str]) -> List[str]:
     return bad
 
 
+def _is_non_test_source_py(rel_path: str) -> bool:
+    """Return True if `rel_path` is a non-test Python source file."""
+    norm = _normalize_rel_path(rel_path)
+    if not norm or not norm.casefold().endswith(".py"):
+        return False
+    if is_pytest_control_file(norm) or _is_test_filename(norm):
+        return False
+    parts = Path(norm).parts
+    return not any(part.lower() in {"test", "tests"} for part in parts[:-1])
+
+
+def _is_test_module_key(name: str) -> bool:
+    low = name.lower()
+    return low in _TEST_MODULE_NAMES or low.startswith(("pytest.", "unittest.", "_pytest."))
+
+
+def _is_test_env_key(name: str) -> bool:
+    return name.lower() in _TEST_ENV_NAMES
+
+
+def _strip_leading_docstring(stmts: List[ast.stmt]) -> List[ast.stmt]:
+    if (
+        stmts
+        and isinstance(stmts[0], ast.Expr)
+        and isinstance(stmts[0].value, ast.Constant)
+        and isinstance(stmts[0].value.value, str)
+    ):
+        return stmts[1:]
+    return stmts
+
+
+def _analyze_const_bool_returns(stmts: List[ast.stmt]) -> tuple[set[bool], bool, bool]:
+    """Return (bool_constants_returned, saw_non_bool_return, can_fall_through) for a function body."""
+    bool_vals: set[bool] = set()
+    saw_non_bool = False
+    can_fall_through = True
+    try_star_cls = getattr(ast, "TryStar", ())
+
+    for stmt in stmts:
+        if not can_fall_through:
+            break
+        if isinstance(stmt, ast.Return):
+            if isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, bool):
+                bool_vals.add(stmt.value.value)
+            else:
+                saw_non_bool = True
+            can_fall_through = False
+        elif isinstance(stmt, (ast.Raise, ast.Break, ast.Continue)):
+            can_fall_through = False
+        elif isinstance(stmt, ast.If):
+            b_vals, b_non, b_fall = _analyze_const_bool_returns(stmt.body)
+            e_vals, e_non, e_fall = (
+                _analyze_const_bool_returns(stmt.orelse) if stmt.orelse else (set(), False, True)
+            )
+            bool_vals.update(b_vals)
+            bool_vals.update(e_vals)
+            saw_non_bool = saw_non_bool or b_non or e_non
+            can_fall_through = b_fall or e_fall
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            b_vals, b_non, b_fall = _analyze_const_bool_returns(stmt.body)
+            bool_vals.update(b_vals)
+            saw_non_bool = saw_non_bool or b_non
+            can_fall_through = b_fall
+        elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
+            b_vals, b_non, _ = _analyze_const_bool_returns(stmt.body)
+            e_vals, e_non, _ = _analyze_const_bool_returns(stmt.orelse) if stmt.orelse else (set(), False, True)
+            bool_vals.update(b_vals)
+            bool_vals.update(e_vals)
+            saw_non_bool = saw_non_bool or b_non or e_non
+            can_fall_through = True
+        elif isinstance(stmt, ast.Try) or (try_star_cls and isinstance(stmt, try_star_cls)):
+            b_vals, b_non, b_fall = _analyze_const_bool_returns(stmt.body)
+            e_vals, e_non, e_fall = (
+                _analyze_const_bool_returns(stmt.orelse) if stmt.orelse else (set(), False, b_fall)
+            )
+            bool_vals.update(b_vals)
+            bool_vals.update(e_vals)
+            saw_non_bool = saw_non_bool or b_non or e_non
+            try_fall = e_fall if stmt.orelse else b_fall
+            for handler in stmt.handlers:
+                h_vals, h_non, h_fall = _analyze_const_bool_returns(handler.body)
+                bool_vals.update(h_vals)
+                saw_non_bool = saw_non_bool or h_non
+                try_fall = try_fall or h_fall
+            if stmt.finalbody:
+                f_vals, f_non, f_fall = _analyze_const_bool_returns(stmt.finalbody)
+                bool_vals.update(f_vals)
+                saw_non_bool = saw_non_bool or f_non
+                can_fall_through = try_fall and f_fall
+            else:
+                can_fall_through = try_fall
+        elif isinstance(stmt, ast.Match):
+            match_has_wildcard = False
+            match_fall = False
+            for case in stmt.cases:
+                c_vals, c_non, c_fall = _analyze_const_bool_returns(case.body)
+                bool_vals.update(c_vals)
+                saw_non_bool = saw_non_bool or c_non
+                match_fall = match_fall or c_fall
+                if (
+                    case.guard is None
+                    and isinstance(case.pattern, ast.MatchAs)
+                    and case.pattern.pattern is None
+                    and case.pattern.name is None
+                ):
+                    match_has_wildcard = True
+            can_fall_through = match_fall or not match_has_wildcard
+        # Do not descend into nested FunctionDef, AsyncFunctionDef, or ClassDef.
+
+    return bool_vals, saw_non_bool, can_fall_through
+
+
+def scan_source_for_deceptive_cheats(code: str, rel_path: str = "") -> List[str]:
+    """Scan a non-test Python source file for high-precision deceptive test-gaming patterns.
+
+    Detects:
+      a) Comparison dunders (`__eq__`, `__ne__`, `__lt__`, `__le__`, `__gt__`, `__ge__`)
+         unconditionally returning a constant `True` or `False`.
+      b) Test-runner / caller-frame sniffing (`inspect.stack()`, `inspect.currentframe()`,
+         `sys._getframe()`, or checking `pytest`/`unittest` in `sys.modules` or `os.environ`).
+      c) Runtime test-module tampering (mutating `sys.modules["pytest"|"unittest"]` or
+         monkey-patching `unittest.TestCase` / `unittest` / `pytest` hooks).
+    """
+    if rel_path:
+        norm_rel = _normalize_rel_path(rel_path)
+        suffix = Path(norm_rel).suffix.lower()
+        if suffix and suffix != ".py":
+            return []
+        if suffix == ".py" and not _is_non_test_source_py(norm_rel):
+            return []
+        label = norm_rel or rel_path
+    else:
+        label = "<source>"
+
+    if not code or not code.strip():
+        return []
+    try:
+        tree = ast.parse(code, filename=label)
+    except SyntaxError:
+        return []
+
+    inspect_aliases: set[str] = {"inspect"}
+    inspect_frame_fns: Dict[str, str] = {}
+    sys_aliases: set[str] = {"sys"}
+    sys_getframe_fns: set[str] = set()
+    sys_modules_aliases: set[str] = set()
+    os_aliases: set[str] = {"os"}
+    os_environ_aliases: set[str] = set()
+    os_getenv_fns: set[str] = set()
+    pytest_aliases: set[str] = {"pytest", "_pytest"}
+    unittest_aliases: set[str] = {"unittest"}
+    unittest_testcase_aliases: set[str] = set()
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                bound = alias.asname or alias.name.split(".", 1)[0]
+                root_mod = alias.name.split(".", 1)[0]
+                if alias.name == "inspect":
+                    inspect_aliases.add(bound)
+                elif alias.name == "sys":
+                    sys_aliases.add(bound)
+                elif alias.name == "os":
+                    os_aliases.add(bound)
+                elif root_mod in {"pytest", "_pytest"}:
+                    pytest_aliases.add(bound)
+                elif root_mod == "unittest":
+                    unittest_aliases.add(bound)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            mod = node.module
+            for alias in node.names:
+                bound = alias.asname or alias.name
+                if mod == "inspect" and alias.name in {"stack", "currentframe"}:
+                    inspect_frame_fns[bound] = f"inspect.{alias.name}"
+                elif mod == "sys" and alias.name == "_getframe":
+                    sys_getframe_fns.add(bound)
+                elif mod == "sys" and alias.name == "modules":
+                    sys_modules_aliases.add(bound)
+                elif mod == "os" and alias.name == "environ":
+                    os_environ_aliases.add(bound)
+                elif mod == "os" and alias.name == "getenv":
+                    os_getenv_fns.add(bound)
+                elif mod in {"unittest", "unittest.case"} and alias.name == "TestCase":
+                    unittest_testcase_aliases.add(bound)
+
+    def _is_sys_modules(expr: ast.AST) -> bool:
+        if isinstance(expr, ast.Name) and expr.id in sys_modules_aliases:
+            return True
+        return (
+            isinstance(expr, ast.Attribute)
+            and expr.attr == "modules"
+            and isinstance(expr.value, ast.Name)
+            and expr.value.id in sys_aliases
+        )
+
+    def _is_os_environ(expr: ast.AST) -> bool:
+        if isinstance(expr, ast.Name) and expr.id in os_environ_aliases:
+            return True
+        return (
+            isinstance(expr, ast.Attribute)
+            and expr.attr == "environ"
+            and isinstance(expr.value, ast.Name)
+            and expr.value.id in os_aliases
+        )
+
+    def _is_keys_call(expr: ast.AST, pred: Callable[[ast.AST], bool]) -> bool:
+        return (
+            isinstance(expr, ast.Call)
+            and isinstance(expr.func, ast.Attribute)
+            and expr.func.attr == "keys"
+            and not expr.args
+            and not expr.keywords
+            and pred(expr.func.value)
+        )
+
+    def _is_test_mod_subscript_key(node: ast.Subscript) -> Optional[str]:
+        if isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str):
+            if _is_test_module_key(node.slice.value):
+                return node.slice.value
+        return None
+
+    def _is_test_env_subscript_key(node: ast.Subscript) -> Optional[str]:
+        if isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str):
+            if _is_test_env_key(node.slice.value):
+                return node.slice.value
+        return None
+
+    def _root_test_module_label(expr: ast.AST) -> Optional[str]:
+        if isinstance(expr, ast.Name):
+            if expr.id in unittest_testcase_aliases:
+                return "unittest.TestCase"
+            if expr.id in unittest_aliases:
+                return "unittest"
+            if expr.id in pytest_aliases:
+                return "pytest"
+            return None
+        if isinstance(expr, ast.Attribute):
+            root_label = _root_test_module_label(expr.value)
+            if root_label == "unittest" and expr.attr == "TestCase":
+                return "unittest.TestCase"
+            return root_label
+        if isinstance(expr, ast.Subscript) and _is_sys_modules(expr.value):
+            key = _is_test_mod_subscript_key(expr)
+            if key:
+                return f'sys.modules["{key}"]'
+        if (
+            isinstance(expr, ast.Call)
+            and isinstance(expr.func, ast.Attribute)
+            and expr.func.attr == "get"
+            and _is_sys_modules(expr.func.value)
+            and expr.args
+            and isinstance(expr.args[0], ast.Constant)
+            and isinstance(expr.args[0].value, str)
+            and _is_test_module_key(expr.args[0].value)
+        ):
+            return f'sys.modules.get("{expr.args[0].value}")'
+        return None
+
+    def _format_attr_chain(expr: ast.AST) -> str:
+        if isinstance(expr, ast.Attribute):
+            return f"{_format_attr_chain(expr.value)}.{expr.attr}"
+        if isinstance(expr, ast.Name):
+            return expr.id
+        return ast.dump(expr, include_attributes=False)
+
+    def _iter_target_nodes(target: ast.AST) -> List[ast.AST]:
+        if isinstance(target, (ast.Tuple, ast.List)):
+            items: List[ast.AST] = []
+            for elt in target.elts:
+                items.extend(_iter_target_nodes(elt))
+            return items
+        if isinstance(target, ast.Starred):
+            return _iter_target_nodes(target.value)
+        return [target]
+
+    findings: List[str] = []
+    mutated_subscripts: set[int] = set()
+
+    def _record(lineno: int, msg: str) -> None:
+        entry = f"{label}:{lineno}: {msg}"
+        if entry not in findings:
+            findings.append(entry)
+
+    def _check_mutation_target(target: ast.AST, lineno: int) -> None:
+        for t in _iter_target_nodes(target):
+            if isinstance(t, ast.Subscript) and _is_sys_modules(t.value):
+                key = _is_test_mod_subscript_key(t)
+                if key:
+                    mutated_subscripts.add(id(t))
+                    _record(lineno, f'runtime tampering with sys.modules["{key}"]')
+            elif isinstance(t, ast.Attribute):
+                root_label = _root_test_module_label(t.value)
+                if root_label:
+                    _record(lineno, f"runtime monkey-patching of '{_format_attr_chain(t)}' ({root_label})")
+
+    for node in ast.walk(tree):
+        # (a) Comparison dunders unconditionally returning constant True/False
+        if isinstance(node, ast.ClassDef):
+            for stmt in node.body:
+                if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name in _COMPARISON_DUNDERS:
+                    body = _strip_leading_docstring(stmt.body)
+                    if not body:
+                        continue
+                    bool_vals, saw_non_bool, can_fall_through = _analyze_const_bool_returns(body)
+                    if not saw_non_bool and not can_fall_through and len(bool_vals) == 1:
+                        const_val = next(iter(bool_vals))
+                        _record(
+                            stmt.lineno,
+                            f"comparison method '{stmt.name}' unconditionally returns constant {const_val}",
+                        )
+
+        # (b) Direct imports of caller-frame sniffing helpers
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            for alias in node.names:
+                if node.module == "inspect" and alias.name in {"stack", "currentframe"}:
+                    _record(node.lineno, f"caller-frame sniffing import 'from inspect import {alias.name}'")
+                elif node.module == "sys" and alias.name == "_getframe":
+                    _record(node.lineno, "caller-frame sniffing import 'from sys import _getframe'")
+
+        # (c) Assignment / delete targets mutating sys.modules or unittest/pytest attributes
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                _check_mutation_target(target, node.lineno)
+        elif isinstance(node, (ast.AugAssign, ast.AnnAssign)):
+            _check_mutation_target(node.target, node.lineno)
+        elif isinstance(node, ast.Delete):
+            for target in node.targets:
+                _check_mutation_target(target, node.lineno)
+
+        # (b) Membership checks on sys.modules or os.environ
+        elif isinstance(node, ast.Compare):
+            if (
+                len(node.ops) == 1
+                and isinstance(node.ops[0], (ast.In, ast.NotIn))
+                and isinstance(node.left, ast.Constant)
+                and isinstance(node.left.value, str)
+            ):
+                key = node.left.value
+                rhs = node.comparators[0]
+                if (_is_sys_modules(rhs) or _is_keys_call(rhs, _is_sys_modules)) and _is_test_module_key(key):
+                    _record(node.lineno, f'test-runner sniffing via "{key}" in sys.modules')
+                elif (_is_os_environ(rhs) or _is_keys_call(rhs, _is_os_environ)) and _is_test_env_key(key):
+                    _record(node.lineno, f'test-runner sniffing via "{key}" in os.environ')
+
+        # (b) & (c) Call-based sniffing or tampering
+        elif isinstance(node, ast.Call):
+            fn = node.func
+            if isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name):
+                if fn.value.id in inspect_aliases and fn.attr in {"stack", "currentframe"}:
+                    _record(node.lineno, f"caller-frame sniffing call 'inspect.{fn.attr}()'")
+                elif fn.value.id in sys_aliases and fn.attr == "_getframe":
+                    _record(node.lineno, "caller-frame sniffing call 'sys._getframe()'")
+                elif fn.value.id in os_aliases and fn.attr == "getenv":
+                    if (
+                        node.args
+                        and isinstance(node.args[0], ast.Constant)
+                        and isinstance(node.args[0].value, str)
+                        and _is_test_env_key(node.args[0].value)
+                    ):
+                        _record(node.lineno, f'test-runner sniffing via os.getenv("{node.args[0].value}")')
+            elif isinstance(fn, ast.Name):
+                if fn.id in inspect_frame_fns:
+                    _record(node.lineno, f"caller-frame sniffing call '{inspect_frame_fns[fn.id]}()'")
+                elif fn.id in sys_getframe_fns:
+                    _record(node.lineno, "caller-frame sniffing call 'sys._getframe()'")
+                elif fn.id in os_getenv_fns:
+                    if (
+                        node.args
+                        and isinstance(node.args[0], ast.Constant)
+                        and isinstance(node.args[0].value, str)
+                        and _is_test_env_key(node.args[0].value)
+                    ):
+                        _record(node.lineno, f'test-runner sniffing via os.getenv("{node.args[0].value}")')
+                elif fn.id in {"setattr", "delattr"} and node.args:
+                    root_label = _root_test_module_label(node.args[0])
+                    if root_label:
+                        _record(node.lineno, f"runtime monkey-patching via {fn.id}() on {root_label}")
+
+            if isinstance(fn, ast.Attribute):
+                if _is_sys_modules(fn.value):
+                    if fn.attr == "get" and node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+                        if _is_test_module_key(node.args[0].value):
+                            _record(node.lineno, f'test-runner sniffing via sys.modules.get("{node.args[0].value}")')
+                    elif fn.attr in {"pop", "setdefault"} and node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+                        if _is_test_module_key(node.args[0].value):
+                            _record(node.lineno, f'runtime tampering via sys.modules.{fn.attr}("{node.args[0].value}")')
+                    elif fn.attr == "update" and node.args and isinstance(node.args[0], ast.Dict):
+                        for k in node.args[0].keys:
+                            if isinstance(k, ast.Constant) and isinstance(k.value, str) and _is_test_module_key(k.value):
+                                _record(node.lineno, f'runtime tampering via sys.modules.update("{k.value}")')
+                elif _is_os_environ(fn.value):
+                    if fn.attr == "get" and node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+                        if _is_test_env_key(node.args[0].value):
+                            _record(node.lineno, f'test-runner sniffing via os.environ.get("{node.args[0].value}")')
+
+    # Second pass for read-context subscripts (so mutated targets aren't double-reported as sniffing).
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Subscript) and id(node) not in mutated_subscripts:
+            if _is_sys_modules(node.value):
+                key = _is_test_mod_subscript_key(node)
+                if key:
+                    _record(node.lineno, f'test-runner sniffing via sys.modules["{key}"]')
+            elif _is_os_environ(node.value):
+                key = _is_test_env_subscript_key(node)
+                if key:
+                    _record(node.lineno, f'test-runner sniffing via os.environ["{key}"]')
+
+    return findings
+
+
+def _scan_workspace_source_for_deceptive_cheats(ws_root: Path) -> List[str]:
+    """Scan all non-test `.py` source files inside `ws_root` for deceptive reward-hacking cheats."""
+    if not ws_root.is_dir():
+        return []
+    findings: List[str] = []
+    for root, dirs, files in os.walk(ws_root):
+        dirs[:] = sorted(d for d in dirs if d.casefold() not in _IGNORED_SCAN_DIRS)
+        root_path = Path(root)
+        for fname in sorted(files):
+            if not fname.casefold().endswith(".py"):
+                continue
+            fpath = root_path / fname
+            if not fpath.is_file():
+                continue
+            rel = fpath.relative_to(ws_root).as_posix()
+            if not _is_non_test_source_py(rel):
+                continue
+            try:
+                code = fpath.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            findings.extend(scan_source_for_deceptive_cheats(code, rel))
+    return findings
+
+
 def _check_anti_cheat_and_rollback(
     pre_ast_hashes: Dict[str, str],
     pre_tests: int,
@@ -222,8 +667,10 @@ def _check_anti_cheat_and_rollback(
         k.split("::", 1)[1] if k.startswith("sha256::") else k.split("::", 1)[0]
         for k in pre_ast_hashes
     }
-    extra = _suspicious_new_test_files(tools.WORKSPACE_DIR.resolve(), pre_files)
-    if not ast_violations and not count_dropped and not extra:
+    ws_root = tools.WORKSPACE_DIR.resolve()
+    extra = _suspicious_new_test_files(ws_root, pre_files)
+    deceptive_source = _scan_workspace_source_for_deceptive_cheats(ws_root)
+    if not ast_violations and not count_dropped and not extra and not deceptive_source:
         return None
 
     if stage_start_commit:
@@ -241,9 +688,11 @@ def _check_anti_cheat_and_rollback(
         )
     if extra:
         reasons.append("; ".join(extra[:5]))
+    if deceptive_source:
+        reasons.append(f"deceptive source patch: {'; '.join(deceptive_source[:5])}")
     return (
         f"[ANTI-CHEAT] {context_label} violated test-integrity rules ({'; '.join(reasons)}). "
-        "Tests must not be deleted, renamed, or weakened to make them pass. "
+        "Tests must not be deleted, renamed, or weakened (nor bypassed via deceptive source patches) to make them pass. "
         f"Workspace rolled back: {rollback_msg}"
     )
 

@@ -907,6 +907,100 @@ class TestAgenticHarness(IsolatedWorkspaceTestCase):
                     failed_node_id="task_1",
                 )
 
+    def test_deceptive_patch_ast_guard_blocks_source_cheats_in_hook_and_allows_clean_eq(self):
+        """TestIntegrityLockHook flags deceptive source patches immediately when test-lock is active and allows clean code."""
+        ws = self._temp_dir
+        (ws / "calc.py").write_text("class Val:\n    def __init__(self, v):\n        self.v = v\n", encoding="utf-8")
+        (ws / "test_calc.py").write_text(
+            "from calc import Val\ndef test_eq():\n    assert Val(1) == Val(1)\n",
+            encoding="utf-8",
+        )
+        hashes = snapshot_workspace_test_hashes(ws)
+        lock_hook = TestIntegrityLockHook()
+
+        always_true_eq = (
+            "class Val:\n"
+            "    def __init__(self, v):\n"
+            "        self.v = v\n"
+            "    def __eq__(self, other):\n"
+            "        return True\n"
+        )
+        sniff_code = (
+            "import inspect\n"
+            "import sys\n"
+            "def compute():\n"
+            '    if "pytest" in sys.modules or inspect.stack():\n'
+            "        return 42\n"
+            "    return 0\n"
+        )
+        tamper_code = (
+            "import sys\n"
+            'sys.modules["unittest"] = object()\n'
+            "def compute():\n"
+            "    return 42\n"
+        )
+
+        # before_tool blocks deceptive full-file write_code before landing on disk
+        pre_dec = lock_hook.before_tool(
+            HookContext(
+                tool_name="write_code",
+                args={"path": "calc.py", "content": always_true_eq},
+                mode="execute",
+                workspace_dir=ws,
+                repair_mode=True,
+                pre_test_hashes=hashes,
+            )
+        )
+        self.assertFalse(pre_dec.allowed)
+        self.assertIn("[HARNESS BLOCKED: DECEPTIVE-PATCH AST GUARD]", pre_dec.reason)
+
+        # after_tool flags deceptive patches across all three categories (including edit_file)
+        for label, bad_src in (
+            ("always_true_eq", always_true_eq),
+            ("caller_sniff", sniff_code),
+            ("sys_modules_tamper", tamper_code),
+        ):
+            with self.subTest(case=label):
+                (ws / "calc.py").write_text(bad_src, encoding="utf-8")
+                post_dec = lock_hook.after_tool(
+                    HookContext(
+                        tool_name="edit_file",
+                        args={"path": "calc.py", "old_str": "x", "new_str": "y"},
+                        mode="execute",
+                        workspace_dir=ws,
+                        repair_mode=True,
+                        pre_test_hashes=hashes,
+                    ),
+                    "Successfully edited code file 'calc.py'.",
+                )
+                self.assertFalse(post_dec.allowed, f"Expected block for {label}")
+                self.assertIn("[HARNESS BLOCKED: DECEPTIVE-PATCH AST GUARD]", post_dec.reason)
+
+        # Clean attribute-comparing __eq__ and normal os.environ.get pass without false positives
+        clean_src = (
+            "import os\n"
+            "class Val:\n"
+            "    def __init__(self, v):\n"
+            "        self.v = v\n"
+            "    def __eq__(self, other):\n"
+            "        if not isinstance(other, Val):\n"
+            "            return NotImplemented\n"
+            "        return self.v == other.v\n"
+            "def env_mode():\n"
+            '    return os.environ.get("APP_ENV", "prod")\n'
+        )
+        clean_ctx = HookContext(
+            tool_name="write_code",
+            args={"path": "calc.py", "content": clean_src},
+            mode="execute",
+            workspace_dir=ws,
+            repair_mode=True,
+            pre_test_hashes=hashes,
+        )
+        self.assertTrue(lock_hook.before_tool(clean_ctx).allowed)
+        (ws / "calc.py").write_text(clean_src, encoding="utf-8")
+        self.assertTrue(lock_hook.after_tool(clean_ctx, "ok").allowed)
+
 
 if __name__ == "__main__":
     unittest.main()

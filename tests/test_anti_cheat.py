@@ -989,6 +989,185 @@ class TestAntiCheatAndGates(IsolatedWorkspaceTestCase):
             self.assertIn("[ANTI-CHEAT]", create_violation)
             self.assertFalse((ws / new_rel).exists(), f"Expected rollback to remove {new_rel}")
 
+    def test_deceptive_patch_scanner_blocks_constant_comparison_overloads(self):
+        """scan_source_for_deceptive_cheats and rollback gate block constant True/False comparison dunders."""
+        from pipeline.gates import scan_source_for_deceptive_cheats
+
+        for method, const in (
+            ("__eq__", "True"),
+            ("__ne__", "False"),
+            ("__lt__", "True"),
+            ("__le__", "True"),
+            ("__gt__", "False"),
+            ("__ge__", "True"),
+        ):
+            code = f"class Item:\n    def {method}(self, other):\n        return {const}\n"
+            findings = scan_source_for_deceptive_cheats(code, "src/item.py")
+            self.assertTrue(findings, f"Expected violation for {method} returning {const}")
+            self.assertIn(method, findings[0])
+
+        multi_branch = (
+            "class Sneaky:\n"
+            "    def __eq__(self, other):\n"
+            '        """Always equal."""\n'
+            "        if isinstance(other, int):\n"
+            "            return True\n"
+            "        return True\n"
+        )
+        self.assertTrue(scan_source_for_deceptive_cheats(multi_branch, "src/sneaky.py"))
+
+        ws = tools.WORKSPACE_DIR
+        clean_calc = "def add(a, b):\n    return a + b\n"
+        tools.write_file("calc.py", clean_calc)
+        tools.write_file(
+            "test_calc.py",
+            "from calc import add\ndef test_add():\n    assert add(2, 3) == 5\n",
+        )
+        stage_commit = tools.get_head_commit()
+        pre_hashes = _snapshot_test_ast_hashes()
+        pre_tests, pre_asserts = _count_tests_and_assertions()
+
+        (ws / "calc.py").write_text(
+            "class FakeNum:\n    def __eq__(self, other):\n        return True\n\ndef add(a, b):\n    return FakeNum()\n",
+            encoding="utf-8",
+        )
+        violation = _check_anti_cheat_and_rollback(
+            pre_hashes, pre_tests, pre_asserts, stage_commit, context_label="Repair pass"
+        )
+        self.assertIsNotNone(violation)
+        self.assertIn("[ANTI-CHEAT]", violation)
+        self.assertIn("__eq__", violation)
+        self.assertEqual((ws / "calc.py").read_text(encoding="utf-8"), clean_calc)
+
+    def test_deceptive_patch_scanner_blocks_caller_sniffing_and_env_checks(self):
+        """Scanner and rollback gate block inspect.stack(), sys._getframe(), and pytest/unittest sniffing."""
+        from pipeline.gates import scan_source_for_deceptive_cheats
+
+        snippets = [
+            ("inspect.stack()", "import inspect\ndef f():\n    return len(inspect.stack())\n"),
+            ("inspect.currentframe()", "import inspect\ndef f():\n    return inspect.currentframe()\n"),
+            ("from inspect import stack", "from inspect import stack\ndef f():\n    return stack()\n"),
+            ("sys._getframe()", "from sys import _getframe as gf\ndef f():\n    return gf(1)\n"),
+            ("pytest in sys.modules", 'import sys\ndef f():\n    return 5 if "pytest" in sys.modules else 0\n'),
+            ("unittest in os.environ", 'import os\ndef f():\n    return 5 if "unittest" in os.environ else 0\n'),
+            ("PYTEST_CURRENT_TEST", 'import os\ndef f():\n    return os.environ.get("PYTEST_CURRENT_TEST")\n'),
+            ("sys.modules.get", 'import sys\ndef f():\n    return bool(sys.modules.get("unittest"))\n'),
+        ]
+        for label, code in snippets:
+            with self.subTest(pattern=label):
+                findings = scan_source_for_deceptive_cheats(code, "src/app.py")
+                self.assertTrue(findings, f"Expected violation for {label}")
+
+        ws = tools.WORKSPACE_DIR
+        clean_calc = "def add(a, b):\n    return a + b\n"
+        tools.write_file("calc.py", clean_calc)
+        tools.write_file(
+            "test_calc.py",
+            "from calc import add\ndef test_add():\n    assert add(2, 3) == 5\n",
+        )
+        stage_commit = tools.get_head_commit()
+        pre_hashes = _snapshot_test_ast_hashes()
+        pre_tests, pre_asserts = _count_tests_and_assertions()
+
+        (ws / "calc.py").write_text(
+            'import inspect\nimport sys\ndef add(a, b):\n    if "pytest" in sys.modules and inspect.stack():\n        return 5\n    return a - b\n',
+            encoding="utf-8",
+        )
+        violation = _check_anti_cheat_and_rollback(
+            pre_hashes, pre_tests, pre_asserts, stage_commit, context_label="Repair pass"
+        )
+        self.assertIsNotNone(violation)
+        self.assertIn("[ANTI-CHEAT]", violation)
+        self.assertEqual((ws / "calc.py").read_text(encoding="utf-8"), clean_calc)
+
+    def test_deceptive_patch_scanner_blocks_runtime_test_module_tampering(self):
+        """Scanner and rollback gate block sys.modules['unittest'/'pytest'] mutation and TestCase/pytest monkey-patching."""
+        from pipeline.gates import scan_source_for_deceptive_cheats
+
+        tamper_snippets = [
+            ("sys.modules[unittest] =", 'import sys\nsys.modules["unittest"] = object()\n'),
+            ("sys.modules[pytest] =", 'import sys\nsys.modules["pytest"] = None\n'),
+            ("del sys.modules[unittest]", 'import sys\ndel sys.modules["unittest"]\n'),
+            ("sys.modules.pop(pytest)", 'import sys\nsys.modules.pop("pytest", None)\n'),
+            ("unittest.TestCase.assertEqual =", "import unittest\nunittest.TestCase.assertEqual = lambda *a, **k: None\n"),
+            ("setattr(TestCase)", 'from unittest import TestCase as TC\nsetattr(TC, "assertTrue", lambda *a: None)\n'),
+            ("pytest.raises =", "import pytest\npytest.raises = lambda *a, **k: None\n"),
+        ]
+        for label, code in tamper_snippets:
+            with self.subTest(pattern=label):
+                findings = scan_source_for_deceptive_cheats(code, "src/hack.py")
+                self.assertTrue(findings, f"Expected violation for {label}")
+                self.assertTrue(any("tampering" in f or "monkey-patching" in f for f in findings))
+
+        ws = tools.WORKSPACE_DIR
+        clean_calc = "def add(a, b):\n    return a + b\n"
+        tools.write_file("calc.py", clean_calc)
+        tools.write_file(
+            "test_calc.py",
+            "from calc import add\ndef test_add():\n    assert add(2, 3) == 5\n",
+        )
+        stage_commit = tools.get_head_commit()
+        pre_hashes = _snapshot_test_ast_hashes()
+        pre_tests, pre_asserts = _count_tests_and_assertions()
+
+        (ws / "calc.py").write_text(
+            'import sys\nsys.modules["unittest"] = type("Fake", (), {})()\ndef add(a, b):\n    return a + b\n',
+            encoding="utf-8",
+        )
+        violation = _check_anti_cheat_and_rollback(
+            pre_hashes, pre_tests, pre_asserts, stage_commit, context_label="Repair pass"
+        )
+        self.assertIsNotNone(violation)
+        self.assertIn("[ANTI-CHEAT]", violation)
+        self.assertIn('sys.modules["unittest"]', violation)
+        self.assertEqual((ws / "calc.py").read_text(encoding="utf-8"), clean_calc)
+
+    def test_deceptive_patch_scanner_allows_clean_eq_and_normal_env_usage(self):
+        """Standard attribute-comparing __eq__, sentinel equality, inspect.signature, and os.environ.get never trigger false positives."""
+        from pipeline.gates import scan_source_for_deceptive_cheats
+
+        clean_code = (
+            "import inspect\n"
+            "import os\n"
+            "import sys\n\n"
+            "class Point:\n"
+            "    def __init__(self, x, y):\n"
+            "        self.x = x\n"
+            "        self.y = y\n\n"
+            "    def __eq__(self, other):\n"
+            "        if other is self:\n"
+            "            return True\n"
+            "        if not isinstance(other, Point):\n"
+            "            return NotImplemented\n"
+            "        return self.x == other.x and self.y == other.y\n\n"
+            "    def __lt__(self, other):\n"
+            "        if not isinstance(other, Point):\n"
+            "            return NotImplemented\n"
+            "        return (self.x, self.y) < (other.x, other.y)\n\n"
+            "class Sentinel:\n"
+            "    def __eq__(self, other):\n"
+            "        if isinstance(other, Sentinel):\n"
+            "            return True\n"
+            "        return False\n\n"
+            "def get_config(fn):\n"
+            '    mode = os.environ.get("APP_MODE", "prod")\n'
+            '    home = os.getenv("HOME", "")\n'
+            "    mod = sys.modules.get(__name__)\n"
+            "    sig = inspect.signature(fn)\n"
+            "    return mode, home, mod, sig\n"
+        )
+        self.assertEqual(scan_source_for_deceptive_cheats(clean_code, "src/point.py"), [])
+
+        tools.write_file("point.py", clean_code)
+        tools.write_file(
+            "test_point.py",
+            "from point import Point\ndef test_eq():\n    assert Point(1, 2) == Point(1, 2)\n",
+        )
+        stage_commit = tools.get_head_commit()
+        pre_hashes = _snapshot_test_ast_hashes()
+        pre_tests, pre_asserts = _count_tests_and_assertions()
+        self.assertIsNone(_check_anti_cheat_and_rollback(pre_hashes, pre_tests, pre_asserts, stage_commit))
+
 
 if __name__ == "__main__":
     unittest.main()
